@@ -111,6 +111,11 @@ Improved:
   explicitly.
 
 Fixed:
+- Issue #402: single-target numeric VMIDs from 3 through 9 digits are accepted;
+  shorter, longer, and nonnumeric target arguments remain rejected.
+- Issue #403: single-target updates for guests on another cluster node reuse
+  the controller's streamed runtime handoff, so the owning node does not need
+  a persistent Ultimate Updater installation.
 - Local and remote Proxmox host routing now uses the canonical Corosync node
   identity; multiple interfaces and SSH transport overrides no longer change
   the classification.

@@ -109,6 +109,26 @@ CAPTURE_UPDATE_PENDING_BEFORE() {
   UPDATE_PENDING_BEFORE["$target"]="$count"
 }
 
+# The legacy numeric CLI must use the same controller-owned remote handoff as
+# the modern frontend.  In the recommended single-node installation the
+# owning node does not have a persistent job-runner installation; the
+# frontend stages the required runtime into a temporary remote workspace.
+DISPATCH_SINGLE_TARGET_REMOTE() {
+  local target="$1" dispatcher="$LOCAL_FILES/ultimate-updater"
+  if [[ ! -x "$dispatcher" ]]; then
+    dispatcher="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ultimate-updater"
+  fi
+  if [[ ! -x "$dispatcher" ]]; then
+    printf 'Remote single-target dispatcher is unavailable; update aborted.\n' >&2
+    return 6
+  fi
+  if [[ "$HEADLESS" == true || "${RUN_FROM_CRON:-false}" == true ]]; then
+    UU_NONINTERACTIVE=true "$dispatcher" update "$target"
+  else
+    "$dispatcher" update "$target"
+  fi
+}
+
 HOST_UPDATE_TARGET_ID() {
   printf 'host:%s\n' "$(hostname -s 2>/dev/null || hostname)"
 }
@@ -980,7 +1000,12 @@ ARGUMENTS () {
   while [[ $# -gt 0 ]]; do
     local ARGUMENT="$1"
     case "$ARGUMENT" in
-      [0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9])
+      [0-9][0-9][0-9]*)
+        if [[ ! "$ARGUMENT" =~ ^[0-9]{3,9}$ ]]; then
+          echo -e "\n${RD:-} ❌ Error: Invalid numeric target \"$ARGUMENT\"${CL:-}" >&2
+          USAGE
+          exit 2
+        fi
         COMMAND=true
         SINGLE_UPDATE=true
         MODE=" Single "
@@ -993,46 +1018,7 @@ ARGUMENTS () {
               return 46
             fi
             if [[ "$CLUSTER_TARGET_LOCAL" == false ]]; then
-              local remote_command remote_operation_id remote_expected_kind remote_identity_env
-              remote_operation_id=$(STATUS_MODEL_NEW_OPERATION_ID) || return 1
-              case "$CLUSTER_TARGET_KIND" in
-                container) remote_expected_kind=lxc ;;
-                vm) remote_expected_kind=vm ;;
-                *)
-                  printf 'Remote target identity has an unsupported type: %s\n' "$CLUSTER_TARGET_KIND" >&2
-                  return 46
-                  ;;
-              esac
-              if ! MARK_PACKAGE_DATA_INVALIDATED "$ARGUMENT" \
-                "$remote_expected_kind" \
-                "$CLUSTER_TARGET_NODE" "$remote_operation_id"; then
-                printf 'Package freshness for remote target %s could not be invalidated; update aborted.\n' "$ARGUMENT" >&2
-                return 1
-              fi
-              CAPTURE_UPDATE_PENDING_BEFORE "$ARGUMENT"
-              local remote_pending_env
-              printf -v remote_pending_env 'UU_UPDATE_PENDING_BEFORE_TARGET=%q UU_UPDATE_PENDING_BEFORE=%q ' \
-                "$ARGUMENT" "${UPDATE_PENDING_BEFORE[$ARGUMENT]-}"
-              printf -v remote_identity_env \
-                'UU_API_ACTION=update UU_NONINTERACTIVE=true UU_API_REBOOT_ALLOWED=false UU_API_EXPECTED_TARGET_ID=%q UU_API_EXPECTED_TARGET_KIND=%q UU_API_EXPECTED_TARGET_NODE=%q UU_API_EXPECTED_TARGET_LOCAL=remote ' \
-                "$ARGUMENT" "$remote_expected_kind" "$CLUSTER_TARGET_NODE"
-              printf -v remote_command 'exec /usr/bin/env %s%sUU_PACKAGE_MUTATION_OPERATION_ID=%q %q start %q %q' \
-                "$remote_pending_env" "$remote_identity_env" "$remote_operation_id" "/etc/ultimate-updater/job-runner.sh" "/etc/ultimate-updater/update.sh" "$ARGUMENT"
-              echo -e "ℹ ${OR:-} Target $ARGUMENT resolved to $CLUSTER_TARGET_NODE; starting remote update job${CL:-}\n"
-              local remote_output remote_job_unit
-              if ! remote_output=$(ssh -q -o BatchMode=yes -o ConnectTimeout=5 -p "${SSH_PORT:-22}" \
-                "$CLUSTER_TARGET_HOST" "$remote_command"); then
-                echo -e "${RD:-}❌ Could not start update job on $CLUSTER_TARGET_NODE${CL:-}" >&2
-                return 6
-              fi
-              printf '%s\n' "$remote_output"
-              remote_job_unit=$(printf '%s\n' "$remote_output" | sed -n 's/^Job:[[:space:]]*//p' | head -n 1)
-              if [[ ! "$remote_job_unit" =~ ^ultimate-updater-update-[A-Za-z0-9_.-]+$ ]] ||
-                ! "$LOCAL_FILES/job-runner.sh" record-remote "$remote_job_unit" "$ARGUMENT" \
-                  "$CLUSTER_TARGET_NODE" "$CLUSTER_TARGET_HOST" "${SSH_PORT:-22}"; then
-                echo -e "${RD:-}❌ Remote job started but could not be referenced locally${CL:-}" >&2
-                return 7
-              fi
+              DISPATCH_SINGLE_TARGET_REMOTE "$ARGUMENT" || return $?
               REMOTE_TARGET_DISPATCHED=true
               shift
               continue

@@ -106,31 +106,28 @@ assert item["type"] == "external"
 assert item.get("node") in (None, "")
 PY
 
-# Exercise the real direct numeric remote-dispatch command construction with
-# local mocks only.  The worker must receive the controller's VM identity.
+# Exercise the real direct numeric remote-dispatch path with local mocks only.
+# Legacy update.sh invocation must delegate to the controller frontend, which
+# owns the streamed runtime handoff; it must not require a job-runner on the
+# owning node or construct a direct SSH command itself.
 awk '/^ARGUMENTS \(\)/ { capture=1 } capture { print } /^# Check Updates for Welcome-Screen/ { exit }' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/arguments.sh"
-cat > "$WORK_DIR/job-runner.sh" <<'EOF'
+awk '/^DISPATCH_SINGLE_TARGET_REMOTE\(\)/,/^}/' \
+  "$ROOT_DIR/update.sh" > "$WORK_DIR/dispatcher.sh"
+cat > "$WORK_DIR/ultimate-updater" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$REMOTE_JOB_LOG"
+printf '%s\n' "$*" >> "$DISPATCH_LOG"
+printf 'UU_NONINTERACTIVE=%s\n' "${UU_NONINTERACTIVE:-}" >> "$DISPATCH_LOG"
 EOF
-chmod 750 "$WORK_DIR/job-runner.sh"
+chmod 750 "$WORK_DIR/ultimate-updater"
 
-REMOTE_COMMAND_LOG="$WORK_DIR/remote-command.log"
-REMOTE_JOB_LOG="$WORK_DIR/remote-job.log"
-export REMOTE_COMMAND_LOG REMOTE_JOB_LOG
+DISPATCH_LOG="$WORK_DIR/dispatch.log"
+export DISPATCH_LOG
 bash -c '
     set -euo pipefail
-    declare -A UPDATE_PENDING_BEFORE=()
     LOCAL_FILES="$1"
-    SSH_PORT=22
-    UU_CLUSTER_RESOURCES_JSON=fixture
-    COMMAND=false
-    SINGLE_UPDATE=false
-    MODE=""
-    ONLY=""
-    UPDATE_PENDING_BEFORE[922]=6
-    STATUS_MODEL_NEW_OPERATION_ID() { printf "%s\n" uu-op-vm-20261031T120000; }
+    export LOCAL_FILES UU_CLUSTER_RESOURCES_JSON=fixture
+    COMMAND=false; SINGLE_UPDATE=false; MODE=""; ONLY=""; HEADLESS=true
     cluster_target_resolve() {
       CLUSTER_TARGET_KIND=vm
       CLUSTER_TARGET_NODE=node2
@@ -139,21 +136,21 @@ bash -c '
       return 0
     }
     API_UPDATE_TARGET_IDENTITY_GUARD() { return 0; }
-    MARK_PACKAGE_DATA_INVALIDATED() { return 0; }
-    CAPTURE_UPDATE_PENDING_BEFORE() { UPDATE_PENDING_BEFORE[922]=6; }
-    ssh() {
-      local command="${!#}"
-      printf "%s\n" "$command" >> "$REMOTE_COMMAND_LOG"
-      printf "Update job started\nTarget: 922\nJob: ultimate-updater-update-922-fixture\n"
-    }
+    source "$1/dispatcher.sh"
     source "$1/arguments.sh"
     ARGUMENTS 922
 ' _ "$WORK_DIR"
 
-grep -Fq 'UU_API_ACTION=update' "$REMOTE_COMMAND_LOG"
-grep -Fq 'UU_API_EXPECTED_TARGET_ID=922' "$REMOTE_COMMAND_LOG"
-grep -Fq 'UU_API_EXPECTED_TARGET_KIND=vm' "$REMOTE_COMMAND_LOG"
-grep -Fq 'UU_API_EXPECTED_TARGET_NODE=node2' "$REMOTE_COMMAND_LOG"
-grep -Fq 'UU_API_EXPECTED_TARGET_LOCAL=remote' "$REMOTE_COMMAND_LOG"
+grep -Fxq 'update 922' "$DISPATCH_LOG"
+grep -Fxq 'UU_NONINTERACTIVE=true' "$DISPATCH_LOG"
+[[ ! -e "$WORK_DIR/remote-command.log" ]]
+
+# The shared frontend still carries the target-bound identity and reservation
+# context into its streamed worker path; the existing remote handoff tests
+# exercise the actual staging and operation-ID propagation.
+grep -Fq 'UU_API_EXPECTED_TARGET_ID=%q' "$ROOT_DIR/ultimate-updater"
+grep -Fq 'UU_API_EXPECTED_TARGET_KIND=%q' "$ROOT_DIR/ultimate-updater"
+grep -Fq 'UU_PACKAGE_MUTATION_OPERATION_ID=%q' "$ROOT_DIR/ultimate-updater"
+grep -Fq 'remote_update_job "$target" "$target"' "$ROOT_DIR/ultimate-updater"
 
 echo 'remote VM result identity regression: PASS'
