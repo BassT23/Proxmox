@@ -4,6 +4,23 @@
 # These wrappers only select an existing transport; they do not add retries,
 # lifecycle handling, authentication, or update policy.
 
+# Retry one bounded, read-only guest probe once after a transient failure.
+# Callers retain responsibility for validating local probe configuration before
+# invoking this helper.  Keeping the retry here makes check and update paths
+# use the same attempt count and delay without retrying lifecycle or mutation
+# commands.
+UU_RETRY_READONLY_PROBE() {
+  local probe="${1:-}"
+  shift || true
+  [[ -n "$probe" ]] || return 1
+  declare -F "$probe" >/dev/null 2>&1 || return 1
+  if "$probe" "$@"; then
+    return 0
+  fi
+  sleep 1
+  "$probe" "$@"
+}
+
 # Return success when the Proxmox VM configuration enables the QEMU Guest
 # Agent.  Proxmox supports both the legacy shorthand (`agent: 1`) and the
 # property form (`agent: enabled=1`), with optional comma-separated settings.

@@ -113,6 +113,8 @@ awk '
 ' "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/qga-function.sh"
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
 
 cat > "$WORK_DIR/qga-harness.sh" <<'HARNESS'
 #!/bin/bash
@@ -127,6 +129,7 @@ STATUS_MODEL_GUEST_NAME=openclaw-debian
 REBOOT_REQUIRED=false
 GN='' BL='' CL='' OR='' RD=''
 LOG="$PWD/qga-result"
+source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
 
 timeout() {

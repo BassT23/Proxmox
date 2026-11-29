@@ -68,6 +68,22 @@ else
   RUN_PROXMOX_CAPTURE() { local rc; PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1); rc=$?; [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]] && printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"; return "$rc"; }
 fi
 
+# Older installations may not have target-runtime.sh yet.  Keep the shared
+# retry contract available for those callers without changing its semantics.
+if ! declare -F UU_RETRY_READONLY_PROBE >/dev/null 2>&1; then
+  UU_RETRY_READONLY_PROBE() {
+    local probe="${1:-}"
+    shift || true
+    [[ -n "$probe" ]] || return 1
+    declare -F "$probe" >/dev/null 2>&1 || return 1
+    if "$probe" "$@"; then
+      return 0
+    fi
+    sleep 1
+    "$probe" "$@"
+  }
+fi
+
 # Execute one mutating step and retain its original result without running it
 # again merely to obtain diagnostics.  Interactive runs keep native terminal
 # fds; headless runs capture and replay combined output for the job log.
@@ -994,6 +1010,41 @@ CHECK_INTERNET () {
   done
   echo -e "\n${OR:-} ❌ Internet check fail - Can't update without internet${CL:-}\n"
   exit 2
+}
+
+# Keep the guest connectivity gate shared across LXC, SSH-VM and QGA-VM
+# updates.  Only this read-only probe is retried; package mutation and guest
+# lifecycle commands remain single-shot and fail closed.
+UPDATE_GUEST_INTERNET_COMMAND() {
+  local executable="${CHECK_URL_EXE:-ping}" url="${CHECK_URL:-}"
+  local executable_q url_q
+  [[ -n "$url" ]] || return 1
+  printf -v executable_q '%q' "$executable"
+  printf -v url_q '%q' "$url"
+  printf '%s -q -c1 %s >/dev/null 2>&1' "$executable_q" "$url_q"
+}
+
+UPDATE_GUEST_INTERNET_PCT() {
+  local command
+  command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
+  RUN_PCT_COMMAND "$1" bash -c "$command"
+}
+
+UPDATE_GUEST_INTERNET_SSH() {
+  local command
+  command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
+  RUN_SSH_COMMAND "$1" "$2" "$3" bash -c "$command"
+}
+
+UPDATE_GUEST_INTERNET_QGA() {
+  local command
+  command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
+  RUN_QEMU_COMMAND "$1" -- bash -c "$command"
+}
+
+UPDATE_GUEST_INTERNET_RETRY() {
+  UPDATE_GUEST_INTERNET_COMMAND >/dev/null || return 1
+  UU_RETRY_READONLY_PROBE "$@"
 }
 
 ARGUMENTS () {
@@ -2943,7 +2994,7 @@ UPDATE_CONTAINER () {
   fi
   # Check Internet connection
   if [[ "$OS" != alpine ]]; then
-    if ! RUN_PCT_COMMAND "$CONTAINER" bash -c "$CHECK_URL_EXE -q -c1 $CHECK_URL &>/dev/null"; then
+    if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_PCT "$CONTAINER"; then
       echo -e "${OR:-} ❌ Internet check fail - skip this container${CL:-}\n"
       UPDATE_FAILURE=true
       return
@@ -3426,7 +3477,7 @@ UPDATE_VM () {
       # Debian Base
       elif [[ "${OS,,}" =~ debian|ubuntu|mint|kali|neon|devuan ]]; then
         # Check Internet connection
-        if ! ssh -q -p "$SSH_VM_PORT" "$USER"@"$IP" "$CHECK_URL_EXE" -c1 "$CHECK_URL" &>/dev/null; then
+        if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_SSH "$IP" "$SSH_VM_PORT" "$USER"; then
           echo -e "${OR:-} ❌ Internet check fail - skip this VM${CL:-}\n"
           UPDATE_FAILURE=true
           return
@@ -3567,7 +3618,7 @@ UPDATE_VM_QEMU () {
       return
     elif [[ ${OS,,} =~ ubuntu|mint|kali|debian|devuan ]]; then
       # Check Internet connection
-      if ! (RUN_QEMU_COMMAND "$VM" -- bash -c "$CHECK_URL_EXE -q -c1 $CHECK_URL &>/dev/null"); then
+      if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_QGA "$VM"; then
         echo -e "${OR:-} ❌ Internet is not reachable - skip the update${CL:-}\n"
         return
       fi

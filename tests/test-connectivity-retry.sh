@@ -10,11 +10,15 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 # probe, so no pct, SSH, QGA, DNS, or network operation can run.
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
 
 cat > "$WORK_DIR/harness.sh" <<'HARNESS'
 #!/usr/bin/env bash
 set -euo pipefail
 
+source "$1/retry-functions.sh"
+source "$1/retry-functions.sh"
 source "$1/preflight-functions.sh"
 
 CHECK_URL=example.invalid
@@ -136,6 +140,7 @@ RUN_PCT_COMMAND() {
   return 0
 }
 
+source "$1/retry-functions.sh"
 source "$1/preflight-functions.sh"
 source "$1/container-functions.sh"
 set +e

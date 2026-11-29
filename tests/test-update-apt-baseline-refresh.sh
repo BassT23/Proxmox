@@ -13,6 +13,10 @@ awk '/^CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE\(\) \{/{copy=1} /^# All updat
   "$ROOT_DIR/update.sh" > "$WORK_DIR/baseline-functions.sh"
 awk '/^UPDATE_CONTAINER \(\) \{/{copy=1} /^# VM Update Start/{if(copy) exit} copy' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/update-container.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
+awk '/^UPDATE_GUEST_INTERNET_COMMAND\(\) \{/{copy=1} /^ARGUMENTS \(\) \{/{if(copy) exit} copy' \
+  "$ROOT_DIR/update.sh" > "$WORK_DIR/guest-internet-functions.sh"
 
 cat > "$WORK_DIR/check.sh" <<'CHECK'
 #!/usr/bin/env bash
@@ -145,6 +149,8 @@ UU_UPDATE_PENDING_BEFORE=0
 
 source "$ROOT_DIR/status-model.sh"
 source "$SOURCE_DIR/baseline-functions.sh"
+source "$SOURCE_DIR/retry-functions.sh"
+source "$SOURCE_DIR/guest-internet-functions.sh"
 source "$SOURCE_DIR/update-container.sh"
 
 UPDATE_CONTAINER 928

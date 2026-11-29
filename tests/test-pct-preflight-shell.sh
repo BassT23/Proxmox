@@ -9,6 +9,8 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 # rejects bash as a guest interpreter, modelling a minimal Alpine LXC.
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
 sed -n '/^WAIT_FOR_BOOTUP_LXC () {/,/^}$/p' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/lifecycle-functions.sh"
 
@@ -16,6 +18,7 @@ cat > "$WORK_DIR/harness.sh" <<'HARNESS'
 #!/usr/bin/env bash
 set -euo pipefail
 
+source "$1/retry-functions.sh"
 source "$1/preflight-functions.sh"
 source "$1/lifecycle-functions.sh"
 

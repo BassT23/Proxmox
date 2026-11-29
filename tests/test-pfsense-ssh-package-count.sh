@@ -58,6 +58,8 @@ awk '/^CHECK_VM \(\) \{/{copy=1} /^CHECK_VM_QEMU \(\) \{/{if(copy) exit} copy' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/check-vm.sh"
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
 cat > "$WORK_DIR/internal-ssh.conf" <<'EOF'
 schema_version=1
 
@@ -78,6 +80,7 @@ CHECK_URL=example.invalid
 STATUS_MODEL_NODE=test-node STATUS_MODEL_GUEST_NAME=""
 GN='' BL='' CL=''
 LOG="$PWD/status.log"
+source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
 source "$PWD/target-runtime.sh"
 SANITIZE_NUMBER() { printf '%s' "$1"; }

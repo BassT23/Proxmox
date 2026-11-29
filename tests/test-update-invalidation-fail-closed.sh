@@ -76,7 +76,7 @@ assert_gate_precedes_mutation() {
 
 assert_gate_precedes_mutation UPDATE_HOST_ITSELF 'pveupdate|RUN_UPDATE_COMMAND'
 assert_gate_precedes_mutation CONTAINER_UPDATE_START 'RUN_PROXMOX_COMMAND pct start'
-assert_gate_precedes_mutation UPDATE_CONTAINER 'RUN_PCT_COMMAND'
+assert_gate_precedes_mutation UPDATE_CONTAINER 'UPDATE_GUEST_INTERNET_RETRY|RUN_UPDATE_COMMAND'
 assert_gate_precedes_mutation VM_UPDATE_START 'RUN_PROXMOX_COMMAND qm start'
 assert_gate_precedes_mutation UPDATE_VM 'VM_BACKUP|RUN_QM_COMMAND|RUN_SSH_COMMAND'
 

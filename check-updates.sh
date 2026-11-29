@@ -162,6 +162,23 @@ except Exception:
   RUN_PROXMOX_CAPTURE() { local rc; PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1); rc=$?; [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]] && printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"; return "$rc"; }
 fi
 
+# Preserve compatibility with older installations that do not yet have the
+# shared runtime helper.  Current check and update paths use the same helper
+# from target-runtime.sh.
+if ! declare -F UU_RETRY_READONLY_PROBE >/dev/null 2>&1; then
+  UU_RETRY_READONLY_PROBE() {
+    local probe="${1:-}"
+    shift || true
+    [[ -n "$probe" ]] || return 1
+    declare -F "$probe" >/dev/null 2>&1 || return 1
+    if "$probe" "$@"; then
+      return 0
+    fi
+    sleep 1
+    "$probe" "$@"
+  }
+fi
+
 # The shared runtime helper deliberately keeps a longer timeout for update
 # dispatches.  A check must use its own short timeout for offline fixtures.
 # shellcheck disable=SC2317,SC2329
@@ -593,8 +610,8 @@ GUEST_INTERNET_PREFLIGHT_QGA() {
 
 # A guest can be reachable while its network namespace, DNS, or route is still
 # settling.  Retry only the read-only connectivity probe, never the guest
-# lifecycle or package-count command.  Keep this deliberately fixed and
-# bounded so a transient probe failure cannot turn into an unbounded job wait.
+# lifecycle or package-count command.  The attempt count and delay are shared
+# with update.sh through target-runtime.sh.
 GUEST_INTERNET_PREFLIGHT_RETRY() {
   local probe="${1:-}"
   shift || true
@@ -604,12 +621,7 @@ GUEST_INTERNET_PREFLIGHT_RETRY() {
   # Missing/invalid local connectivity configuration is not transient and
   # must not cause a second guest contact attempt.
   GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null || return 1
-
-  if "$probe" "$@"; then
-    return 0
-  fi
-  sleep 1
-  "$probe" "$@"
+  UU_RETRY_READONLY_PROBE "$probe" "$@"
 }
 
 # A host-only check may use the configured host connectivity probe.  Guest

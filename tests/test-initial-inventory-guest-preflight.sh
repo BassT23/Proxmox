@@ -8,6 +8,8 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
 awk '/^# Container Check$/,/^## VM ##/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/container-functions.sh"
 
@@ -54,6 +56,7 @@ RUN_PCT_COMMAND() {
   return 1
 }
 
+source "$1/retry-functions.sh"
 source "$1/preflight-functions.sh"
 source "$1/container-functions.sh"
 CHECK_CONTAINER 912 || true

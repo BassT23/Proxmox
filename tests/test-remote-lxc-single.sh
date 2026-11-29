@@ -11,6 +11,8 @@ awk '/^CHECK_CONTAINER_FAILURE\(\)/{copy=1} /^## VM ##/{if(copy) exit} copy' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/check-container.sh"
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
 cat > "$WORK_DIR/harness.sh" <<'HARNESS'
 #!/bin/bash
 set -euo pipefail
@@ -48,6 +50,7 @@ pct() {
   printf 'ostype: unsupported\n'
 }
 source "$PWD/check-container.sh"
+source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
 CHECK_CONTAINER 200
 test -f "$LOCAL_FILES/temp/temp"
@@ -109,6 +112,7 @@ pct() {
   printf 'ostype: debian\nhostname: tasmota\n'
 }
 source "$PWD/check-container.sh"
+source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
 CHECK_CONTAINER 230
 grep -Fq '230 lxc pct true debian' "$STATUS_MODEL_RECORD_FILE"
@@ -165,6 +169,7 @@ pct() {
   printf 'ostype: debian\n'
 }
 source "$PWD/check-container.sh"
+source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
 CHECK_CONTAINER 211 || true
 grep -Fq 'CHECK_COMMAND_FAILED' "$STATUS_MODEL_RECORD_FILE"
