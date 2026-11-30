@@ -833,6 +833,62 @@ cleanup_completed_jobs() {
       done
   fi
   rm -f -- "$index_file" 2>/dev/null || true
+  cleanup_remote_refs || true
+  return 0
+}
+
+# A node run registered by a cluster update (record-remote) has a reference and
+# a cached state line here but no local job state, so the retention above never
+# reaches it, and its worker workspace stays in /tmp on the node whenever the
+# result is not imported. Retire such references by age: an imported one after
+# UU_REMOTE_REF_DONE_DAYS (7), a pending one after UU_REMOTE_REF_PENDING_DAYS
+# (14). A pending one is no longer worth importing, so its workspace is removed
+# first, only with the exact path shape write_remote_ref accepts, and the
+# reference stays when the node cannot be reached so the next run retries.
+# References that still have a local job state, or are being refreshed, are left
+# alone. Best effort, like the retention above.
+cleanup_remote_refs() {
+  local done_days="${UU_REMOTE_REF_DONE_DAYS:-7}" pending_days="${UU_REMOTE_REF_PENDING_DAYS:-14}"
+  local file unit refresh registered epoch now_epoch owner_node owner_host port workspace prune_fd
+  [[ "$done_days" =~ ^[0-9]+$ ]] || done_days=7
+  [[ "$pending_days" =~ ^[0-9]+$ ]] || pending_days=14
+  [[ -d "$REMOTE_REF_DIR" ]] || return 0
+  # The stderr redirect is scoped to the group: on a bare exec it would stay in
+  # force for the rest of the process.
+  { exec {prune_fd}>"$JOB_STATE_DIR/remote-prune.lock"; } 2>/dev/null || return 0
+  flock -n "$prune_fd" || { exec {prune_fd}>&-; return 0; }
+  now_epoch=$(date -u +%s)
+  shopt -s nullglob
+  for file in "$REMOTE_REF_DIR"/*.ref; do
+    unit=$(state_value "$file" unit 2>/dev/null || printf '')
+    valid_unit "$unit" || continue
+    [[ -f "$JOB_STATE_DIR/$unit.state" ]] && continue
+    [[ -d "$file.refresh.lock" ]] && continue
+    registered=$(state_value "$file" registered_at 2>/dev/null || printf '')
+    epoch=$(date -u -d "$registered" +%s 2>/dev/null || true)
+    [[ "$epoch" =~ ^[0-9]+$ ]] || continue
+    refresh=$(state_value "$file" status_refresh 2>/dev/null || printf '')
+    case "$refresh" in
+      done)
+        (( now_epoch - epoch > done_days * 86400 )) || continue
+        ;;
+      pending)
+        (( now_epoch - epoch > pending_days * 86400 )) || continue
+        workspace=$(state_value "$file" workspace 2>/dev/null || printf '')
+        if [[ "$workspace" =~ ^/tmp/ultimate-updater-update-node-[0-9]+-[0-9]+-[0-9]+$ ]]; then
+          owner_node=$(state_value "$file" owner_node 2>/dev/null || printf '')
+          owner_host=$(state_value "$file" owner_host 2>/dev/null || printf '')
+          port=$(state_value "$file" port 2>/dev/null || printf '')
+          valid_remote_value "$owner_node" && valid_remote_value "$owner_host" || continue
+          [[ "$port" =~ ^[0-9]+$ ]] || continue
+          remote_node_ssh "$owner_node" "$owner_host" "$port" "rm -rf -- $workspace" >/dev/null 2>&1 || continue
+        fi
+        ;;
+      *) continue ;;
+    esac
+    rm -f -- "$file" "$(remote_cache_file "$unit")" 2>/dev/null || true
+  done
+  exec {prune_fd}>&-
   return 0
 }
 
@@ -2243,6 +2299,9 @@ case "${1:-}" in
   record-remote)
     [[ $# -eq 6 || $# -eq 7 ]] || { usage >&2; exit 2; }
     write_remote_ref "$2" "$3" "$4" "$5" "$6" "${7:-}"
+    record_rc=$?
+    [[ "$record_rc" -ne 0 ]] || cleanup_remote_refs || true
+    exit "$record_rc"
     ;;
   remote-log)
     [[ $# -eq 2 ]] || { usage >&2; exit 2; }

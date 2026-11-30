@@ -76,6 +76,7 @@ shell_tests=(
   tests/test-remote-vm-result-identity.sh
   tests/test-single-target-vmid-validation.sh
   tests/test-single-target-remote-handoff.sh
+  tests/test-remote-ref-retention.sh
   tests/test-update-noop-capability.sh
   tests/test-node-update-scope.sh
   tests/test-update-summary-pending-before.sh

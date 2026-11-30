@@ -50,7 +50,7 @@ target=986
 owner_node=test-node1
 owner_host=127.0.0.1
 port=22
-registered_at=2026-10-11T09:11:52Z
+registered_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 status_refresh=pending
 workspace=$REMOTE_DIR/$unit
 EOF

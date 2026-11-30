@@ -37,7 +37,7 @@ target=928
 owner_node=Proxmox-Test-2
 owner_host=127.0.0.1
 port=22
-registered_at=2026-10-27T05:00:00Z
+registered_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 status_refresh=pending
 workspace=/tmp/ultimate-updater-update-node-1-2-3
 EOF
