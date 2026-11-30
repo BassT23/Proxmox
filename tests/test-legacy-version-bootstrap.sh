@@ -23,7 +23,7 @@ done
 metadata_version=$(awk -F'"' '/^PRODUCT_VERSION=/ {print $2; exit}' "$ROOT_DIR/product-metadata.sh")
 metadata_beta=$(awk -F'"' '/^BETA_VERSION=/ {print $2; exit}' "$ROOT_DIR/product-metadata.sh")
 [[ "$metadata_version" == "$current_version" ]]
-[[ "$metadata_beta" == 1 ]]
+[[ "$metadata_beta" == 3 ]]
 
 # Keep the exact pre-0575441 parser contract visible in the test itself.
 git show b70e219:tag-filter.sh | grep -Fq '/^VERSION=/ {print $2; exit}'
