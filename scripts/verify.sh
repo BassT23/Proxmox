@@ -69,6 +69,7 @@ shell_tests=(
   tests/test-cluster-host-reservation.sh
   tests/test-cluster-final-result.sh
   tests/test-update-invalidation-fail-closed.sh
+  tests/test-status-import-error-invalidation.sh
   tests/test-legacy-status-invalidation.sh
   tests/test-update-log-cleanup.sh
   tests/test-remote-positive-mutation.sh

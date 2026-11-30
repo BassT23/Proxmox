@@ -932,10 +932,25 @@ with open(record_file, encoding="utf-8") as records:
         # matching number is therefore only meaningful for a local check.  A
         # remote result may clear an existing controller invalidation only
         # through the exact, validated operation-completion path above.
+        # An invalidation caused by a failed APT count is not a mutation
+        # reservation: the record lost its package observation (no
+        # package_checked_at, see the error handling below) and holds no
+        # operation ID or active mutation, so no worker will ever complete it.
+        # A later valid, inactive result with full provenance may therefore
+        # replace the missing observation. Without this a remotely observed
+        # target stays invalidated until a check runs on its own node.
+        error_invalidation_clear = (
+            existing_invalidated and imported_status_metadata and
+            not existing_mutation_active and not existing_operation_id and
+            not (isinstance(existing_package_checked_at, str) and existing_package_checked_at) and
+            incoming_started_during_mutation is False and
+            imported_package_data_invalidated_present and
+            imported_package_data_invalidated is False
+        )
         if existing_invalidated:
             invalidation_clear_allowed = (
                 remote_operation_completion if imported_status_metadata else generation_matches
-            )
+            ) or error_invalidation_clear
         else:
             invalidation_clear_allowed = True
         package_result_safe = (
@@ -961,7 +976,7 @@ with open(record_file, encoding="utf-8") as records:
             incoming_available = int(updates) if re.fullmatch(r"[0-9]+", updates or "") else None
             record["package_checked_at"] = package_timestamp
             record["package_mutation_generation"] = (
-                existing_generation if remote_operation_completion else (
+                existing_generation if remote_operation_completion or error_invalidation_clear else (
                     incoming_generation if valid_generation(incoming_generation) else existing_generation
                 )
             )

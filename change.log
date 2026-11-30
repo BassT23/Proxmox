@@ -111,6 +111,15 @@ Improved:
   explicitly.
 
 Fixed:
+- A target that another node only observes could stay invalidated for good
+  after one failed APT count (for example two nodes checking at the same
+  moment and colliding on the APT lock). The record loses its package check
+  time and holds no reservation, and only a check on the node that owns the
+  target, or a result carrying the reservation's operation ID, could clear it,
+  so every later successful remote check was ignored. A later valid remote
+  result with full provenance, taken outside a mutation, now replaces such a
+  record. Records with a reservation, an operation ID, an active mutation or a
+  package check time keep their existing rules.
 - Issue #402: single-target numeric VMIDs from 3 through 9 digits are accepted;
   shorter, longer, and nonnumeric target arguments remain rejected.
 - Issue #403: single-target updates for guests on another cluster node reuse
