@@ -122,11 +122,75 @@ PY
 }
 
 TIME_CALCULTION () {
-  MOD=$(date -r "$LOCAL_FILES/check-output" +%s)
-  NOW=$(date +%s)
-  DAYS=$(( (NOW - MOD) / 86400 ))
-  HOURS=$(( (NOW - MOD) / 3600 ))
-  MINUTES=$(( (NOW - MOD) / 60 ))
+  # Sets AGE_TEXT for the "Last Update Check" line. The list below is rendered
+  # from status.json, so the age comes from the same file: the oldest package
+  # check among the targets that have package data. When the checks behind the
+  # list are far apart, the oldest system is named and the most recent age is
+  # added, so one old check is not read as the age of all of them. check-output
+  # is only the fallback when status.json has no usable timestamp.
+  AGE_TEXT=$(python3 - "$LOCAL_FILES/status.json" <<'PY' 2>/dev/null
+import json
+import re
+import sys
+import time
+from datetime import datetime
+
+def age(seconds):
+    seconds = max(int(seconds), 0)
+    if seconds >= 86400:
+        return f"{seconds // 86400} day(s)"
+    if seconds >= 3600:
+        return f"{seconds // 3600} hour(s)"
+    return f"{seconds // 60} minute(s)"
+
+def label(target):
+    identifier = re.sub(r"^(guest:|host:|external:)", "", str(target.get("id") or "unknown"))
+    name = str(target.get("name") or "").strip()
+    if str(target.get("type") or "").lower() == "host":
+        return str(target.get("node") or name or identifier)
+    return f"{identifier} {name}" if name and name != identifier else identifier
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        targets = json.load(source).get("targets") or []
+except (OSError, ValueError, AttributeError):
+    raise SystemExit(1)
+now = time.time()
+checks = []
+for target in targets:
+    if not isinstance(target, dict) or target.get("check_status") not in ("ok", "updates_available"):
+        continue
+    try:
+        stamp = datetime.fromisoformat(target["package_checked_at"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, AttributeError, TypeError, ValueError):
+        continue
+    checks.append((min(stamp, now), target))
+if not checks:
+    raise SystemExit(1)
+checks.sort(key=lambda item: item[0])
+oldest_age = now - checks[0][0]
+newest_age = now - checks[-1][0]
+text = f"{age(oldest_age)} ago"
+if oldest_age >= 2 * newest_age + 600:
+    same = sum(1 for stamp, _ in checks if age(now - stamp) == age(oldest_age))
+    extra = f" +{same - 1}" if same > 1 else ""
+    text += f" ({label(checks[0][1])}{extra}), most recent {age(newest_age)} ago"
+print(text)
+PY
+) || AGE_TEXT=""
+  if [[ -z "$AGE_TEXT" ]]; then
+    [[ -f "$LOCAL_FILES/check-output" ]] || return 1
+    MOD=$(date -r "$LOCAL_FILES/check-output" +%s)
+    NOW=$(date +%s)
+    [[ $MOD -le $NOW ]] || MOD=$NOW
+    if [[ $(( (NOW - MOD) / 86400 )) -gt 0 ]]; then
+      AGE_TEXT="$(( (NOW - MOD) / 86400 )) day(s) ago"
+    elif [[ $(( (NOW - MOD) / 3600 )) -gt 0 ]]; then
+      AGE_TEXT="$(( (NOW - MOD) / 3600 )) hour(s) ago"
+    else
+      AGE_TEXT="$(( (NOW - MOD) / 60 )) minute(s) ago"
+    fi
+  fi
 }
 
 # Welcome. Disk discovery is deliberately disabled: screenfetch/neofetch
@@ -143,15 +207,8 @@ else
 fi
 VERSION_CHECK
 READ_WRITE_CONFIG
-if [[ -f "$LOCAL_FILES/check-output" ]]; then
-  TIME_CALCULTION
-  if [[ $DAYS -gt 0 ]]; then
-    echo -e "     Last Update Check: $DAYS day(s) ago\n"
-  elif [[ $HOURS -gt 0 ]]; then
-    echo -e "     Last Update Check: $HOURS hour(s) ago\n"
-  else
-    echo -e "     Last Update Check: $MINUTES minute(s) ago\n"
-  fi
+if TIME_CALCULTION; then
+  echo -e "     Last Update Check: $AGE_TEXT\n"
   echo
 fi
 if [[ -f "$LOCAL_FILES/status.json" ]]; then
