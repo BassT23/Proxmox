@@ -5,6 +5,16 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
+# The job runner sends its summary mail when a job ends. Keep every mail
+# transport away from the machine running the test: with a real MTA installed
+# (sendmail, mail) this test used to deliver five messages to root.
+mkdir -p "$WORK_DIR/mockbin"
+for transport in sendmail mail; do
+  printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' > "$WORK_DIR/mockbin/$transport"
+  chmod 755 "$WORK_DIR/mockbin/$transport"
+done
+export PATH="$WORK_DIR/mockbin:$PATH"
+
 # A successful updater wrapper with no packages pending is a neutral no-op,
 # not a successful update result.
 cat > "$WORK_DIR/status.json" <<'JSON'
