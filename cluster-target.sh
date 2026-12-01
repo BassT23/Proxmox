@@ -53,6 +53,36 @@ PY
   printf '%s\n' "$node"
 }
 
+# Resolve a canonical Corosync node name to exactly one ring address.  Unlike
+# cluster_target_node_host(), this deliberately has no hostname/identity
+# fallback: callers that perform remote cleanup must fail closed when the
+# cluster inventory is unavailable, missing, or ambiguous.
+cluster_target_node_host_verified() {
+  local node="${1:-}" config="${UU_COROSYNC_CONFIG_FILE:-/etc/pve/corosync.conf}"
+  [[ -n "$node" && -f "$config" && -r "$config" ]] || return 5
+  python3 - "$config" "$node" <<'PY'
+import re
+import sys
+
+path, wanted = sys.argv[1:]
+try:
+    text = open(path, encoding="utf-8").read()
+except OSError:
+    raise SystemExit(5)
+
+matches = []
+for block in re.findall(r"node\s*\{(.*?)\}", text, re.S):
+    name = re.search(r"\bname\s*:\s*([^\s}]+)", block)
+    address = re.search(r"\bring0_addr\s*:\s*([^\s}]+)", block)
+    if name and address and name.group(1) == wanted:
+        matches.append(address.group(1))
+
+if len(matches) != 1:
+    raise SystemExit(4 if len(matches) > 1 else 1)
+print(matches[0])
+PY
+}
+
 cluster_target_local_node() {
   if [[ -n "${UU_CLUSTER_LOCAL_NODE:-}" ]]; then
     printf '%s\n' "$UU_CLUSTER_LOCAL_NODE"

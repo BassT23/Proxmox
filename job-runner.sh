@@ -71,6 +71,25 @@ remote_node_ssh() {
   fi
 }
 
+# A remote reference stores the canonical node identity separately from the
+# SSH transport address.  Destructive workspace cleanup must verify both
+# values against the cluster inventory before it can connect anywhere.
+remote_owner_identity_valid() {
+  local owner_node="$1" owner_host="$2" port="$3" canonical_host
+  valid_remote_value "$owner_node" || return 1
+  valid_remote_value "$owner_host" || return 1
+  [[ "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]] || return 1
+  declare -f cluster_target_node_host_verified >/dev/null 2>&1 || return 1
+  canonical_host=$(cluster_target_node_host_verified "$owner_node") || return 1
+  if declare -f INTERNAL_SSH_RESOLVE_NODE >/dev/null 2>&1; then
+    INTERNAL_SSH_RESOLVE_NODE "$owner_node" "$canonical_host" "$port" || return 1
+    [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 1
+    [[ "$owner_host" == "$canonical_host" || "$owner_host" == "${INTERNAL_SSH_HOST:-}" ]] || return 1
+    return 0
+  fi
+  [[ "$owner_host" == "$canonical_host" ]]
+}
+
 usage() {
   printf 'Usage: %s start UPDATE_SCRIPT TARGET | start-global UPDATE_SCRIPT | start-check TARGET CLI MODE | start-selfupdate UPDATE_SCRIPT BRANCH | start-reboot TARGET KIND HOST USER PORT IDENTITY LOCAL | run UNIT TARGET UPDATE_SCRIPT | recover UNIT | recover-local UNIT TARGET UPDATE_SCRIPT | run-global UNIT UPDATE_SCRIPT | run-check UNIT TARGET CLI MODE | run-selfupdate UNIT BRANCH UPDATE_SCRIPT | run-reboot UNIT TARGET KIND HOST USER PORT IDENTITY LOCAL | attach UNIT | cancel UNIT | list [--cached|--target TARGET] | show UNIT | reconcile-remote UNIT | reconcile-remote-all\n' "$0"
 }
@@ -330,7 +349,7 @@ mark_remote_status_refresh() {
 
 refresh_remote_target_status() {
   local unit="$1" owner_node="$2" target="$3" refresh_state refresh_rc=0 lock
-  local ref_file workspace local_status_file remote_status_file filtered_status_file
+  local ref_file workspace local_status_file remote_status_file filtered_status_file prune_lock
   local expected_status_target expected_node
   ref_file=$(remote_ref_file "$unit")
   refresh_state=$(state_value "$ref_file" status_refresh)
@@ -338,8 +357,15 @@ refresh_remote_target_status() {
   # its workspace was temporarily unavailable; it must not become a stale
   # terminal state that hides a later completed remote job.
   [[ "$refresh_state" == "done" ]] && return 0
+  # Coordinate with cleanup_remote_refs: either reconciliation or pruning owns
+  # this lock while it decides what to do with the reference and workspace.
+  prune_lock="$ref_file.prune.lock"
+  mkdir "$prune_lock" 2>/dev/null || return 0
   lock="$ref_file.refresh.lock"
-  mkdir "$lock" 2>/dev/null || return 0
+  if ! mkdir "$lock" 2>/dev/null; then
+    rmdir "$prune_lock" 2>/dev/null || true
+    return 0
+  fi
   workspace=$(state_value "$ref_file" workspace)
   if [[ ( "$target" =~ ^[0-9]+$ || "$target" == node-* ) && -n "$workspace" && -x "$CHECK_CLI" ]]; then
     local_status_file=$(mktemp)
@@ -451,6 +477,7 @@ PY
       "$target" "$refresh_rc" >&2
   fi
   rmdir "$lock" 2>/dev/null || true
+  rmdir "$prune_lock" 2>/dev/null || true
   return 0
 }
 
@@ -833,6 +860,79 @@ cleanup_completed_jobs() {
       done
   fi
   rm -f -- "$index_file" 2>/dev/null || true
+  cleanup_remote_refs || true
+  return 0
+}
+
+# A node run registered by a cluster update (record-remote) has a reference and
+# a cached state line here but no local job state, so the retention above never
+# reaches it, and its worker workspace stays in /tmp on the node whenever the
+# result is not imported. Retire such references by age: an imported one after
+# UU_REMOTE_REF_DONE_DAYS (7), a pending one after UU_REMOTE_REF_PENDING_DAYS
+# (14). A pending one is no longer worth importing, so its workspace is removed
+# first, only with the exact path shape write_remote_ref accepts, and the
+# reference stays when the node cannot be reached so the next run retries.
+# References that still have a local job state, or are being refreshed, are left
+# alone. Best effort, like the retention above.
+cleanup_remote_ref() {
+  local file="$1" prune_lock="${file}.prune.lock"
+  # mkdir is the per-reference atomic acquisition.  The EXIT trap covers every
+  # normal error path inside the isolated cleanup attempt.
+  mkdir "$prune_lock" 2>/dev/null || return 0
+  (
+    trap 'rmdir -- "$prune_lock" 2>/dev/null || true' EXIT
+    local done_days="${UU_REMOTE_REF_DONE_DAYS:-7}" pending_days="${UU_REMOTE_REF_PENDING_DAYS:-14}"
+    local unit refresh registered epoch now_epoch owner_node owner_host port workspace
+    [[ "$done_days" =~ ^[0-9]+$ ]] || done_days=7
+    [[ "$pending_days" =~ ^[0-9]+$ ]] || pending_days=14
+    [[ -f "$file" ]] || exit 0
+    unit=$(state_value "$file" unit 2>/dev/null || printf '')
+    valid_unit "$unit" || exit 0
+    [[ -f "$JOB_STATE_DIR/$unit.state" ]] && exit 0
+    # Reconciliation takes the same prune lock before it creates this lock.
+    [[ -d "$file.refresh.lock" ]] && exit 0
+    registered=$(state_value "$file" registered_at 2>/dev/null || printf '')
+    epoch=$(date -u -d "$registered" +%s 2>/dev/null || true)
+    [[ "$epoch" =~ ^[0-9]+$ ]] || exit 0
+    now_epoch=$(date -u +%s)
+    refresh=$(state_value "$file" status_refresh 2>/dev/null || printf '')
+    case "$refresh" in
+      done)
+        (( now_epoch - epoch > done_days * 86400 )) || exit 0
+        ;;
+      pending)
+        (( now_epoch - epoch > pending_days * 86400 )) || exit 0
+        workspace=$(state_value "$file" workspace 2>/dev/null || printf '')
+        if [[ "$workspace" =~ ^/tmp/ultimate-updater-update-node-[0-9]+-[0-9]+-[0-9]+$ ]]; then
+          owner_node=$(state_value "$file" owner_node 2>/dev/null || printf '')
+          owner_host=$(state_value "$file" owner_host 2>/dev/null || printf '')
+          port=$(state_value "$file" port 2>/dev/null || printf '')
+          remote_owner_identity_valid "$owner_node" "$owner_host" "$port" || exit 0
+          remote_node_ssh "$owner_node" "$owner_host" "$port" \
+            "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || exit 0
+        fi
+        ;;
+      *) exit 0 ;;
+    esac
+    rm -f -- "$file" "$(remote_cache_file "$unit")" 2>/dev/null || true
+  )
+}
+
+cleanup_remote_refs() {
+  local done_days="${UU_REMOTE_REF_DONE_DAYS:-7}" pending_days="${UU_REMOTE_REF_PENDING_DAYS:-14}"
+  local file prune_fd
+  [[ "$done_days" =~ ^[0-9]+$ ]] || done_days=7
+  [[ "$pending_days" =~ ^[0-9]+$ ]] || pending_days=14
+  [[ -d "$REMOTE_REF_DIR" ]] || return 0
+  # The stderr redirect is scoped to the group: on a bare exec it would stay in
+  # force for the rest of the process.
+  { exec {prune_fd}>"$JOB_STATE_DIR/remote-prune.lock"; } 2>/dev/null || return 0
+  flock -n "$prune_fd" || { exec {prune_fd}>&-; return 0; }
+  shopt -s nullglob
+  for file in "$REMOTE_REF_DIR"/*.ref; do
+    cleanup_remote_ref "$file"
+  done
+  exec {prune_fd}>&-
   return 0
 }
 
@@ -2243,6 +2343,9 @@ case "${1:-}" in
   record-remote)
     [[ $# -eq 6 || $# -eq 7 ]] || { usage >&2; exit 2; }
     write_remote_ref "$2" "$3" "$4" "$5" "$6" "${7:-}"
+    record_rc=$?
+    [[ "$record_rc" -ne 0 ]] || cleanup_remote_refs || true
+    exit "$record_rc"
     ;;
   remote-log)
     [[ $# -eq 2 ]] || { usage >&2; exit 2; }

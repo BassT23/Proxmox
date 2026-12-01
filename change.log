@@ -130,6 +130,20 @@ Fixed:
   `Last Update Check: 3 day(s) ago (pve), most recent 15 minute(s) ago`, so
   one old check is not read as the age of all of them. `check-output` is only
   the fallback when `status.json` has no usable timestamp.
+- Remote node references and worker workspaces no longer pile up. A node run
+  registered by a cluster update has a reference and a cached state line in the
+  job state directory but no local job state, so the job retention never
+  retired it, and its `/tmp/ultimate-updater-update-node-*` workspace stayed on
+  the node whenever the result was not imported (36 references and 29
+  workspaces after about two weeks on a two node cluster). An imported
+  reference is now removed after 7 days. A pending one is removed after 14
+  days, together with its workspace on the node, which is only deleted when its
+  path has the exact shape the updater creates and its owner node/transport
+  pair matches the canonical cluster inventory; unknown or contradictory
+  references are retained. Cleanup is serialized with reconciliation and a
+  node that cannot be reached keeps its reference for a later retry. This runs
+  when a node run is registered and with every job listing. The limits can be
+  changed with `UU_REMOTE_REF_DONE_DAYS` and `UU_REMOTE_REF_PENDING_DAYS`.
 - Issue #402: single-target numeric VMIDs from 3 through 9 digits are accepted;
   shorter, longer, and nonnumeric target arguments remain rejected.
 - Issue #403: single-target updates for guests on another cluster node reuse

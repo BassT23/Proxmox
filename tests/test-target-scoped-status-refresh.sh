@@ -74,9 +74,9 @@ EOF
 old_unit=ultimate-updater-update-928-old
 new_unit=ultimate-updater-update-928-current
 foreign_unit=ultimate-updater-update-920-foreign
-make_remote_ref "$old_unit" 928 2026-10-27T12:20:00Z
-make_remote_ref "$new_unit" 928 2026-10-27T12:22:00Z
-make_remote_ref "$foreign_unit" 920 2026-10-27T12:23:00Z
+make_remote_ref "$old_unit" 928 "$(date -u -d '3 minutes ago' '+%Y-%m-%dT%H:%M:%SZ')"
+make_remote_ref "$new_unit" 928 "$(date -u -d '2 minutes ago' '+%Y-%m-%dT%H:%M:%SZ')"
+make_remote_ref "$foreign_unit" 920 "$(date -u -d '1 minute ago' '+%Y-%m-%dT%H:%M:%SZ')"
 
 SCOPED_SSH_LOG="$SCOPED_DIR/ssh.log" PATH="$SCOPED_DIR/bin:$PATH" \
   UU_LOCAL_FILES="$SCOPED_DIR" UU_JOB_STATE_DIR="$SCOPED_DIR/jobs" \
