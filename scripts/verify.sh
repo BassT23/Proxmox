@@ -47,6 +47,8 @@ shell_tests=(
   tests/test-initial-inventory-guest-preflight.sh
   tests/test-pct-preflight-shell.sh
   tests/test-update-guest-internet-retry.sh
+  tests/test-update-guest-internet-ssh-quoting.sh
+  tests/test-dpkg-repair-ssh-quoting.sh
   tests/test-product-version-identity.sh
   tests/test-mail-renderer.sh
   tests/test-notification-ansi-boundary.sh
