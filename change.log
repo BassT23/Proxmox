@@ -114,6 +114,8 @@ Fixed:
 - The welcome screen prints `Available Updates: none` when nothing is pending
   and no reboot is needed, instead of the header and the S / N legend above
   an empty list.
+- `cleanup_remote_ref` declares `prune_lock` in its own `local` (ShellCheck SC2318,
+  which failed the lint workflow).
 - The welcome screen no longer hides a pending reboot. Since the welcome
   summary was rendered from status.json (16 sep 2026) a host that only needed
   a reboot was never listed, and the host line had no reboot mark at all (the
@@ -164,6 +166,10 @@ Fixed:
   node that cannot be reached keeps its reference for a later retry. This runs
   when a node run is registered and with every job listing. The limits can be
   changed with `UU_REMOTE_REF_DONE_DAYS` and `UU_REMOTE_REF_PENDING_DAYS`.
+- Remote reconciliation now validates persisted worker workspaces and
+  canonical owner-node mappings before reading remote artifacts or removing a
+  worker workspace; invalid or ambiguous references remain pending and fail
+  closed.
 - Issue #402: single-target numeric VMIDs from 3 through 9 digits are accepted;
   shorter, longer, and nonnumeric target arguments remain rejected.
 - Issue #403: single-target updates for guests on another cluster node reuse

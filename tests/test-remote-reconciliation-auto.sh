@@ -3,10 +3,18 @@ set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
-REMOTE_DIR=$(mktemp -d /tmp/ultimate-updater-auto-reconcile-XXXXXX)
+REMOTE_DIR="/tmp/ultimate-updater-update-node-$$-410-2"
 trap 'rm -rf -- "$WORK_DIR" "$REMOTE_DIR"' EXIT
 
 mkdir -p "$WORK_DIR/jobs/remote" "$WORK_DIR/bin"
+cat > "$WORK_DIR/corosync.conf" <<'EOF'
+node {
+  name: test-node2
+  ring0_addr: 127.0.0.1
+}
+EOF
+export UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh"
+export UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf"
 printf '%s\n' '{"schema_version":1,"generated_at":"2026-10-18T15:00:00Z","targets":[{"id":"986","type":"lxc","node":"test-node2","name":"fixture","check_status":"ok","reachable":true,"updates":{"available":0},"package_data_invalidated":true,"package_mutation_in_progress":true,"last_update":{"status":"old"}}]}' > "$WORK_DIR/status.json"
 touch "$WORK_DIR/update.conf"
 
@@ -48,7 +56,8 @@ export PATH="$WORK_DIR/bin:$PATH"
 export SSH_LOG="$WORK_DIR/ssh.log"
 
 make_remote_job() {
-  local unit="$1" state="$2" exit_code="$3"
+  local unit="$1" state="$2" exit_code="$3" workspace
+  workspace="$REMOTE_DIR"
   cat > "$WORK_DIR/jobs/remote/$unit.ref" <<EOF
 schema_version=1
 unit=$unit
@@ -58,16 +67,16 @@ owner_host=127.0.0.1
 port=22
 registered_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 status_refresh=pending
-workspace=$REMOTE_DIR/$unit
+workspace=$workspace
 EOF
-  mkdir -p "$REMOTE_DIR/$unit"
+  mkdir -p "$workspace"
   {
     printf 'schema_version=1\nunit=%s\ntarget=986\nstate=%s\n' "$unit" "$state"
     printf 'started_at=2026-10-18T15:01:00Z\nfinished_at=%s\n' \
       "$([[ "$state" == running ]] && printf '' || printf '2026-10-18T15:02:00Z')"
     printf 'exit_code=%s\ntype=update\nmessage=fixture\nsource=remote\ninteractive=false\n' "$exit_code"
   } > "$WORK_DIR/jobs/remote/$unit.state"
-  printf '%s\n' '{"schema_version":1,"generated_at":"2026-10-18T15:02:00Z","targets":[{"id":"986","type":"lxc","node":"test-node2","name":"fixture","check_status":"ok","reachable":true,"updates":{"available":0},"package_data_invalidated":false,"package_mutation_generation":3,"package_mutation_in_progress":false,"package_mutation_operation_id":"uu-op-fixture","package_checked_at":"2026-10-18T15:02:00Z","packages":[],"last_update":{"status":"success","timestamp":"2026-10-18T15:02:00Z","exit_code":0,"pending_before":6}}]}' > "$REMOTE_DIR/$unit/status.json"
+  printf '%s\n' '{"schema_version":1,"generated_at":"2026-10-18T15:02:00Z","targets":[{"id":"986","type":"lxc","node":"test-node2","name":"fixture","check_status":"ok","reachable":true,"updates":{"available":0},"package_data_invalidated":false,"package_mutation_generation":3,"package_mutation_in_progress":false,"package_mutation_operation_id":"uu-op-fixture","package_checked_at":"2026-10-18T15:02:00Z","packages":[],"last_update":{"status":"success","timestamp":"2026-10-18T15:02:00Z","exit_code":0,"pending_before":6}}]}' > "$workspace/status.json"
 }
 
 run_status() {
@@ -96,7 +105,7 @@ assert record["package_mutation_in_progress"] is False
 assert record["last_update"]["pending_before"] == 6
 PY
 [[ $(wc -l < "$WORK_DIR/import.log") -eq 1 ]]
-test ! -e "$REMOTE_DIR/ultimate-updater-update-986-auto"
+test ! -e "$REMOTE_DIR"
 
 # A second normal status read is idempotent and must not import twice.
 run_status
@@ -123,7 +132,7 @@ UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_REMOTE_JOB_STATE_DIR="$WORK_DIR/jobs/remote
 make_remote_job ultimate-updater-update-986-running running ''
 run_status
 grep -Fxq 'status_refresh=pending' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-running.ref"
-test -e "$REMOTE_DIR/ultimate-updater-update-986-running"
+test -e "$REMOTE_DIR"
 [[ $(wc -l < "$WORK_DIR/import.log") -eq 1 ]]
 
 # A temporary transport failure remains retryable and succeeds on the next
@@ -131,7 +140,7 @@ test -e "$REMOTE_DIR/ultimate-updater-update-986-running"
 make_remote_job ultimate-updater-update-986-retry completed 0
 SSH_DOWN=true run_status
 grep -Fxq 'status_refresh=pending' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-retry.ref"
-test -e "$REMOTE_DIR/ultimate-updater-update-986-retry"
+test -e "$REMOTE_DIR"
 [[ $(wc -l < "$WORK_DIR/import.log") -eq 1 ]]
 run_status
 grep -Fxq 'status_refresh=done' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-retry.ref"

@@ -120,8 +120,8 @@ present "$new_pending"
 test -d "$WS_new_pending"
 present "$with_state"          # owned by the job retention
 present "$refreshing"          # an import is running
-# A pending reference with a foreign path loses the reference but not that path.
-absent "$foreign"
+# A pending reference with a foreign path is retained and cannot trigger cleanup.
+present "$foreign"
 test -d "$WS_foreign"
 # The reference whose node was unreachable in the first pass is retired now that it answers.
 absent "$down_pending"

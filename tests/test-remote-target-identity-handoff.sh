@@ -10,6 +10,14 @@ IMPORT_COPY="$WORK_DIR/imported.json"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 mkdir -p "$WORK_DIR/jobs/remote" "$WORK_DIR/bin"
+cat > "$WORK_DIR/corosync.conf" <<'EOF'
+node {
+  name: Proxmox-Test-2
+  ring0_addr: 127.0.0.1
+}
+EOF
+export UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh"
+export UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf"
 
 write_controller_status() {
   printf '%s\n' '{"schema_version":1,"targets":[{"id":"928","type":"lxc","node":"Proxmox-Test-2","name":"uu-e2e-remote","check_status":"ok","reachable":true,"updates":{"available":0},"package_checked_at":"2026-10-27T05:00:00Z","package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false}]}' > "$WORK_DIR/status.json"

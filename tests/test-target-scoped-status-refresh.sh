@@ -6,8 +6,17 @@ WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 SCOPED_DIR="$WORK_DIR/scoped"
-REMOTE_DIR="$WORK_DIR/remote"
+REMOTE_DIR="/tmp/ultimate-updater-update-node-$$-410-3"
+trap 'rm -rf -- "$WORK_DIR" "$REMOTE_DIR"' EXIT
 mkdir -p "$SCOPED_DIR/jobs/remote" "$SCOPED_DIR/bin" "$REMOTE_DIR"
+cat > "$SCOPED_DIR/corosync.conf" <<'EOF'
+node {
+  name: test-node2
+  ring0_addr: 127.0.0.1
+}
+EOF
+export UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh"
+export UU_COROSYNC_CONFIG_FILE="$SCOPED_DIR/corosync.conf"
 cp -- "$ROOT_DIR/ultimate-updater" "$ROOT_DIR/job-runner.sh" "$SCOPED_DIR/"
 
 cat > "$SCOPED_DIR/status-model.sh" <<'EOF'
@@ -44,7 +53,8 @@ printf '%s\n' '{"schema_version":1,"targets":[{"id":"928","type":"lxc","node":"P
 touch "$SCOPED_DIR/update.conf"
 
 make_remote_ref() {
-  local unit="$1" target="$2" registered_at="$3"
+  local unit="$1" target="$2" registered_at="$3" workspace
+  workspace="$REMOTE_DIR"
   cat > "$SCOPED_DIR/jobs/remote/$unit.ref" <<EOF
 schema_version=1
 unit=$unit
@@ -54,10 +64,10 @@ owner_host=127.0.0.1
 port=22
 registered_at=$registered_at
 status_refresh=pending
-workspace=$REMOTE_DIR/$unit
+workspace=$workspace
 EOF
-  mkdir -p "$REMOTE_DIR/$unit"
-  cat > "$REMOTE_DIR/$unit.state" <<EOF
+  mkdir -p "$workspace"
+  cat > "$workspace/$unit.state" <<EOF
 unit=$unit
 target=$target
 state=completed
@@ -68,7 +78,7 @@ type=update
 source=remote
 interactive=false
 EOF
-  printf '%s\n' '{"schema_version":1,"targets":[{"id":"928","type":"lxc","node":"Proxmox-Test-2","name":"fixture","check_status":"ok","reachable":true,"updates":{"available":0},"package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"package_mutation_operation_id":"uu-op-scoped","package_checked_at":"2026-10-27T12:22:26Z","packages":[],"last_update":{"status":"success","timestamp":"2026-10-27T12:22:12Z","exit_code":0,"pending_before":6}}]}' > "$REMOTE_DIR/$unit/status.json"
+  printf '%s\n' '{"schema_version":1,"targets":[{"id":"928","type":"lxc","node":"Proxmox-Test-2","name":"fixture","check_status":"ok","reachable":true,"updates":{"available":0},"package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"package_mutation_operation_id":"uu-op-scoped","package_checked_at":"2026-10-27T12:22:26Z","packages":[],"last_update":{"status":"success","timestamp":"2026-10-27T12:22:12Z","exit_code":0,"pending_before":6}}]}' > "$workspace/status.json"
 }
 
 old_unit=ultimate-updater-update-928-old
