@@ -4,8 +4,9 @@
 # status.json renderer, a host with a pending reboot was listed even with no
 # updates ("Host : name" plus "Reboot required"). The renderer listed only
 # targets with updates and tagged only guest lines. A checked target with
-# reboot_required is listed without updates, the host header carries the Reboot
-# tag, and a target that was not checked successfully is still left out.
+# reboot_required is listed without updates, a host that needs a reboot is
+# written as before ("Host : name", then " Reboot required" on its own line),
+# and a target that was not checked successfully is still left out.
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -24,6 +25,8 @@ fail() {
 }
 
 has_line() { grep -Fxq -- "$1" <<<"$output" || fail "missing line: '$1'"; }
+# the line right after a given line
+next_is() { [[ "$(grep -Fx -A1 -- "$1" <<<"$output" | sed -n 2p)" == "$2" ]] || fail "'$2' does not follow '$1'"; }
 lacks() { if grep -Fq -- "$1" <<<"$output"; then fail "unexpected text: '$1'"; fi; }
 
 # 1. A host that only needs a reboot is listed with the tag and no count.
@@ -38,7 +41,8 @@ cat > "$WORK_DIR/status.json" <<'JSON'
 ]}
 JSON
 output=$(render)
-has_line 'alpha  Reboot required'
+has_line 'Host : alpha'
+next_is 'Host : alpha' ' Reboot required'
 has_line 'beta'
 has_line '  210 storage Updates:0  Reboot'
 lacks 'gamma'
@@ -53,8 +57,10 @@ cat > "$WORK_DIR/status.json" <<'JSON'
 ]}
 JSON
 output=$(render)
-has_line 'alpha  S:1 N:2  Reboot required'
-has_line 'beta  Updates:4  Reboot required'
+has_line 'Host : alpha  S:1 N:2'
+next_is 'Host : alpha  S:1 N:2' ' Reboot required'
+has_line 'Host : beta  Updates:4'
+next_is 'Host : beta  Updates:4' ' Reboot required'
 
 # 3. Only a successful check counts: an error, an offline or an unreachable
 #    target is never listed for its reboot flag alone.

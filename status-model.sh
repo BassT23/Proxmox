@@ -2349,7 +2349,11 @@ def guest_line(target, name_width, id_width):
     return paint(line[:len(prefix)], "green") + line[len(prefix):]
 
 def host_header(node, host):
-    header = paint(node, "cyan")
+    reboot = host is not None and host.get("reboot_required") is True
+    if reboot:
+        header = f"{paint('Host', 'cyan')} : {paint(node, 'green')}"
+    else:
+        header = paint(node, "cyan")
     if host is not None and positive_updates(host):
         if "normal_updates" in host or "security_updates" in host:
             header += f"  {paint(metric(host, 'security_updates', 'S'), 'orange')} {metric(host, 'normal_updates', 'N')}"
@@ -2358,8 +2362,8 @@ def host_header(node, host):
             available = values.get("available") if isinstance(values, dict) else None
             if isinstance(available, int) and not isinstance(available, bool):
                 header += f"  Updates:{available}"
-    if host is not None and host.get("reboot_required") is True:
-        header += f"  {paint('Reboot required', 'orange')}"
+    if reboot:
+        header += "\n" + paint(" Reboot required", "orange")
     return header
 
 rendered_nodes = []
