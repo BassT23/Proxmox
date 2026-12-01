@@ -766,11 +766,11 @@ DPKG_REPAIR_RUN_SSH() {
   case "$action" in
     audit)
       UU_SSH_COMMAND_TIMEOUT="$DPKG_REPAIR_TIMEOUT" \
-        RUN_SSH_COMMAND "$host" "$port" "$user" bash -c 'dpkg --audit'
+        RUN_SSH_COMMAND "$host" "$port" "$user" 'dpkg --audit'
       ;;
     repair)
       UU_SSH_COMMAND_TIMEOUT="$DPKG_REPAIR_TIMEOUT" \
-        RUN_SSH_COMMAND "$host" "$port" "$user" bash -c \
+        RUN_SSH_COMMAND "$host" "$port" "$user" \
         'DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold'
       ;;
     *) return 2 ;

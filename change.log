@@ -116,6 +116,10 @@ Fixed:
   `bash -c <command>` to ssh, which joins its arguments with spaces for the
   remote shell, so the guest ran a bare `ping` without a destination. The
   command is now sent as one string, as the check path already does.
+- The SSH VM DPKG audit and repair preflight now sends each command as one
+  remote command string as well, so the remote login shell receives the full
+  `dpkg --audit` and configuration command instead of splitting `bash -c`
+  arguments incorrectly.
 - A target that another node only observes could stay invalidated for good
   after one failed APT count (for example two nodes checking at the same
   moment and colliding on the APT lock). The record loses its package check
