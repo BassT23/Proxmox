@@ -1033,7 +1033,7 @@ UPDATE_GUEST_INTERNET_PCT() {
 UPDATE_GUEST_INTERNET_SSH() {
   local command
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_SSH_COMMAND "$1" "$2" "$3" bash -c "$command"
+  RUN_SSH_COMMAND "$1" "$2" "$3" "$command"
 }
 
 UPDATE_GUEST_INTERNET_QGA() {

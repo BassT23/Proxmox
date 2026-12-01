@@ -111,6 +111,11 @@ Improved:
   explicitly.
 
 Fixed:
+- The internet preflight of an SSH-managed VM always failed, so every such VM
+  was skipped with "Internet check fail". The retry probe passed
+  `bash -c <command>` to ssh, which joins its arguments with spaces for the
+  remote shell, so the guest ran a bare `ping` without a destination. The
+  command is now sent as one string, as the check path already does.
 - A target that another node only observes could stay invalidated for good
   after one failed APT count (for example two nodes checking at the same
   moment and colliding on the APT lock). The record loses its package check
