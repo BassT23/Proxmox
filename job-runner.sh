@@ -925,7 +925,8 @@ cleanup_completed_jobs() {
 # References that still have a local job state, or are being refreshed, are left
 # alone. Best effort, like the retention above.
 cleanup_remote_ref() {
-  local file="$1" prune_lock="${file}.prune.lock"
+  local file="$1"
+  local prune_lock="${file}.prune.lock"
   # mkdir is the per-reference atomic acquisition.  The EXIT trap covers every
   # normal error path inside the isolated cleanup attempt.
   mkdir "$prune_lock" 2>/dev/null || return 0

@@ -111,6 +111,8 @@ Improved:
   explicitly.
 
 Fixed:
+- `cleanup_remote_ref` declares `prune_lock` in its own `local` (ShellCheck SC2318,
+  which failed the lint workflow).
 - The welcome screen no longer hides a pending reboot. Since the welcome
   summary was rendered from status.json (16 sep 2026) a host that only needed
   a reboot was never listed, and the host line had no reboot mark at all (the
