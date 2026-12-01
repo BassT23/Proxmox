@@ -111,6 +111,13 @@ Improved:
   explicitly.
 
 Fixed:
+- The welcome screen no longer hides a pending reboot. Since the welcome
+  summary was rendered from status.json (16 sep 2026) a host that only needed
+  a reboot was never listed, and the host line had no reboot mark at all (the
+  earlier summary printed "Reboot required" under the host). A checked target
+  with `reboot_required` is now listed even with no updates, and the host line
+  carries the same `Reboot` mark as the guest lines. Targets that were not
+  checked successfully are still left out.
 - A target that another node only observes could stay invalidated for good
   after one failed APT count (for example two nodes checking at the same
   moment and colliding on the APT lock). The record loses its package check

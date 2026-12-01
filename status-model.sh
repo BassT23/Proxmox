@@ -2278,6 +2278,9 @@ def positive_updates(target):
     available = values.get("available") if isinstance(values, dict) else None
     return isinstance(available, int) and not isinstance(available, bool) and available > 0
 
+def needs_listing(target):
+    return positive_updates(target) or target.get("reboot_required") is True
+
 def natural_key(value):
     return [int(part) if part.isdigit() else part.casefold()
             for part in re.split(r"(\d+)", str(value))]
@@ -2303,17 +2306,18 @@ external_targets = []
 for target in checked_targets:
     kind = str(target.get("type") or "external").lower()
     if kind == "external":
-        if positive_updates(target):
+        if needs_listing(target):
             external_targets.append(target)
-    elif positive_updates(target):
+    elif needs_listing(target):
         node_targets.setdefault(target_node(target) or "Unassigned", []).append(target)
 
-# A checked host with no own updates still heads a node block when one of its
-# guests has updates. It contributes no fabricated count of its own.
+# A checked host with no own updates and no pending reboot still heads a node
+# block when one of its guests is listed. It contributes no fabricated count
+# of its own.
 for target in checked_targets:
     if str(target.get("type") or "").lower() == "host":
         node = target_node(target) or "Unassigned"
-        if node in node_targets and not positive_updates(target):
+        if node in node_targets and not needs_listing(target):
             node_targets[node].append(target)
 
 def metric(target, field, prefix):
@@ -2354,6 +2358,8 @@ def host_header(node, host):
             available = values.get("available") if isinstance(values, dict) else None
             if isinstance(available, int) and not isinstance(available, bool):
                 header += f"  Updates:{available}"
+    if host is not None and host.get("reboot_required") is True:
+        header += f"  {paint('Reboot', 'orange')}"
     return header
 
 rendered_nodes = []
