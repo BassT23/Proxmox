@@ -1567,7 +1567,7 @@ GET_BACKUP_STORAGE () {
 # Snapshot/Backup
 CAPTURE_POST_UPDATE_STATUS() {
   local target="$1" kind="$2" refresh_rc=0 artifact_dir
-  [[ "${UU_POST_UPDATE_STATUS_CAPTURE:-false}" == true ]] || return 0
+  [[ "${UU_POST_UPDATE_STATUS_CAPTURE:-true}" == false ]] && return 0
   artifact_dir="${UU_REMOTE_WORK_DIR:-$TEMP_STATE_DIR}"
   if ! mkdir -p -- "$artifact_dir" "$TEMP_STATE_DIR"; then
     # A failed artifact directory setup is an incomplete capture.  Preserve a
@@ -2738,6 +2738,11 @@ UPDATE_HOST () {
   fi
   if [[ "${host_node,,}" != "${local_node,,}" ]]; then
     MARK_PACKAGE_DATA_MUTATION_COMPLETE "host:$host_node" host "$host_node" "$remote_operation_id" || UPDATE_FAILURE=true
+    # The node result is imported only after the reservation is released, and a
+    # failed import stays pending for a later retry.
+    if [[ "$remote_handoff_rc" -eq 0 && -n "$remote_workspace" && -n "$remote_job_unit" && -x "$LOCAL_FILES/job-runner.sh" ]]; then
+      "$LOCAL_FILES/job-runner.sh" reconcile-remote "$remote_job_unit" >/dev/null 2>&1 || true
+    fi
   fi
   return "${REMOTE_UPDATE_STATUS:-0}"
 }

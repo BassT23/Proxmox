@@ -127,6 +127,12 @@ Fixed:
   exits 0 or 10 no longer ends the cluster run with "Update result was not
   recorded", and exit 10 (nothing to update) is stored as
   `completed_with_warnings` instead of `failed`.
+- A plain `update` run from the command line now refreshes every guest it
+  handled (updated or skipped) right after its reservation is completed, and
+  imports a remote node's result itself once the node reservation is
+  completed. Before, both refreshes started only from the Web UI, so a CLI run
+  left all guests and the other node reported as pending until the next check.
+  `UU_POST_UPDATE_STATUS_CAPTURE=false` turns the guest refresh off.
 - APT checks no longer count phased updates that the update run defers, so a
   successful update no longer leaves them reported as pending. With
   `INCLUDE_PHASED_UPDATES="true"` they are counted, in both the python-apt

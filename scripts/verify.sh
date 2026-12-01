@@ -68,6 +68,8 @@ shell_tests=(
   tests/test-update-host-noop-adopts-operation.sh
   tests/test-cluster-host-reservation.sh
   tests/test-cluster-final-result.sh
+  tests/test-cluster-node-handback-reconcile.sh
+  tests/test-cli-post-update-capture-default.sh
   tests/test-update-invalidation-fail-closed.sh
   tests/test-legacy-status-invalidation.sh
   tests/test-update-log-cleanup.sh
