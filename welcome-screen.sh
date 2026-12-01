@@ -212,10 +212,15 @@ if TIME_CALCULTION; then
   echo
 fi
 if [[ -f "$LOCAL_FILES/status.json" ]]; then
-  echo -e "${OR}Available Updates:${CL}"
-  echo -e "S = Security / N = Normal"
-  echo
-  UU_WELCOME_COLOR=always STATUS_MODEL_RENDER_WELCOME "$LOCAL_FILES/status.json"
+  WELCOME_UPDATES="$(UU_WELCOME_COLOR=always STATUS_MODEL_RENDER_WELCOME "$LOCAL_FILES/status.json")"
+  if [[ -n "${WELCOME_UPDATES//[[:space:]]/}" ]]; then
+    echo -e "${OR}Available Updates:${CL}"
+    echo -e "S = Security / N = Normal"
+    echo
+    printf '%s\n' "$WELCOME_UPDATES"
+  else
+    echo -e "${OR}Available Updates:${CL} none"
+  fi
   echo
 fi
 

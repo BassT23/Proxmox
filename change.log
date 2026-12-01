@@ -111,6 +111,9 @@ Improved:
   explicitly.
 
 Fixed:
+- The welcome screen prints `Available Updates: none` when nothing is pending
+  and no reboot is needed, instead of the header and the S / N legend above
+  an empty list.
 - The welcome screen no longer hides a pending reboot. Since the welcome
   summary was rendered from status.json (16 sep 2026) a host that only needed
   a reboot was never listed, and the host line had no reboot mark at all (the
