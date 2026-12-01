@@ -6,6 +6,14 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 mkdir -p "$WORK_DIR/local" "$WORK_DIR/jobs/remote" "$WORK_DIR/bin"
+cat > "$WORK_DIR/corosync.conf" <<'EOF'
+node {
+  name: node2
+  ring0_addr: 10.0.0.2
+}
+EOF
+export UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh"
+export UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf"
 cp "$ROOT_DIR/job-runner.sh" "$WORK_DIR/local/job-runner.sh"
 chmod 755 "$WORK_DIR/local/job-runner.sh"
 touch "$WORK_DIR/local/update.conf"
