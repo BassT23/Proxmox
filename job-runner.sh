@@ -309,6 +309,33 @@ valid_remote_value() {
   [[ -n "$1" && "$1" != *[!A-Za-z0-9_.:-]* ]]
 }
 
+REMOTE_CONTEXT_WORKSPACE=""
+REMOTE_CONTEXT_OWNER_NODE=""
+REMOTE_CONTEXT_OWNER_HOST=""
+REMOTE_CONTEXT_PORT=""
+
+remote_reconciliation_context_valid() {
+  local ref_file="$1" unit workspace owner_node owner_host port
+  REMOTE_CONTEXT_WORKSPACE=""
+  REMOTE_CONTEXT_OWNER_NODE=""
+  REMOTE_CONTEXT_OWNER_HOST=""
+  REMOTE_CONTEXT_PORT=""
+  [[ -f "$ref_file" && -r "$ref_file" ]] || return 1
+  unit=$(state_value "$ref_file" unit 2>/dev/null || printf '')
+  valid_unit "$unit" || return 1
+  workspace=$(state_value "$ref_file" workspace 2>/dev/null || printf '')
+  [[ -z "$workspace" ||
+    "$workspace" =~ ^/tmp/ultimate-updater-update-node-[0-9]+-[0-9]+-[0-9]+$ ]] || return 1
+  owner_node=$(state_value "$ref_file" owner_node 2>/dev/null || printf '')
+  owner_host=$(state_value "$ref_file" owner_host 2>/dev/null || printf '')
+  port=$(state_value "$ref_file" port 2>/dev/null || printf '')
+  remote_owner_identity_valid "$owner_node" "$owner_host" "$port" || return 1
+  REMOTE_CONTEXT_WORKSPACE="$workspace"
+  REMOTE_CONTEXT_OWNER_NODE="$owner_node"
+  REMOTE_CONTEXT_OWNER_HOST="$owner_host"
+  REMOTE_CONTEXT_PORT="$port"
+}
+
 write_remote_ref() {
   local unit="$1" target="$2" owner_node="$3" owner_host="$4" port="$5" workspace="${6:-}" file temp
   valid_unit "$unit" || return 2
@@ -349,7 +376,7 @@ mark_remote_status_refresh() {
 
 refresh_remote_target_status() {
   local unit="$1" owner_node="$2" target="$3" refresh_state refresh_rc=0 lock
-  local ref_file workspace local_status_file remote_status_file filtered_status_file prune_lock
+  local ref_file workspace local_status_file remote_status_file filtered_status_file prune_lock owner_host port
   local expected_status_target expected_node
   ref_file=$(remote_ref_file "$unit")
   refresh_state=$(state_value "$ref_file" status_refresh)
@@ -366,7 +393,18 @@ refresh_remote_target_status() {
     rmdir "$prune_lock" 2>/dev/null || true
     return 0
   fi
-  workspace=$(state_value "$ref_file" workspace)
+  if ! remote_reconciliation_context_valid "$ref_file"; then
+    printf 'Remote reconciliation context is invalid for %s; keeping the reference pending.\n' \
+      "$target" >&2
+    mark_remote_status_refresh "$unit" pending || true
+    rmdir "$lock" 2>/dev/null || true
+    rmdir "$prune_lock" 2>/dev/null || true
+    return 0
+  fi
+  workspace="$REMOTE_CONTEXT_WORKSPACE"
+  owner_node="$REMOTE_CONTEXT_OWNER_NODE"
+  owner_host="$REMOTE_CONTEXT_OWNER_HOST"
+  port="$REMOTE_CONTEXT_PORT"
   if [[ ( "$target" =~ ^[0-9]+$ || "$target" == node-* ) && -n "$workspace" && -x "$CHECK_CLI" ]]; then
     local_status_file=$(mktemp)
     remote_status_file="$workspace/status.json"
@@ -384,8 +422,8 @@ refresh_remote_target_status() {
       expected_node="${target#node-}"
       expected_status_target="host:$expected_node"
     fi
-    if remote_node_ssh "$(state_value "$ref_file" owner_node)" \
-      "$(state_value "$ref_file" owner_host)" "$(state_value "$ref_file" port)" \
+    if remote_node_ssh "$owner_node" \
+      "$owner_host" "$port" \
       "cat $(printf '%q' "$remote_status_file")" > "$local_status_file" 2>/dev/null &&
       [[ -s "$local_status_file" ]]; then
       if [[ "$target" =~ ^[0-9]+$ ]]; then
@@ -444,11 +482,11 @@ PY
         # Read the capture marker for compatibility/diagnostics, but do not
         # let a non-zero update result turn a successful status import into a
         # failed reconciliation.
-        remote_node_ssh "$(state_value "$ref_file" owner_node)" \
-          "$(state_value "$ref_file" owner_host)" "$(state_value "$ref_file" port)" \
+        remote_node_ssh "$owner_node" \
+          "$owner_host" "$port" \
           "cat $(printf '%q' "$workspace/post-update-status.rc")" >/dev/null 2>&1 || true
-        remote_node_ssh "$(state_value "$ref_file" owner_node)" \
-          "$(state_value "$ref_file" owner_host)" "$(state_value "$ref_file" port)" \
+        remote_node_ssh "$owner_node" \
+          "$owner_host" "$port" \
           "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || true
       else
         refresh_rc=1
@@ -493,6 +531,10 @@ remote_ref_line() {
   [[ "$ref_unit" == "$unit" ]] || return 1
   valid_remote_value "$owner_node" && valid_remote_value "$owner_host" || return 1
   [[ "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]] || return 1
+  remote_reconciliation_context_valid "$file" || return 1
+  owner_node="$REMOTE_CONTEXT_OWNER_NODE"
+  owner_host="$REMOTE_CONTEXT_OWNER_HOST"
+  port="$REMOTE_CONTEXT_PORT"
   printf '%s\t%s\t%s\t%s\t%s\n' \
     "$ref_unit" "$(state_value "$file" target)" "$owner_node" "$owner_host" "$port"
 }
@@ -526,6 +568,14 @@ remote_state_line() {
   local ref_file registered_at
   ref_file=$(remote_ref_file "$unit")
   registered_at=$(state_value "$ref_file" registered_at)
+  if ! remote_reconciliation_context_valid "$ref_file"; then
+    printf '%s\t%s\tremote_unavailable\t%s\t\t\t%s\n' \
+      "$unit" "$target" "${registered_at:-$(now)}" "$(state_value "$ref_file" owner_node 2>/dev/null || printf '')"
+    return 0
+  fi
+  owner_node="$REMOTE_CONTEXT_OWNER_NODE"
+  owner_host="$REMOTE_CONTEXT_OWNER_HOST"
+  port="$REMOTE_CONTEXT_PORT"
   printf -v remote_command 'if [[ -f %q ]]; then cat %q; else exit 1; fi' \
     "$remote_state_file" "$remote_state_file"
   if output=$(remote_node_ssh "$owner_node" "$owner_host" "$port" \
@@ -902,15 +952,14 @@ cleanup_remote_ref() {
         ;;
       pending)
         (( now_epoch - epoch > pending_days * 86400 )) || exit 0
-        workspace=$(state_value "$file" workspace 2>/dev/null || printf '')
-        if [[ "$workspace" =~ ^/tmp/ultimate-updater-update-node-[0-9]+-[0-9]+-[0-9]+$ ]]; then
-          owner_node=$(state_value "$file" owner_node 2>/dev/null || printf '')
-          owner_host=$(state_value "$file" owner_host 2>/dev/null || printf '')
-          port=$(state_value "$file" port 2>/dev/null || printf '')
-          remote_owner_identity_valid "$owner_node" "$owner_host" "$port" || exit 0
-          remote_node_ssh "$owner_node" "$owner_host" "$port" \
-            "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || exit 0
-        fi
+        remote_reconciliation_context_valid "$file" || exit 0
+        workspace="$REMOTE_CONTEXT_WORKSPACE"
+        [[ -n "$workspace" ]] || exit 0
+        owner_node="$REMOTE_CONTEXT_OWNER_NODE"
+        owner_host="$REMOTE_CONTEXT_OWNER_HOST"
+        port="$REMOTE_CONTEXT_PORT"
+        remote_node_ssh "$owner_node" "$owner_host" "$port" \
+          "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || exit 0
         ;;
       *) exit 0 ;;
     esac
