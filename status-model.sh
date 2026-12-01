@@ -2359,7 +2359,7 @@ def host_header(node, host):
             if isinstance(available, int) and not isinstance(available, bool):
                 header += f"  Updates:{available}"
     if host is not None and host.get("reboot_required") is True:
-        header += f"  {paint('Reboot', 'orange')}"
+        header += f"  {paint('Reboot required', 'orange')}"
     return header
 
 rendered_nodes = []

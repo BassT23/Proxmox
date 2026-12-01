@@ -38,7 +38,7 @@ cat > "$WORK_DIR/status.json" <<'JSON'
 ]}
 JSON
 output=$(render)
-has_line 'alpha  Reboot'
+has_line 'alpha  Reboot required'
 has_line 'beta'
 has_line '  210 storage Updates:0  Reboot'
 lacks 'gamma'
@@ -53,8 +53,8 @@ cat > "$WORK_DIR/status.json" <<'JSON'
 ]}
 JSON
 output=$(render)
-has_line 'alpha  S:1 N:2  Reboot'
-has_line 'beta  Updates:4  Reboot'
+has_line 'alpha  S:1 N:2  Reboot required'
+has_line 'beta  Updates:4  Reboot required'
 
 # 3. Only a successful check counts: an error, an offline or an unreachable
 #    target is never listed for its reboot flag alone.
