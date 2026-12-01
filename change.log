@@ -120,6 +120,16 @@ Fixed:
   result with full provenance, taken outside a mutation, now replaces such a
   record. Records with a reservation, an operation ID, an active mutation or a
   package check time keep their existing rules.
+- The welcome screen's "Last Update Check" age and its list now come from the
+  same file. The age was the modification time of `check-output`, which every
+  run rewrites (partial runs and the cluster hand-back included), while the list
+  is rendered from `status.json`, so the two were not aligned: the age could be
+  newer than some of the checks behind the list. It is now the oldest
+  `package_checked_at` in `status.json`. When the checks are far apart the
+  oldest system is named and the most recent age is added, for example
+  `Last Update Check: 3 day(s) ago (pve), most recent 15 minute(s) ago`, so
+  one old check is not read as the age of all of them. `check-output` is only
+  the fallback when `status.json` has no usable timestamp.
 - Issue #402: single-target numeric VMIDs from 3 through 9 digits are accepted;
   shorter, longer, and nonnumeric target arguments remain rejected.
 - Issue #403: single-target updates for guests on another cluster node reuse

@@ -70,6 +70,7 @@ shell_tests=(
   tests/test-cluster-final-result.sh
   tests/test-cluster-node-handback-reconcile.sh
   tests/test-cli-post-update-capture-default.sh
+  tests/test-welcome-age-from-status.sh
   tests/test-update-invalidation-fail-closed.sh
   tests/test-status-import-error-invalidation.sh
   tests/test-legacy-status-invalidation.sh
