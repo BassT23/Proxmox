@@ -111,6 +111,7 @@ from `/etc/ultimate-updater/exit` after success or failure.
 The Web UI port and HTTPS settings live in the root-owned
 `/etc/ultimate-updater/web-ui.conf`. The default port is `8765`. Use the
 provided CLI setter to change it, then restart
-`ultimate-updater-web.service`. See [Web UI](web-ui.md).
+`ultimate-updater-web.service`. `WEB_UI_ENABLED=false` in the same file keeps
+the installer from enabling or starting the service. See [Web UI](web-ui.md).
 
 Related: [Checks and updates](checks-and-updates.md), [Advanced operation](advanced.md).

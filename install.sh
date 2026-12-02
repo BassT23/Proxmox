@@ -329,7 +329,17 @@ CHECK_ROOT () {
 }
 
 SETUP_WEB_SERVICE () {
-  local action="${1:-start}" port
+  local action="${1:-start}" port enabled
+
+  # WEB_UI_ENABLED=false in web-ui.conf (default true) keeps the service
+  # untouched: no enable, no start, no restart. A running one is not stopped.
+  if [[ -x "$WEB_UI_PORT_SCRIPT" ]]; then
+    enabled=$("$WEB_UI_PORT_SCRIPT" enabled) || return 1
+    if [[ "$enabled" == false ]]; then
+      echo "Web UI service not enabled or started (WEB_UI_ENABLED=false in /etc/ultimate-updater/web-ui.conf)."
+      return 0
+    fi
+  fi
 
   if [[ ! -f "$WEB_SERVICE_PATH" || ! -f "$LOCAL_FILES/web-ui/server.py" ]]; then
     echo -e "⚠${OR:-} Web UI service files are incomplete${CL:-}" >&2
