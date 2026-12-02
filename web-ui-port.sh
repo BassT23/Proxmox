@@ -5,7 +5,7 @@ set -euo pipefail
 WEB_UI_CONFIG_FILE="${WEB_UI_CONFIG_FILE:-/etc/ultimate-updater/web-ui.conf}"
 WEB_UI_DEFAULT_PORT=8765
 
-usage() { printf 'Usage: %s get | set PORT | ensure | check\n' "$0" >&2; }
+usage() { printf 'Usage: %s get | set PORT | ensure | check | enabled\n' "$0" >&2; }
 
 valid_port() {
   [[ "$1" =~ ^[0-9]+$ ]] && (( 1 <= 10#$1 && 10#$1 <= 65535 ))
@@ -25,13 +25,35 @@ read_port() {
         value="${value#"${value%%[![:space:]]*}"}"
         value="${value%"${value##*[![:space:]]}"}"
         ;;
-      WEB_UI_HTTPS|WEB_UI_CERT_FILE|WEB_UI_KEY_FILE|WEB_UI_PAM_USER|WEB_UI_PUBLIC_ORIGIN|WEB_UI_TRUSTED_PROXY_CIDRS) ;;
+      WEB_UI_ENABLED|WEB_UI_HTTPS|WEB_UI_CERT_FILE|WEB_UI_KEY_FILE|WEB_UI_PAM_USER|WEB_UI_PUBLIC_ORIGIN|WEB_UI_TRUSTED_PROXY_CIDRS) ;;
       *) printf 'Unsupported Web UI config key: %s\n' "$key" >&2; return 64 ;;
     esac
   done < "$WEB_UI_CONFIG_FILE"
   [[ -n "$value" ]] || { printf 'WEB_UI_PORT is missing\n' >&2; return 64; }
   valid_port "$value" || { printf 'Invalid WEB_UI_PORT: %s\n' "$value" >&2; return 64; }
   printf '%s\n' "$((10#$value))"
+}
+
+# Prints true or false. A missing file or key means true (the service is
+# part of a normal install); any other value is rejected so a typo cannot
+# silently change what the installer does.
+read_enabled() {
+  local value="" seen=false line key
+  [[ -f "$WEB_UI_CONFIG_FILE" && -r "$WEB_UI_CONFIG_FILE" ]] || { printf 'true\n'; return; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "${line%%=*}" == WEB_UI_ENABLED && "$line" == *=* ]] || continue
+    [[ "$seen" == false ]] || { printf 'Duplicate WEB_UI_ENABLED setting\n' >&2; return 64; }
+    seen=true
+    value=${line#*=}
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    value="${value#[\"\']}"; value="${value%[\"\']}"
+  done < "$WEB_UI_CONFIG_FILE"
+  case "$value" in
+    "") [[ "$seen" == false ]] && printf 'true\n' || { printf 'Invalid WEB_UI_ENABLED: empty (expected true or false)\n' >&2; return 64; } ;;
+    true|false) printf '%s\n' "$value" ;;
+    *) printf 'Invalid WEB_UI_ENABLED: %s (expected true or false)\n' "$value" >&2; return 64 ;;
+  esac
 }
 
 own_pids() {
@@ -103,6 +125,7 @@ case "${1:-}" in
     write_config "$((10#$2))"
     printf 'Web UI port %s configured. Restart ultimate-updater-web.service to apply it.\n' "$((10#$2))"
     ;;
+  enabled) [[ $# -eq 1 ]] || { usage; exit 2; }; read_enabled ;;
   ensure) [[ $# -eq 1 ]] || { usage; exit 2; }; ensure_config ;;
   check) [[ $# -eq 1 ]] || { usage; exit 2; }; port=$(read_port); port_available "$port"; printf 'Web UI port %s available.\n' "$port" ;;
   *) usage; exit 2 ;;

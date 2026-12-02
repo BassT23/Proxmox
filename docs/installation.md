@@ -68,6 +68,12 @@ deployment, release and downstream workflow logic are intentionally excluded.
 4. Confirm `ultimate-updater-web.service` is active.
 5. Open `https://<proxmox-node>:8765/` and run a check before an update.
 
+To run without the Web UI, set `WEB_UI_ENABLED=false` in
+`/etc/ultimate-updater/web-ui.conf` (default `true`). The installer then no
+longer enables, starts or restarts `ultimate-updater-web.service`; a running
+service is not stopped, so use `systemctl disable --now` once. Checks, updates
+and the CLI do not need the service.
+
 To inspect help from the host, run `update -h` or `ultimate-updater --help`.
 
 ## Removing or repairing an installation

@@ -76,6 +76,7 @@ shell_tests=(
   tests/test-welcome-age-from-status.sh
   tests/test-welcome-reboot-required.sh
   tests/test-welcome-none-pending.sh
+  tests/test-web-ui-enabled.sh
   tests/test-update-invalidation-fail-closed.sh
   tests/test-status-import-error-invalidation.sh
   tests/test-legacy-status-invalidation.sh
