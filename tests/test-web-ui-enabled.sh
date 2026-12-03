@@ -26,9 +26,14 @@ printf 'WEB_UI_PORT=8876\nWEB_UI_ENABLED="false"\n' > "$CONFIG"
 printf 'WEB_UI_PORT=8876\nWEB_UI_ENABLED=true\n' > "$CONFIG"
 [[ "$(enabled)" == true ]]
 
-# A typo or a duplicate is refused instead of guessed.
+printf "WEB_UI_PORT=8876\nWEB_UI_ENABLED='false'\n" > "$CONFIG"
+[[ "$(enabled)" == false ]]
+
+# A typo, a duplicate or an unmatched or mismatched quote is refused instead of guessed.
 for bad in 'WEB_UI_ENABLED=no' 'WEB_UI_ENABLED=' 'WEB_UI_ENABLED=false
-WEB_UI_ENABLED=true'; do
+WEB_UI_ENABLED=true' 'WEB_UI_ENABLED="false' 'WEB_UI_ENABLED=false"' "WEB_UI_ENABLED='false" \
+  "WEB_UI_ENABLED=false'" "WEB_UI_ENABLED='false\"" "WEB_UI_ENABLED=\"false'" 'WEB_UI_ENABLED="' "WEB_UI_ENABLED='" \
+  'WEB_UI_ENABLED=""' "WEB_UI_ENABLED='true\"" 'WEB_UI_ENABLED="tr"ue'; do
   printf 'WEB_UI_PORT=8876\n%s\n' "$bad" > "$CONFIG"
   if enabled >/dev/null; then echo "accepted: <$bad>" >&2; exit 1; fi
 done
@@ -58,6 +63,27 @@ for action in start restart; do
   grep -Fxq "enable $WEB_SERVICE_NAME" "$STUB_LOG"
   grep -Fxq "$action $WEB_SERVICE_NAME" "$STUB_LOG"
 done
+
+# START_INITIAL_INVENTORY: with the Web UI off it must not leave a start_failed
+# marker, which would block the first inventory once the Web UI is enabled.
+eval "$(awk '/^START_INITIAL_INVENTORY \(\) \{$/{p=1} p{print} p&&/^}$/{exit}' "$ROOT_DIR/install.sh")"
+export INITIAL_INVENTORY_STATE_FILE="$WORK_DIR/state/initial-inventory.state"
+export INITIAL_INVENTORY_LOCK_FILE="$WORK_DIR/state/initial-inventory.lock"
+systemctl() { return 1; }
+
+printf 'WEB_UI_PORT=18876\nWEB_UI_ENABLED=false\n' > "$CONFIG"
+START_INITIAL_INVENTORY >/dev/null 2>&1
+[[ ! -e "$INITIAL_INVENTORY_STATE_FILE" ]] || { echo 'marker written with WEB_UI_ENABLED=false' >&2; exit 1; }
+
+printf 'WEB_UI_PORT=18876\nWEB_UI_ENABLED="false\n' > "$CONFIG"
+START_INITIAL_INVENTORY >/dev/null 2>&1
+[[ ! -e "$INITIAL_INVENTORY_STATE_FILE" ]] || { echo 'marker written with an invalid WEB_UI_ENABLED' >&2; exit 1; }
+
+# Control: Web UI on and the service not active keeps the existing failure marker.
+printf 'WEB_UI_PORT=18876\n' > "$CONFIG"
+START_INITIAL_INVENTORY >/dev/null 2>&1
+grep -Fxq 'state=start_failed' "$INITIAL_INVENTORY_STATE_FILE"
+rm -f "$INITIAL_INVENTORY_STATE_FILE"
 
 printf 'WEB_UI_PORT=18876\nWEB_UI_ENABLED=maybe\n' > "$CONFIG"
 if SETUP_WEB_SERVICE start >/dev/null 2>&1; then echo 'invalid WEB_UI_ENABLED did not fail the setup' >&2; exit 1; fi

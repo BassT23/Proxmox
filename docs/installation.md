@@ -71,8 +71,11 @@ deployment, release and downstream workflow logic are intentionally excluded.
 To run without the Web UI, set `WEB_UI_ENABLED=false` in
 `/etc/ultimate-updater/web-ui.conf` (default `true`). The installer then no
 longer enables, starts or restarts `ultimate-updater-web.service`; a running
-service is not stopped, so use `systemctl disable --now` once. Checks, updates
-and the CLI do not need the service.
+service is not stopped, so use `systemctl disable --now` once. The initial
+system inventory is skipped too and leaves no marker, so it still runs when
+the Web UI is enabled later. The value must be `true` or `false`, optionally
+in one matching pair of quotes; anything else is rejected. Checks, updates and
+the CLI do not need the service.
 
 To inspect help from the host, run `update -h` or `ultimate-updater --help`.
 

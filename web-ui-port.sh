@@ -47,7 +47,10 @@ read_enabled() {
     value=${line#*=}
     value="${value#"${value%%[![:space:]]*}"}"
     value="${value%"${value##*[![:space:]]}"}"
-    value="${value#[\"\']}"; value="${value%[\"\']}"
+    case "$value" in
+      \"*\"|\'*\') value=${value:1:${#value}-2} ;;
+      \"*|\'*|*\"|*\') printf 'Invalid WEB_UI_ENABLED: unmatched or mismatched quote\n' >&2; return 64 ;;
+    esac
   done < "$WEB_UI_CONFIG_FILE"
   case "$value" in
     "") [[ "$seen" == false ]] && printf 'true\n' || { printf 'Invalid WEB_UI_ENABLED: empty (expected true or false)\n' >&2; return 64; } ;;
