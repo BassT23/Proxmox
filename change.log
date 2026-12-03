@@ -6,7 +6,9 @@ Changelog:
 Added:
 - `WEB_UI_ENABLED=false` in `web-ui.conf` (default `true`, no change for
   existing installs) keeps the installer from enabling, starting or restarting
-  the Web UI service. Refs #413.
+  the Web UI service, and the initial system inventory is skipped without
+  writing a `start_failed` marker. Only `true` or `false`, optionally in one
+  matching pair of quotes, is accepted. Refs #413.
 - Dashboard action areas now explain Check, Update, and Bulk selection more
   clearly, separating node actions from bulk selection without repeating
   `BULK` in each guest row.

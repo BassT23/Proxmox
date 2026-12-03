@@ -379,7 +379,15 @@ MIGRATE_SCHEDULER_UNITS () {
 
 START_INITIAL_INVENTORY () {
   local job_runner="$LOCAL_FILES/job-runner.sh" cli="$LOCAL_FILES/ultimate-updater"
-  local output job marker_tmp lock_fd
+  local output job marker_tmp lock_fd enabled
+
+  # Headless install: no Web UI service means no initial inventory and no
+  # marker either, so a start_failed marker cannot block the inventory later
+  # when WEB_UI_ENABLED is switched back on.
+  if [[ -x "$WEB_UI_PORT_SCRIPT" ]]; then
+    enabled=$("$WEB_UI_PORT_SCRIPT" enabled 2>/dev/null) || enabled=invalid
+    [[ "$enabled" == true ]] || return 0
+  fi
 
   # One marker is shared by fresh install and the 5.0 migration path. Any
   # prior start attempt (including a failed start) suppresses retry loops.
