@@ -4,6 +4,11 @@ Changelog:
 **Unreleased**
 
 Added:
+- `VM_DIST_UPGRADE` (default `false`): one global opt-in that lets Debian and
+  Ubuntu VM updates run `apt-get dist-upgrade` instead of `apt-get upgrade`, on
+  the SSH and QEMU Guest Agent paths alike, so packages that `upgrade` keeps
+  back (such as new versioned kernel header packages) are installed. It does
+  not start a release upgrade. `dist-upgrade` can remove packages.
 - Dashboard action areas now explain Check, Update, and Bulk selection more
   clearly, separating node actions from bulk selection without repeating
   `BULK` in each guest row.

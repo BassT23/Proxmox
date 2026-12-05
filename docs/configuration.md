@@ -48,6 +48,14 @@ On upgrade from an older installation whose inactive legacy default was
 it saves the prior configuration, changes only this setting to `false`, and
 writes a protected migration marker. A later administrator-selected `true` is
 preserved by subsequent upgrades. New installations receive `false` directly.
+`VM_DIST_UPGRADE` (default `false`) makes updates of Debian and Ubuntu VMs use
+`apt-get dist-upgrade` instead of `apt-get upgrade`, over SSH and over the
+QEMU Guest Agent alike. `dist-upgrade` installs new dependencies, which clears
+packages that `upgrade` keeps back, but it can also remove installed packages.
+The existing safety gates (snapshot or backup protection, internet check, dpkg
+repair) run unchanged. It is a global switch, host and LXC updates already use
+`dist-upgrade`, and it never starts a distribution release upgrade (that is the
+separate `-dist-upgrade` option).
 `FREEBSD_UPDATES` enables or disables the writing FreeBSD/pfSense update path;
 it does not disable read-only checks. `IN_HEADLESS_MODE` is the persistent
 unattended policy. When it is `true`, scheduled and manually started update
