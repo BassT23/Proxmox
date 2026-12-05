@@ -121,6 +121,9 @@ Improved:
   explicitly.
 
 Fixed:
+- A host update streamed to a cluster node no longer checks for or attempts
+  to install the Ultimate Updater on the temporary remote worker; the host
+  package update remains unchanged.
 - A running Debian or Ubuntu VM (SSH and QEMU Guest Agent paths) took its
   pre-update package count from the last check, which can predate new packages.
   The VM was then upgraded but recorded as skipped (`NO_UPDATES_AVAILABLE`,

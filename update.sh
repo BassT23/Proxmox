@@ -903,6 +903,10 @@ CHECK_EXTERNAL_RELEASE_PIN() {
 }
 
 RUN_DOWNLOADED_INSTALLER() {
+  if [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ]]; then
+    printf 'Updater installer is disabled during a remote node handoff.\n' >&2
+    return 2
+  fi
   local installer_path rc command source_url
   local -a environment=()
   source_url=$1
@@ -965,7 +969,12 @@ EOF
   fi
   CHECK_ROOT
   CHECK_INTERNET
-  if [[ "$INFO" != false && "$CHECK_VERSION" == true ]]; then VERSION_CHECK; else echo; fi
+  if [[ "$INFO" != false && "$CHECK_VERSION" == true &&
+    "${UU_REMOTE_NODE_HANDOFF:-false}" != true ]]; then
+    VERSION_CHECK
+  else
+    echo
+  fi
   # Print tag selection summary captured during config parse
   [[ "${TAG_LOG:-}" == "true" ]] && type print_tag_log >/dev/null 2>&1 && { print_tag_log; echo; } || true
 }
@@ -1224,6 +1233,10 @@ USAGE () {
 
 # Version Check / Update Message in Header
 RUN_BRANCH_UPDATE () {
+  if [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ]]; then
+    printf 'Updater installer is disabled during a remote node handoff.\n' >&2
+    return 2
+  fi
   local target_branch=$1 installer cache_buster
   CHECK_EXTERNAL_RELEASE_PIN || return $?
   cache_buster=$(date +%s)
@@ -1256,6 +1269,10 @@ SHOW_UPDATE_NOTICE () {
 }
 
 VERSION_CHECK () {
+  if [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ]]; then
+    printf 'Updater version check skipped during a remote node handoff.\n'
+    return 0
+  fi
   local candidate remote_version remote_available=false current_commit remote_beta
   local -a candidates
   local branch_for_status=${INSTALLED_BRANCH:-master}
@@ -1319,6 +1336,10 @@ SAME_INSTALLED_TARGET_IDENTITY() {
 }
 
 UPDATE () {
+  if [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ]]; then
+    printf 'Updater self-update is disabled during a remote node handoff.\n' >&2
+    return 2
+  fi
   SELF_UPDATE_RUN=true
   local installed_version target_version target_commit installed_commit target_beta cache_buster
   CHECK_EXTERNAL_RELEASE_PIN || return $?
