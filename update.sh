@@ -3343,6 +3343,31 @@ VM_APT_UPGRADE_VERB() {
   fi
 }
 
+# apt-count reads the package lists and does not refresh them itself, and a
+# running VM is otherwise given the pending count of its last check, which can
+# predate packages that appeared since.  After the apt index refresh, take
+# pending_before again from a fresh read-only check, as the LXC path does, so a
+# VM that is upgraded is not reported as skipped (exit 10, NO_UPDATES_AVAILABLE).
+VM_REFRESH_PENDING_BEFORE() {
+  if declare -F CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE >/dev/null 2>&1 &&
+    CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE "$VM" vm \
+      "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}"; then
+    return 0
+  fi
+  # Do not let the pre-refresh controller handoff masquerade as the
+  # authoritative baseline when the fresh observation failed.
+  UPDATE_PENDING_BEFORE["$VM"]=""
+  UU_UPDATE_PENDING_BEFORE_TARGET="$VM"
+  UU_UPDATE_PENDING_BEFORE=""
+  ERROR_CODE=96
+  ID=$VM
+  NAME="VM $VM"
+  ERROR_MSG="PENDING_BEFORE_UNAVAILABLE: fresh package baseline could not be collected after apt index refresh for VM $VM"
+  RECORD_UPDATE_RESULT "$VM" failed 96 || true
+  ERROR
+  return 96
+}
+
 UPDATE_VM () {
   local ssh_profile_configured=false internal_ssh_state=3 api_os_hint=""
   VM=$1
@@ -3520,6 +3545,7 @@ UPDATE_VM () {
         echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
         RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
+        VM_REFRESH_PENDING_BEFORE || return $?
         echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
         local vm_apt_upgrade
         vm_apt_upgrade=$(VM_APT_UPGRADE_VERB)
@@ -3651,6 +3677,7 @@ UPDATE_VM_QEMU () {
       echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
       RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
+      VM_REFRESH_PENDING_BEFORE || return $?
       echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
       local vm_apt_upgrade
       vm_apt_upgrade=$(VM_APT_UPGRADE_VERB)
