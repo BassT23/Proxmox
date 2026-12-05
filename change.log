@@ -121,6 +121,13 @@ Improved:
   explicitly.
 
 Fixed:
+- A running Debian or Ubuntu VM (SSH and QEMU Guest Agent paths) took its
+  pre-update package count from the last check, which can predate new packages.
+  The VM was then upgraded but recorded as skipped (`NO_UPDATES_AVAILABLE`,
+  exit 10, "Update skipped; no package mutation was required"). After the
+  `apt-get update` the count is now taken again from a fresh read-only check,
+  as the LXC path already does; if that check fails the run ends with
+  `PENDING_BEFORE_UNAVAILABLE` (exit code 96) before any upgrade.
 - The welcome screen prints `Available Updates: none` when nothing is pending
   and no reboot is needed, instead of the header and the S / N legend above
   an empty list.

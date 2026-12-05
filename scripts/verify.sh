@@ -50,6 +50,7 @@ shell_tests=(
   tests/test-update-guest-internet-ssh-quoting.sh
   tests/test-dpkg-repair-ssh-quoting.sh
   tests/test-vm-dist-upgrade-option.sh
+  tests/test-vm-baseline-after-apt-update.sh
   tests/test-product-version-identity.sh
   tests/test-mail-renderer.sh
   tests/test-notification-ansi-boundary.sh
