@@ -111,6 +111,11 @@ Improved:
   explicitly.
 
 Fixed:
+- Every run writes its own log file (`run-<date>-<time>-<pid>.log`) in a log
+  directory next to `LOG_FILE` (`/var/log/ultimate-updater/` by default), and
+  `LOG_FILE` is a symlink to the newest run. An aborted `update -check` no
+  longer overwrites the previous run's log; the newest 14 run logs are kept
+  and an old regular log file is moved into the directory (#418).
 - The welcome screen prints `Available Updates: none` when nothing is pending
   and no reboot is needed, instead of the header and the S / N legend above
   an empty list.

@@ -92,7 +92,10 @@ scheduled checks. In the Web UI this is **Email for scheduled checks**. Manual
 global runs and update notifications are unaffected.
 `DEBUG` enables technical diagnostics and detailed job output. Keep it false
 for normal user-facing output and enable it temporarily for troubleshooting.
-`LOG_FILE` and `ERROR_LOG_FILE` select the local log files.
+`LOG_FILE` and `ERROR_LOG_FILE` select the local log files. Every run writes its
+own `run-<date>-<time>-<pid>.log` in a directory named like `LOG_FILE` without
+the `.log` suffix (`/var/log/ultimate-updater/` by default), and `LOG_FILE`
+itself is a symlink to the newest run. The newest 14 run logs are kept.
 
 ## Extra updates and scripts
 

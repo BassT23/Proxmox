@@ -3901,12 +3901,52 @@ fi
 
 # Logging
 LOG_TEE_PID=""
+RUN_LOG_FILE=""
+LOG_KEEP_RUNS=14
+# Every run writes its own file in a log directory next to LOG_FILE; LOG_FILE
+# itself becomes a symlink to the newest run, so a killed run never touches the
+# log of an earlier one. Falls back to writing LOG_FILE directly if the
+# directory cannot be used.
+PREPARE_RUN_LOG () {
+  local log_dir="${LOG_FILE%.log}" run_file legacy_stamp link_tmp mode_ref="$LOG_FILE"
+  local -a runs
+  local index drop
+  [[ "$log_dir" != "$LOG_FILE" ]] || log_dir="${LOG_FILE}.d"
+  RUN_LOG_FILE="$LOG_FILE"
+  mkdir -p -- "$log_dir" || return 0
+  if [[ -f "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
+    legacy_stamp=$(date -r "$LOG_FILE" +%Y%m%d-%H%M%S 2>/dev/null) || legacy_stamp=00000000-000000
+    mode_ref="$log_dir/run-$legacy_stamp-legacy.log"
+    mv -f -- "$LOG_FILE" "$mode_ref" || return 0
+  fi
+  run_file="$log_dir/run-$(date +%Y%m%d-%H%M%S)-$$.log"
+  : > "$run_file" || return 0
+  if [[ -e "$mode_ref" ]]; then
+    chmod --reference="$mode_ref" -- "$run_file" 2>/dev/null || true
+    chown --reference="$mode_ref" -- "$run_file" 2>/dev/null || true
+  fi
+  link_tmp="${LOG_FILE}.link.$$"
+  if ln -s -- "$run_file" "$link_tmp" && mv -T -f -- "$link_tmp" "$LOG_FILE"; then
+    RUN_LOG_FILE="$run_file"
+  else
+    rm -f -- "$link_tmp" "$run_file"
+    return 0
+  fi
+  runs=("$log_dir"/run-*.log)
+  drop=$(( ${#runs[@]} - LOG_KEEP_RUNS ))
+  for ((index = 0; index < drop; index++)); do
+    [[ "${runs[index]}" == "$RUN_LOG_FILE" ]] || rm -f -- "${runs[index]}"
+  done
+  return 0
+}
+
 OUTPUT_TO_FILE () {
   echo 'EXEC_HOST="'"$HOSTNAME"'"' > "$TEMP_STATE_DIR/exec_host"
   if [[ "$RICM" != true ]]; then
-    touch "$LOG_FILE"
+    PREPARE_RUN_LOG
+    touch "$RUN_LOG_FILE"
     exec 3>&1 4>&2
-    exec > >(tee "$LOG_FILE") 2>&1
+    exec > >(tee "$RUN_LOG_FILE") 2>&1
     LOG_TEE_PID=$!
   fi
   # Welcome-Screen
@@ -3932,13 +3972,13 @@ CLEAN_LOGFILE () {
   if [[ "$RICM" != true ]]; then
     local raw_file clean_file log_uid log_gid log_mode clean_uid clean_gid
     STOP_LOGGING
-    [[ -f "$LOG_FILE" ]] || return 0
-    raw_file=$(mktemp -- "${LOG_FILE}.raw.XXXXXX") || return 0
-    clean_file=$(mktemp -- "${LOG_FILE}.clean.XXXXXX") || {
+    [[ -f "$RUN_LOG_FILE" ]] || return 0
+    raw_file=$(mktemp -- "${RUN_LOG_FILE}.raw.XXXXXX") || return 0
+    clean_file=$(mktemp -- "${RUN_LOG_FILE}.clean.XXXXXX") || {
       rm -f -- "$raw_file"
       return 0
     }
-    if ! tail -n +2 -- "$LOG_FILE" > "$raw_file"; then
+    if ! tail -n +2 -- "$RUN_LOG_FILE" > "$raw_file"; then
       rm -f -- "$raw_file" "$clean_file"
       return 0
     fi
@@ -3947,7 +3987,7 @@ CLEAN_LOGFILE () {
       rm -f -- "$raw_file" "$clean_file"
       return 0
     fi
-    if ! IFS=' ' read -r log_uid log_gid log_mode < <(stat -c '%u %g %a' -- "$LOG_FILE") ||
+    if ! IFS=' ' read -r log_uid log_gid log_mode < <(stat -c '%u %g %a' -- "$RUN_LOG_FILE") ||
       ! IFS=' ' read -r clean_uid clean_gid < <(stat -c '%u %g' -- "$clean_file"); then
       rm -f -- "$raw_file" "$clean_file"
       return 0
@@ -3957,7 +3997,7 @@ CLEAN_LOGFILE () {
       rm -f -- "$raw_file" "$clean_file"
       return 0
     fi
-    if ! chmod "$log_mode" "$clean_file" || ! mv -f -- "$clean_file" "$LOG_FILE"; then
+    if ! chmod "$log_mode" "$clean_file" || ! mv -f -- "$clean_file" "$RUN_LOG_FILE"; then
       rm -f -- "$raw_file" "$clean_file"
       return 0
     fi
@@ -4025,7 +4065,7 @@ UPDATE_MAIL_BODY() {
   elif [[ "${CCONTAINER:-}" == true || "${CONTAINER:-}" =~ ^[0-9]+$ || "${ID:-}" =~ ^[0-9]+$ ]]; then
     target_type="lxc"
   fi
-  package_count=$(grep -Eo '[0-9]+ (upgraded|updated|processed)' "$LOG_FILE" 2>/dev/null | tail -n 1 || true)
+  package_count=$(grep -Eo '[0-9]+ (upgraded|updated|processed)' "${RUN_LOG_FILE:-$LOG_FILE}" 2>/dev/null | tail -n 1 || true)
   printf 'Ultimate Updater update summary\n\n'
   printf '🖥️ %s\n\n' "$HOSTNAME"
   if [[ "$target_type" != host && ! ( "$target" == "$HOSTNAME" && "$display_name" == "$HOSTNAME" ) ]]; then
@@ -4051,7 +4091,7 @@ UPDATE_MAIL_BODY() {
     printf 'Exitcode: %s\n' "${EXIT_CODE:-1}"
     [[ -s "$ERROR_LOG_FILE" ]] && sed -n '1,4p' "$ERROR_LOG_FILE"
   fi
-  if grep -Eqi 'reboot required|reboot needed' "$LOG_FILE" 2>/dev/null; then
+  if grep -Eqi 'reboot required|reboot needed' "${RUN_LOG_FILE:-$LOG_FILE}" 2>/dev/null; then
     printf '🔄 Reboot required\n'
   fi
 }

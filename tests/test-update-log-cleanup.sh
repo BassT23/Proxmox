@@ -52,8 +52,8 @@ assert_large_case() {
   log_file="$WORK_DIR/$mode.log"
   terminal_file="$WORK_DIR/$mode.terminal"
   local expected_owner expected_mode actual_owner actual_mode
-  expected_owner=$(stat -c '%u:%g' "$log_file")
-  expected_mode=$(stat -c '%a' "$log_file")
+  expected_owner=$(stat -L -c '%u:%g' "$log_file")
+  expected_mode=$(stat -L -c '%a' "$log_file")
   if run_case "$mode" "$log_file" "$terminal_file" "$expected_rc"; then
     actual_rc=0
   else
@@ -73,8 +73,8 @@ assert_large_case() {
     return 1
   fi
   [[ "$(wc -c < "$log_file")" -ge 1000000 ]]
-  actual_owner=$(stat -c '%u:%g' "$log_file")
-  actual_mode=$(stat -c '%a' "$log_file")
+  actual_owner=$(stat -L -c '%u:%g' "$log_file")
+  actual_mode=$(stat -L -c '%a' "$log_file")
   [[ "$actual_owner" == "$expected_owner" ]]
   [[ "$actual_mode" == "$expected_mode" ]]
   if compgen -G "${log_file}.raw.*" >/dev/null || compgen -G "${log_file}.clean.*" >/dev/null; then
@@ -101,7 +101,7 @@ for case_name in short empty; do
     actual_rc=$?
   fi
   [[ "$actual_rc" -eq 0 ]]
-  [[ "$(stat -c '%a' "$log_file")" == 640 ]]
+  [[ "$(stat -L -c '%a' "$log_file")" == 640 ]]
   if compgen -G "${log_file}.raw.*" >/dev/null || compgen -G "${log_file}.clean.*" >/dev/null; then
     exit 1
   fi

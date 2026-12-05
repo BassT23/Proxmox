@@ -80,6 +80,7 @@ shell_tests=(
   tests/test-status-import-error-invalidation.sh
   tests/test-legacy-status-invalidation.sh
   tests/test-update-log-cleanup.sh
+  tests/test-per-run-logs.sh
   tests/test-remote-positive-mutation.sh
   tests/test-remote-target-identity-handoff.sh
   tests/test-remote-vm-result-identity.sh
