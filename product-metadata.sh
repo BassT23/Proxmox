@@ -5,7 +5,7 @@
 # installers and runtime components source it instead of maintaining their own
 # product or beta version constants.
 PRODUCT_VERSION="5.2"
-BETA_VERSION="3"
+BETA_VERSION="4"
 
 UU_SHORT_COMMIT() {
   local commit="${1:-}"
