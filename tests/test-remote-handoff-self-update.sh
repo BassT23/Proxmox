@@ -25,6 +25,7 @@ from pathlib import Path
 source = Path(sys.argv[1]).read_text(encoding="utf-8")
 functions = []
 for name in (
+    "UPDATER_SELF_UPDATE_DISABLED",
     "RUN_DOWNLOADED_INSTALLER",
     "HEADER_INFO",
     "RUN_BRANCH_UPDATE",
@@ -96,6 +97,7 @@ BRANCH=master
 EXPLICIT_BRANCH=false
 UU_NONINTERACTIVE=true
 UU_REMOTE_NODE_HANDOFF=true
+UU_TEMPORARY_WORKER=false
 
 # The staged worker has no permanent CLI installation. Its VERSION_CHECK config
 # is enabled, but the normal host update must still run without fetching an
@@ -136,6 +138,7 @@ fi
 # Controller/local invocations keep their configured version check and
 # installer path; both are exercised with mocks and no network access.
 UU_REMOTE_NODE_HANDOFF=false
+UU_TEMPORARY_WORKER=false
 : > "$FETCH_CALLS"
 VERSION_CHECK > /dev/null
 grep -Fq 'version:master:update.sh' "$FETCH_CALLS" || fail 'local version check was suppressed'
@@ -145,5 +148,39 @@ grep -Fq 'version:master:update.sh' "$FETCH_CALLS" || fail 'local version check 
 UPDATE > /dev/null
 [[ -s "$DOWNLOAD_CALLS" ]] || fail 'local self-update no longer reaches the installer'
 [[ -s "$TEST_INSTALLER_MARKER" ]] || fail 'mock local installer did not execute'
+
+# The separately staged UI/API worker uses its own marker so it does not
+# inherit unrelated remote-handoff notification/status semantics.
+UU_TEMPORARY_WORKER=true
+SELF_UPDATE_RUN=false
+: > "$FETCH_CALLS"
+: > "$DOWNLOAD_CALLS"
+HOST_UPDATE_CALLS="$WORK_DIR/temporary-host-update.calls"
+ARGUMENTS host > "$WORK_DIR/temporary-worker.output" 2>&1
+[[ -s "$HOST_UPDATE_CALLS" ]] || fail 'temporary worker skipped the host package-update path'
+[[ ! -s "$FETCH_CALLS" ]] || fail 'temporary worker fetched updater version metadata'
+[[ ! -s "$DOWNLOAD_CALLS" ]] || fail 'temporary worker downloaded an installer'
+if grep -Fq 'A newer version is available' "$WORK_DIR/temporary-worker.output" ||
+   grep -Fq 'Want to update The Ultimate Updater first?' "$WORK_DIR/temporary-worker.output"; then
+  fail 'temporary worker displayed the self-update notice'
+fi
+[[ "${SELF_UPDATE_RUN:-false}" != true ]] || fail 'temporary host update was marked as updater self-update'
+if UPDATE > /dev/null 2>&1; then
+  fail 'temporary worker self-update entry point was not rejected'
+else
+  [[ "$?" -eq 2 ]] || fail 'temporary worker self-update returned an unexpected status'
+fi
+if RUN_BRANCH_UPDATE master > /dev/null 2>&1; then
+  fail 'temporary worker branch installer was not rejected'
+else
+  [[ "$?" -eq 2 ]] || fail 'temporary worker branch installer returned an unexpected status'
+fi
+if RUN_DOWNLOADED_INSTALLER https://example.invalid/install.sh update > /dev/null 2>&1; then
+  fail 'temporary worker downloaded installer was not rejected'
+else
+  [[ "$?" -eq 2 ]] || fail 'temporary worker downloaded installer returned an unexpected status'
+fi
+[[ ! -s "$FETCH_CALLS" && ! -s "$DOWNLOAD_CALLS" ]] ||
+  fail 'temporary worker self-update entry point reached a fetch or download'
 
 echo 'remote handoff self-update suppression tests: PASS'

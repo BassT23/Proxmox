@@ -42,6 +42,7 @@ shell_tests=(
   tests/test-http-download-safety.sh
   tests/test-external-release-pin.sh
   tests/test-remote-handoff-self-update.sh
+  tests/test-ui-remote-host-update-self-update.sh
   tests/test-branch-selection.sh
   tests/test-config-merge.sh
   tests/test-initial-inventory-readonly.sh

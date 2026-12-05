@@ -1004,6 +1004,8 @@ start_job() {
     return 3
   fi
   systemd_env+=("--setenv=UU_DEFER_UPDATE_MAIL=true")
+  [[ "${UU_TEMPORARY_WORKER:-false}" == true ]] &&
+    systemd_env+=("--setenv=UU_TEMPORARY_WORKER=true")
   [[ "${UU_NONINTERACTIVE:-false}" == true ]] && systemd_env+=("--setenv=UU_NONINTERACTIVE=true")
   [[ "${UU_API_ACTION:-}" == update ]] && systemd_env+=(
     "--setenv=UU_API_ACTION=update"

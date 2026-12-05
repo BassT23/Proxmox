@@ -32,6 +32,7 @@ def function(name):
 guard = function("CHECK_EXTERNAL_RELEASE_PIN").replace(
     '"/etc/ultimate-updater/.source-release-pin"', repr(pin)
 )
+worker = function("UPDATER_SELF_UPDATE_DISABLED")
 runner = function("RUN_DOWNLOADED_INSTALLER")
 branch = function("RUN_BRANCH_UPDATE")
 for name, body in (("runner", runner), ("branch", branch)):
@@ -40,7 +41,7 @@ for name, body in (("runner", runner), ("branch", branch)):
 update_function = function("UPDATE")
 update_body = update_function.split("{", 1)[1]
 assert update_body.index("CHECK_EXTERNAL_RELEASE_PIN") < update_body.index("FETCH_REMOTE_VERSION")
-output.write_text(f"{guard}\n{runner}\n{branch}\n{update_function}\n", encoding="utf-8")
+output.write_text(f"{guard}\n{worker}\n{runner}\n{branch}\n{update_function}\n", encoding="utf-8")
 PY
 bash -n "$WORK_DIR/extracted.sh"
 

@@ -902,9 +902,14 @@ CHECK_EXTERNAL_RELEASE_PIN() {
   return 0
 }
 
+UPDATER_SELF_UPDATE_DISABLED() {
+  [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ||
+    "${UU_TEMPORARY_WORKER:-false}" == true ]]
+}
+
 RUN_DOWNLOADED_INSTALLER() {
-  if [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ]]; then
-    printf 'Updater installer is disabled during a remote node handoff.\n' >&2
+  if UPDATER_SELF_UPDATE_DISABLED; then
+    printf 'Updater installer is disabled in a temporary remote worker.\n' >&2
     return 2
   fi
   local installer_path rc command source_url
@@ -969,8 +974,8 @@ EOF
   fi
   CHECK_ROOT
   CHECK_INTERNET
-  if [[ "$INFO" != false && "$CHECK_VERSION" == true &&
-    "${UU_REMOTE_NODE_HANDOFF:-false}" != true ]]; then
+  if [[ "$INFO" != false && "$CHECK_VERSION" == true ]] &&
+    ! UPDATER_SELF_UPDATE_DISABLED; then
     VERSION_CHECK
   else
     echo
@@ -1233,8 +1238,8 @@ USAGE () {
 
 # Version Check / Update Message in Header
 RUN_BRANCH_UPDATE () {
-  if [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ]]; then
-    printf 'Updater installer is disabled during a remote node handoff.\n' >&2
+  if UPDATER_SELF_UPDATE_DISABLED; then
+    printf 'Updater installer is disabled in a temporary remote worker.\n' >&2
     return 2
   fi
   local target_branch=$1 installer cache_buster
@@ -1269,8 +1274,8 @@ SHOW_UPDATE_NOTICE () {
 }
 
 VERSION_CHECK () {
-  if [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ]]; then
-    printf 'Updater version check skipped during a remote node handoff.\n'
+  if UPDATER_SELF_UPDATE_DISABLED; then
+    printf 'Updater version check skipped in a temporary remote worker.\n'
     return 0
   fi
   local candidate remote_version remote_available=false current_commit remote_beta
@@ -1336,8 +1341,8 @@ SAME_INSTALLED_TARGET_IDENTITY() {
 }
 
 UPDATE () {
-  if [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true ]]; then
-    printf 'Updater self-update is disabled during a remote node handoff.\n' >&2
+  if UPDATER_SELF_UPDATE_DISABLED; then
+    printf 'Updater self-update is disabled in a temporary remote worker.\n' >&2
     return 2
   fi
   SELF_UPDATE_RUN=true

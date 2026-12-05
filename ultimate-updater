@@ -1119,7 +1119,7 @@ remote_update_job() {
       "$pending_target" "${REMOTE_UPDATE_PENDING_BEFORE-}"
     context_env+="$pending_env"
   fi
-  printf -v command 'exec /usr/bin/env %s%s%sUU_LOCAL_FILES=%q UU_REMOTE_WORK_DIR=%q UU_TARGET_SELECTION_FILE=%q %q start %q %q' \
+  printf -v command 'exec /usr/bin/env %s%s%sUU_TEMPORARY_WORKER=true UU_LOCAL_FILES=%q UU_REMOTE_WORK_DIR=%q UU_TARGET_SELECTION_FILE=%q %q start %q %q' \
     "$scope_env" "$interactive_env" "$context_env" "$remote_update_dir" "$remote_update_dir" "$remote_update_dir/target-selection.json" "$remote_update_dir/job-runner.sh" \
     "$remote_update_dir/update.sh" "$remote_target"
   if ! output=$(timeout 30 ssh "${ssh_args[@]}" -p "$port" "$user@$host" "$command"); then
