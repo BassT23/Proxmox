@@ -58,6 +58,7 @@ shell_tests=(
   tests/test-cli-color-mode.sh
   tests/test-scheduled-success-heartbeat.sh
   tests/test-check-only-finalization.sh
+  tests/test-ansi-strip-range.sh
   tests/test-post-update-refresh.sh
   tests/test-target-scoped-status-refresh.sh
   tests/test-remote-status-reconciliation.sh

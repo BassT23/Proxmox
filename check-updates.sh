@@ -2843,7 +2843,7 @@ EXIT () {
           if declare -f STATUS_MODEL_STRIP_ANSI >/dev/null 2>&1; then
             STATUS_MODEL_STRIP_ANSI < "$LOCAL_FILES/check-output"
           else
-            sed -r \
+            LC_ALL=C sed -r \
               -e "s/\x1B\[[0-?]*[ -/]*[@-~]//g" \
               -e "s/\x1B\][^\x07]*(\x07|\x1B\\\\)//g" \
               -e "s/\[[0-9]{1,3}(;[0-9]{1,3})*m//g" |

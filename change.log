@@ -121,6 +121,13 @@ Improved:
   explicitly.
 
 Fixed:
+- The ANSI-strip `sed` calls of the plain-text mail fallback in `update.sh` and
+  `check-updates.sh` use bracket ranges that GNU sed resolves through the
+  locale: in `en_US.UTF-8` the first one fails with "Invalid range end", so the
+  fallback broke on a normal Debian shell (and failed
+  `tests/test-check-only-finalization.sh`). They now run with `LC_ALL=C`.
+- `tests/test-node-update-scope.sh` created no `check.sh` in its root-only
+  branch, so the suite failed when run as root.
 - The welcome screen prints `Available Updates: none` when nothing is pending
   and no reboot is needed, instead of the header and the S / N legend above
   an empty list.

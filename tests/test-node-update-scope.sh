@@ -37,6 +37,8 @@ EOF
     "$ROOT_DIR/job-runner.sh" start "$WORK_DIR/update.sh" host >/dev/null
   grep -Fq -- '--setenv=UU_UPDATE_SCOPE=host' "$WORK_DIR/systemd-run.args"
   grep -Fq -- '--property=SuccessExitStatus=10' "$WORK_DIR/systemd-run.args"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK_DIR/check.sh"
+  chmod +x "$WORK_DIR/check.sh"
   UU_SCOPE_CAPTURE="$WORK_DIR/check-systemd-run.args" UU_JOB_STATE_DIR="$WORK_DIR/jobs" \
     PATH="$WORK_DIR/bin:$PATH" \
     "$ROOT_DIR/job-runner.sh" start-check 230 "$WORK_DIR/check.sh" target >/dev/null
