@@ -230,7 +230,7 @@ state_value() {
 write_state() {
   local unit="$1" target="$2" state="$3" started="$4" finished="$5"
   local exit_code="$6" message="${7:-}" type="${8:-${UU_JOB_TYPE:-update}}"
-  local source="${9:-${UU_JOB_SOURCE:-}}" file temp
+  local source="${9:-${UU_JOB_SOURCE:-}}" skip_retention="${10:-false}" file temp
   file=$(state_file "$unit")
   temp="$file.tmp.$$"
   {
@@ -257,7 +257,10 @@ write_state() {
       if [[ "$state" == cancelled ]]; then
         rm -f -- "$(cancel_marker "$unit")" 2>/dev/null || true
       fi
-      cleanup_completed_jobs || true ;;
+      if [[ "$skip_retention" != true ]]; then
+        cleanup_completed_jobs || true
+      fi
+      ;;
   esac
 }
 
@@ -2024,7 +2027,8 @@ recover_job() {
 }
 
 refresh_running_jobs() {
-  local file unit target state active_state load_state started age_seconds type show_rc systemd_details
+  local file unit target state active_state load_state sub_state result main_pid exec_main_code exec_main_status
+  local started age_seconds type source show_rc systemd_details terminal_exit_code terminal_message
   command -v systemctl >/dev/null 2>&1 || return 0
   shopt -s nullglob
   for file in "$JOB_STATE_DIR"/*.state; do
@@ -2032,17 +2036,29 @@ refresh_running_jobs() {
     target=$(state_value "$file" target)
     state=$(state_value "$file" state)
     if [[ "$state" == running ]]; then
+      source=$(state_value "$file" source 2>/dev/null || true)
       # A transient unit can be briefly invisible between the state file
       # write and systemd registering the unit.  Do not turn that startup
       # window into a false interrupted state.
       active_state=""
       load_state=""
+      sub_state=""
+      result=""
+      main_pid=""
+      exec_main_code=""
+      exec_main_status=""
       show_rc=0
-      systemd_details=$(systemctl show "$unit" -p ActiveState -p LoadState 2>/dev/null) || show_rc=$?
+      systemd_details=$(systemctl show "$unit" -p ActiveState -p LoadState -p SubState -p MainPID \
+        -p Result -p ExecMainCode -p ExecMainStatus 2>/dev/null) || show_rc=$?
       while IFS= read -r line; do
         case "$line" in
           ActiveState=*) active_state=${line#ActiveState=} ;;
           LoadState=*) load_state=${line#LoadState=} ;;
+          SubState=*) sub_state=${line#SubState=} ;;
+          MainPID=*) main_pid=${line#MainPID=} ;;
+          Result=*) result=${line#Result=} ;;
+          ExecMainCode=*) exec_main_code=${line#ExecMainCode=} ;;
+          ExecMainStatus=*) exec_main_status=${line#ExecMainStatus=} ;;
         esac
       done <<< "$systemd_details"
       case "$active_state" in
@@ -2054,9 +2070,27 @@ refresh_running_jobs() {
             if (( age_seconds >= 30 )); then
               type=$(state_value "$file" type)
               if cancel_requested "$unit"; then
-                write_state "$unit" "$target" cancelled "$started" "$(now)" 130 "Job cancelled by user." "${type:-update}" || true
+                write_state "$unit" "$target" cancelled "$started" "$(now)" 130 "Job cancelled by user." "${type:-update}" "$source" true || true
               else
-                write_state "$unit" "$target" interrupted "$started" "$(now)" '' "unit is $active_state" "${type:-update}" || true
+                terminal_exit_code=1
+                case "$result:$exec_main_code" in
+                  signal:killed|signal:dumped)
+                    if [[ "$exec_main_status" =~ ^[0-9]{1,3}$ ]] && (( 10#$exec_main_status >= 1 && 10#$exec_main_status <= 127 )); then
+                      terminal_exit_code=$((128 + 10#$exec_main_status))
+                    fi
+                    ;;
+                  exit-code:exited)
+                    if [[ "$exec_main_status" =~ ^[0-9]{1,3}$ ]] && (( 10#$exec_main_status <= 255 )); then
+                      terminal_exit_code=$((10#$exec_main_status))
+                      (( terminal_exit_code != 0 )) || terminal_exit_code=1
+                    fi
+                    ;;
+                esac
+                terminal_message="systemd unit terminated: ActiveState=${active_state}, SubState=${sub_state:-unknown}, MainPID=${main_pid:-unknown}, Result=${result:-unknown}, ExecMainCode=${exec_main_code:-unknown}, ExecMainStatus=${exec_main_status:-unknown}"
+                if [[ "$result" == signal && "$exec_main_status" =~ ^[0-9]{1,3}$ ]] && (( 10#$exec_main_status >= 1 && 10#$exec_main_status <= 127 )); then
+                  terminal_message+=" (signal exit ${terminal_exit_code})"
+                fi
+                write_state "$unit" "$target" interrupted "$started" "$(now)" "$terminal_exit_code" "$terminal_message" "${type:-update}" "$source" true || true
               fi
               cleanup_interactive_runtime "$unit" || true
             fi
@@ -2069,9 +2103,17 @@ refresh_running_jobs() {
             if (( age_seconds >= 30 )); then
               type=$(state_value "$file" type)
               if cancel_requested "$unit"; then
-                write_state "$unit" "$target" cancelled "$started" "$(now)" 130 "Job cancelled by user." "${type:-update}" || true
+                write_state "$unit" "$target" cancelled "$started" "$(now)" 130 "Job cancelled by user." "${type:-update}" "$source" true || true
               else
-                write_state "$unit" "$target" interrupted "$started" "$(now)" '' "unit no longer active" "${type:-update}" || true
+                terminal_exit_code=1
+                if [[ "$result" == signal && "$exec_main_status" =~ ^[0-9]{1,3}$ ]] && (( 10#$exec_main_status >= 1 && 10#$exec_main_status <= 127 )); then
+                  terminal_exit_code=$((128 + 10#$exec_main_status))
+                elif [[ "$result" == exit-code && "$exec_main_status" =~ ^[0-9]{1,3}$ ]] && (( 10#$exec_main_status <= 255 )); then
+                  terminal_exit_code=$((10#$exec_main_status))
+                  (( terminal_exit_code != 0 )) || terminal_exit_code=1
+                fi
+                terminal_message="systemd unit is no longer active: ActiveState=${active_state:-unknown}, SubState=${sub_state:-unknown}, MainPID=${main_pid:-unknown}, Result=${result:-unknown}, ExecMainCode=${exec_main_code:-unknown}, ExecMainStatus=${exec_main_status:-unknown}"
+                write_state "$unit" "$target" interrupted "$started" "$(now)" "$terminal_exit_code" "$terminal_message" "${type:-update}" "$source" true || true
               fi
               cleanup_interactive_runtime "$unit" || true
             fi
@@ -2173,6 +2215,9 @@ list_jobs_cached() {
   [[ -d "$JOB_STATE_DIR" ]] || return 0
   local file unit target state started finished exit_code interactive socket_available socket_path
   local owner_node owner_host port remote_state cached_file
+  # Refresh only local systemd-backed jobs. Unlike list_jobs(), this path must
+  # not reconcile remote references or perform SSH calls from WebUI polling.
+  refresh_running_jobs
   shopt -s nullglob
   for file in "$JOB_STATE_DIR"/*.state; do
     if ! grep -Fqx 'interactive=true' "$file" 2>/dev/null; then

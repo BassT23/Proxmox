@@ -5186,10 +5186,8 @@ class StatusHandler(BaseHTTPRequestHandler):
         if not runner.is_file() or not runner.stat().st_mode & 0o111:
             raise RuntimeError("job runner is not available")
         # The HTTP job list must never wait for one SSH round-trip per remote
-        # reference.  The runner's normal ``list`` command intentionally
-        # performs reconciliation and remains available to the CLI; the
-        # cached mode only reads local state and the last persisted remote
-        # snapshot.
+        # reference.  Cached mode refreshes local systemd-backed job states,
+        # but only reads the last persisted snapshot for remote references.
         result = self.run_command([str(runner), "list", "--cached"], timeout=5)
         if result.returncode:
             raise RuntimeError("job state could not be read")
