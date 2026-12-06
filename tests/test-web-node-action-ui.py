@@ -17,10 +17,14 @@ load_jobs = next(line.strip() for line in source.splitlines()
                  if line.strip().startswith("async function loadJobs("))
 summary_helpers = "\n".join(next(line.strip() for line in source.splitlines()
                                 if line.strip().startswith(prefix)) for prefix in (
-    "const securitySplitSupported=", "const knownNormalUpdates=",
+    "const packageDataCurrent=", "const knownUpdates=", "const securitySplitSupported=", "const knownNormalUpdates=",
     "const knownSecurityUpdates=", "const knownTotalOnlyUpdates=", "const updateSummary="))
+aggregate_helpers = "\n".join(next(line.strip() for line in source.splitlines()
+                                  if line.strip().startswith(prefix)) for prefix in (
+    "const aggregateField=", "const aggregateTotalOnly=", "const aggregateFieldComplete="))
 assert "jobs.some(job=>needsStatusRefresh(previous.get(job.unit),job))" in source
 assert "if(statusRefreshJobFinished)await loadStatus(generation)" in source
+assert "set('other-updates',other===null?'Unknown':other)" in source
 
 script = f"""
 const assert = require('node:assert/strict');
@@ -44,6 +48,7 @@ const api = (...args) => {{ apiCall = args; return apiImpl ? apiImpl(...args) : 
 const notice = (message, error=false) => {{ noticeValue = {{message, error}}; }};
 const loadStatus = async () => {{ statusLoads++; currentStatus = nextStatus; visibleSummary = updateSummary(currentStatus.targets); }};
 {summary_helpers}
+{aggregate_helpers}
 function isStatusRefreshJob(job){{return job?.type==='check'||job?.type==='update'}}
 {refresh_helper}
 {load_jobs}
@@ -75,6 +80,24 @@ function prepare() {{
   currentStatus = {{targets:[oldHost]}};
   nextStatus = {{targets:[freshHost]}};
   assert.equal(updateSummary(currentStatus.targets), '171 normal · 58 security');
+  assert.equal(aggregateField('normal_updates'), 171);
+  assert.equal(aggregateFieldComplete('security_updates'), 58);
+  const invalidatedHost = {{...oldHost, package_data_invalidated:true,
+                           package_mutation_in_progress:true,
+                           package_freshness:{{state:'stale'}}}};
+  assert.equal(knownUpdates(invalidatedHost), null);
+  assert.equal(updateSummary([invalidatedHost]), 'Updates unknown');
+  currentStatus = {{targets:[invalidatedHost]}};
+  assert.equal(aggregateField('normal_updates'), null);
+  assert.equal(aggregateFieldComplete('security_updates'), null);
+  const invalidatedTotalOnly = {{type:'external', security_split_supported:false,
+                                 updates:{{available:12}},
+                                 package_freshness:{{state:'stale'}}}};
+  currentStatus = {{targets:[invalidatedTotalOnly]}};
+  assert.equal(aggregateTotalOnly(), null);
+  currentStatus = {{targets:[oldHost]}};
+  assert.equal(aggregateTotalOnly(), 0);
+  currentStatus = {{targets:[oldHost]}};
   jobs = [];
   nextJobs = [{{unit:'remote-update', type:'update', state:'completed', remote:true, status_refresh:'done'}}];
   await loadJobs(0);

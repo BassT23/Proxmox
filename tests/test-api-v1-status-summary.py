@@ -45,6 +45,10 @@ def record(status="ok", reachable=True, updates=0, reboot=False):
         "reachable": reachable,
         "updates": {"available": updates},
         "reboot_required": reboot,
+        "package_checked_at": current,
+        "package_mutation_generation": 0,
+        "package_mutation_in_progress": False,
+        "package_data_invalidated": False,
     }
 
 

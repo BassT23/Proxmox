@@ -144,8 +144,14 @@ now = datetime.now(timezone.utc)
 stamp = now.isoformat()
 status = {
     "schema_version": 1, "generated_at": stamp, "targets": [
-        {"id": "host:node", "reachable": True, "check_status": "ok", "updates": {"available": 4}, "reboot_required": False},
-        {"id": "912", "reachable": True, "check_status": "updates_available", "updates": {"available": 2}, "reboot_required": True},
+        {"id": "host:node", "reachable": True, "check_status": "ok", "updates": {"available": 4},
+         "package_checked_at": stamp, "package_data_invalidated": False,
+         "package_mutation_generation": 0, "package_mutation_in_progress": False,
+         "reboot_required": False},
+        {"id": "912", "reachable": True, "check_status": "updates_available", "updates": {"available": 2},
+         "package_checked_at": stamp, "package_data_invalidated": False,
+         "package_mutation_generation": 0, "package_mutation_in_progress": False,
+         "reboot_required": True},
     ]
 }
 code, payload = exercise(status, security_checks=True)
@@ -159,6 +165,20 @@ assert payload["updates_available"] == 6
 assert payload["reboot_required"] == 1
 assert payload["generated_at"] == stamp
 assert "host:node" not in str(payload), payload
+assert payload["package_freshness"] == {"current": 2, "stale": 0, "not_checked": 0, "unknown": 0}
+
+invalidated = json.loads(json.dumps(status))
+invalidated["targets"][0].update({
+    "normal_updates": 171, "security_updates": 58,
+    "package_data_invalidated": True, "package_mutation_in_progress": True,
+    "last_update": {"status": "unknown"},
+})
+invalidated["targets"][0]["updates"]["available"] = 229
+code, payload = exercise(invalidated)
+assert code == 200
+assert payload["updates_available"] is None
+assert payload["targets"]["unknown_updates"] == 1
+assert payload["package_freshness"]["stale"] == 1
 
 unknown = json.loads(json.dumps(status))
 unknown["targets"][1]["updates"]["available"] = None

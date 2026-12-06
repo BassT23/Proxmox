@@ -1220,7 +1220,7 @@ CHECK_HOST () {
     remote_status_size=$(stat -c '%s' "$remote_status_file" 2>/dev/null || printf '0')
   fi
   if [[ -s "$remote_status_file" ]]; then
-    if ! STATUS_MODEL_IMPORT_FILE "$remote_status_file"; then
+    if ! STATUS_MODEL_IMPORT_FILE "$remote_status_file" cluster-check; then
       remote_json_result=invalid
       remote_diag_level=failure
       remote_failure_class=invalid-json

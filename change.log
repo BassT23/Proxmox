@@ -7,6 +7,12 @@ Added:
 - Cluster host-update handback now imports the completed member's validated
   package status, finishes its matching mutation reservation, and records the
   remote host job result against the canonical node identity.
+
+Fixed:
+- A successful cluster-host check can now reconcile a proven orphaned package
+  mutation marker after systemd and process checks confirm the member is idle;
+  active or unverifiable mutations remain blocked. Invalidated package counts
+  are exposed as unknown and excluded from WebUI and API totals until validated.
 - `WEB_UI_ENABLED=false` in `web-ui.conf` (default `true`, no change for
   existing installs) keeps the installer from enabling, starting or restarting
   the Web UI service, and the initial system inventory is skipped without

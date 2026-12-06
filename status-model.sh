@@ -113,15 +113,18 @@ STATUS_MODEL_NEW_OPERATION_ID() {
 }
 
 STATUS_MODEL_INIT() {
+  STATUS_MODEL_HAS_HOST_RECORD=false
   : > "$STATUS_MODEL_RECORD_FILE" || return 1
   # Capture the target mutation epoch before any check command runs. A check
   # that started before an update must not clear that update's invalidation.
   python3 - "$STATUS_MODEL_FILE" "$STATUS_MODEL_GENERATION_FILE" <<'PY'
 import json
 import sys
+from datetime import datetime, timezone
 
 status_file, generation_file = sys.argv[1:]
 generations = {}
+captured_at = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 try:
     with open(status_file, encoding="utf-8") as source:
         payload = json.load(source)
@@ -142,9 +145,17 @@ try:
                 "generation": generation,
                 "active": active,
                 "operation_id": target.get("package_mutation_operation_id"),
+                "target_id": str(target["id"]),
+                "target_type": target.get("type"),
+                "node": target.get("node"),
                 "generation_present": generation_present,
                 "active_present": active_present,
                 "operation_present": "package_mutation_operation_id" in target,
+                "invalidated": target.get("package_data_invalidated"),
+                "invalidated_present": "package_data_invalidated" in target,
+                "invalidated_at": target.get("package_data_invalidated_at"),
+                "invalidated_at_present": "package_data_invalidated_at" in target,
+                "captured_at": captured_at,
             }
 except (OSError, ValueError, TypeError):
     generations = {}
@@ -220,6 +231,133 @@ PY
     fi
   fi
   export STATUS_MODEL_CHECK_GENERATION STATUS_MODEL_CHECK_STARTED_DURING_MUTATION STATUS_MODEL_CHECK_OPERATION_ID
+  # A persisted active bit can outlive an interrupted updater. For host checks,
+  # only downgrade that captured bit when the node itself positively confirms
+  # no active updater unit, updater process, or package-manager process. The
+  # final merge repeats the probe and checks the captured generation so a new
+  # mutation that starts during the check remains fail-closed.
+  if [[ "$target_id" == host:* && "$STATUS_MODEL_CHECK_STARTED_DURING_MUTATION" == true ]] &&
+    STATUS_MODEL_PACKAGE_MUTATION_QUIESCENT; then
+    STATUS_MODEL_CHECK_STARTED_DURING_MUTATION=false
+    export STATUS_MODEL_CHECK_STARTED_DURING_MUTATION
+  fi
+}
+
+# Prove that the local host is not currently mutating package state. Any
+# unavailable or malformed systemd/proc observation fails closed. The
+# optional proc-root argument is used only by isolated regression fixtures;
+# production callers always use the real /proc tree.
+STATUS_MODEL_PACKAGE_MUTATION_QUIESCENT() {
+  local proc_root="${1:-/proc}"
+  python3 - "$proc_root" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+
+proc_root = sys.argv[1]
+systemctl = shutil.which("systemctl")
+if not systemctl:
+    raise SystemExit(1)
+try:
+    result = subprocess.run(
+        [systemctl, "list-units", "--all", "--type=service", "--no-legend",
+         "--no-pager", "--plain", "ultimate-updater-update-*.service"],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=5,
+    )
+except (OSError, subprocess.SubprocessError):
+    raise SystemExit(1)
+
+for line in result.stdout.splitlines():
+    fields = line.split()
+    if not fields:
+        continue
+    if fields[0].startswith("ultimate-updater-update-") and fields[0].endswith(".service"):
+        if len(fields) < 3:
+            raise SystemExit(1)
+        active_state = fields[2]
+        if active_state == "inactive":
+            continue
+        if active_state != "failed":
+            raise SystemExit(1)
+        unit = fields[0]
+        try:
+            state = subprocess.run(
+                [systemctl, "show", "--no-pager", "--property=LoadState",
+                 "--property=ActiveState", "--property=SubState", "--property=Result",
+                 "--property=MainPID", unit],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise SystemExit(1)
+        properties = {}
+        for property_line in state.stdout.splitlines():
+            key, separator, value = property_line.partition("=")
+            if not separator or key in properties:
+                raise SystemExit(1)
+            properties[key] = value
+        if set(properties) != {"LoadState", "ActiveState", "SubState", "Result", "MainPID"}:
+            raise SystemExit(1)
+        if properties["LoadState"] != "loaded" or not properties["SubState"] or not properties["Result"]:
+            raise SystemExit(1)
+        if properties["ActiveState"] != "failed" or properties["MainPID"] != "0":
+            raise SystemExit(1)
+
+package_commands = {
+    "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-divert",
+    "dpkg-query", "unattended-upgrade", "unattended-upgrades", "dnf",
+    "yum", "rpm", "pacman", "zypper", "apk",
+}
+try:
+    entries = list(os.scandir(proc_root))
+except OSError:
+    raise SystemExit(1)
+
+for entry in entries:
+    if not entry.name.isdigit():
+        continue
+    process_dir = os.path.join(proc_root, entry.name)
+    try:
+        with open(os.path.join(process_dir, "comm"), encoding="utf-8") as source:
+            comm = source.read(256).strip()
+        with open(os.path.join(process_dir, "cmdline"), "rb") as source:
+            raw_cmdline = source.read(65536)
+    except FileNotFoundError:
+        # A process can exit between readdir and reading its proc entry.
+        continue
+    except OSError:
+        raise SystemExit(1)
+    argv = [part.decode("utf-8", "replace") for part in raw_cmdline.split(b"\0") if part]
+    basenames = {os.path.basename(token) for token in argv if token}
+    if comm in package_commands or basenames & package_commands:
+        raise SystemExit(1)
+    if "update.sh" in basenames:
+        raise SystemExit(1)
+    # The CLI wrapper can remain in a shell process while it dispatches the
+    # update script; only update-like invocations count as a mutation.
+    if "ultimate-updater" in basenames and any(
+        token in {"-up", "--update", "update", "upgrade"} for token in argv[1:]
+    ):
+        raise SystemExit(1)
+    # Streamed workers may run as `bash -s` rather than exposing update.sh in
+    # argv. Their systemd update unit is checked above; an inherited operation
+    # ID is an additional active-mutation signal when available.
+    if comm in {"bash", "sh", "job-runner.sh"}:
+        try:
+            with open(os.path.join(process_dir, "environ"), "rb") as source:
+                environment = source.read(131072)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise SystemExit(1)
+        if any(value.startswith(b"UU_PACKAGE_MUTATION_OPERATION_ID=")
+               for value in environment.split(b"\0")):
+            raise SystemExit(1)
+
+raise SystemExit(0)
+PY
 }
 
 STATUS_MODEL_HAS_FAILURES() {
@@ -319,6 +457,7 @@ STATUS_MODEL_RECORD() {
   local package_mutation_operation_id="${21:-${UU_PACKAGE_MUTATION_OPERATION_ID:-${STATUS_MODEL_CHECK_OPERATION_ID:-}}}"
   local package_details_json="${22:-}"
   local status_metadata=""
+  [[ "$type" != host ]] || STATUS_MODEL_HAS_HOST_RECORD=true
   # A successful check must carry explicit package provenance into remote
   # status artifacts.  Remote completion is deliberately fail-closed when
   # this Boolean is absent, so make the successful check contract explicit at
@@ -385,19 +524,31 @@ PY
 }
 
 STATUS_MODEL_IMPORT_FILE() {
-  local import_file="$1"
-  python3 - "$import_file" "$STATUS_MODEL_RECORD_FILE" <<'PY'
+  local import_file="$1" import_context="${2:-}"
+  local import_has_host=false
+  import_has_host=$(python3 - "$import_file" "$STATUS_MODEL_RECORD_FILE" "$STATUS_MODEL_GENERATION_FILE" "$import_context" <<'PY'
 import base64
 import json
 import sys
 
-import_file, record_file = sys.argv[1:]
+import_file, record_file, generation_file, import_context = sys.argv[1:]
 with open(import_file, encoding="utf-8") as source:
     payload = json.load(source)
+
+controller_snapshots = {}
+if import_context == "cluster-check":
+    try:
+        with open(generation_file, encoding="utf-8") as source:
+            snapshot_payload = json.load(source)
+        if isinstance(snapshot_payload, dict):
+            controller_snapshots = snapshot_payload
+    except (OSError, ValueError, TypeError):
+        controller_snapshots = {}
 
 targets = payload.get("targets") if isinstance(payload, dict) else None
 if not isinstance(targets, list):
     raise ValueError("status file has no target list")
+has_host = False
 
 def normalize_skip_reason(value):
     if not isinstance(value, dict):
@@ -428,6 +579,7 @@ with open(record_file, "a", encoding="utf-8") as records:
     for target in targets:
         if not isinstance(target, dict) or not target.get("id"):
             continue
+        has_host = has_host or target.get("type") == "host"
         updates = target.get("updates")
         if isinstance(updates, dict):
             updates = updates.get("available")
@@ -490,20 +642,42 @@ with open(record_file, "a", encoding="utf-8") as records:
         if "packages" in target:
             metadata["packages_present"] = True
             metadata["packages"] = target.get("packages")
+        if "package_mutation_quiescent" in target:
+            metadata["package_mutation_quiescent_present"] = True
+            metadata["package_mutation_quiescent"] = target.get("package_mutation_quiescent")
+        if isinstance(target.get("package_mutation_quiescent_at"), str):
+            metadata["package_mutation_quiescent_at"] = target["package_mutation_quiescent_at"]
+        if import_context == "cluster-check":
+            snapshot = controller_snapshots.get(str(target.get("id")))
+            if isinstance(snapshot, dict):
+                # This snapshot is controller-local and was captured before
+                # the remote check. The merge can therefore reject a result
+                # if a new reservation replaced the old one in flight.
+                metadata["controller_check_snapshot"] = snapshot
         fields.append(encode(json.dumps(metadata, separators=(",", ":"))))
         records.write("\t".join(fields) + "\n")
+print("true" if has_host else "false")
 PY
+  ) || return 1
+  [[ "$import_has_host" != true ]] || STATUS_MODEL_HAS_HOST_RECORD=true
+  return 0
 }
 
 STATUS_MODEL_FINISH() {
   local status_file="$STATUS_MODEL_FILE" record_file="$STATUS_MODEL_RECORD_FILE"
+  local generation_file="$STATUS_MODEL_GENERATION_FILE"
   local status_lock_file="${status_file}.lock" status_lock_fd
+  local local_package_mutation_quiescent=false
   exec {status_lock_fd}>"$status_lock_file" || return 1
   if ! flock -x "$status_lock_fd"; then
     exec {status_lock_fd}>&-
     return 1
   fi
-  python3 - "$record_file" "$status_file" "${STATUS_MODEL_PARTIAL:-false}" <<'PY'
+  if [[ "${STATUS_MODEL_HAS_HOST_RECORD:-false}" == true ]] && STATUS_MODEL_PACKAGE_MUTATION_QUIESCENT; then
+    local_package_mutation_quiescent=true
+  fi
+  python3 - "$record_file" "$status_file" "${STATUS_MODEL_PARTIAL:-false}" \
+    "$local_package_mutation_quiescent" "$generation_file" <<'PY'
 import base64
 import copy
 import json
@@ -513,10 +687,19 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
-record_file, status_file, partial = sys.argv[1:]
+record_file, status_file, partial, local_package_mutation_quiescent, generation_file = sys.argv[1:]
+local_package_mutation_quiescent = local_package_mutation_quiescent == "true"
 generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 targets = {}
 existing_targets = {}
+controller_check_snapshots = {}
+try:
+    with open(generation_file, encoding="utf-8") as source:
+        candidate_snapshots = json.load(source)
+    if isinstance(candidate_snapshots, dict):
+        controller_check_snapshots = candidate_snapshots
+except (OSError, ValueError, TypeError):
+    controller_check_snapshots = {}
 
 try:
     with open(status_file, encoding="utf-8") as source:
@@ -603,6 +786,92 @@ def normalize_packages(value, expected_count=None):
         result.append(normalized)
     return result
 
+def controller_snapshot_matches(snapshot, existing_record, checked_at):
+    required = {
+        "captured_at", "generation", "generation_present", "active", "active_present",
+        "operation_id", "operation_present", "invalidated", "invalidated_present",
+        "invalidated_at", "invalidated_at_present", "target_id", "target_type", "node",
+    }
+    if not isinstance(snapshot, dict) or not required.issubset(snapshot):
+        return False
+    if not isinstance(existing_record, dict):
+        return False
+    target_id = existing_record.get("id")
+    node = existing_record.get("node")
+    if (snapshot.get("target_id") != target_id or snapshot.get("target_type") != "host"
+            or existing_record.get("type") != "host" or not isinstance(node, str) or not node
+            or snapshot.get("node") != node or target_id != f"host:{node}"):
+        return False
+    captured_at = valid_timestamp(snapshot.get("captured_at"))
+    checked_stamp = valid_timestamp(checked_at)
+    if captured_at is None or checked_stamp is None:
+        return False
+    try:
+        captured_dt = datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
+        checked_dt = datetime.fromisoformat(checked_stamp.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    if checked_dt.astimezone(timezone.utc) <= captured_dt.astimezone(timezone.utc):
+        return False
+
+    # A reservation is written before the worker/unit is dispatched. Give
+    # that start path a bounded grace period, even when systemd has not yet
+    # published the unit or process. The mutation timestamp is controller
+    # state, so compare it with the controller snapshot time (not a remote
+    # host's potentially skewed wall clock).
+    reservation_value = snapshot.get("invalidated_at")
+    if snapshot.get("invalidated_at_present") is True:
+        reservation_stamp = valid_timestamp(reservation_value)
+        if reservation_stamp is None:
+            return False
+    else:
+        operation = snapshot.get("operation_id")
+        match = re.fullmatch(r"uu-op-(\d{8}T\d{15})-[0-9]+-[0-9]+", operation or "")
+        if not match:
+            return False
+        try:
+            second = datetime.strptime(match.group(1)[:15], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+            reservation_stamp = (
+                second.replace(microsecond=int(match.group(1)[15:21]))
+                .isoformat(timespec="microseconds").replace("+00:00", "Z")
+            )
+        except (TypeError, ValueError):
+            return False
+    try:
+        reservation_dt = datetime.fromisoformat(reservation_stamp.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if (reservation_dt.tzinfo is None or
+            (captured_dt.astimezone(timezone.utc) - reservation_dt.astimezone(timezone.utc)).total_seconds() < 60):
+        return False
+
+    comparisons = (
+        ("generation", "generation_present", "package_mutation_generation", 0),
+        ("active", "active_present", "package_mutation_in_progress", False),
+        ("operation_id", "operation_present", "package_mutation_operation_id", None),
+        ("invalidated", "invalidated_present", "package_data_invalidated", None),
+        ("invalidated_at", "invalidated_at_present", "package_data_invalidated_at", None),
+    )
+    for snapshot_value, snapshot_presence, record_key, default in comparisons:
+        present = snapshot.get(snapshot_presence)
+        if type(present) is not bool:
+            return False
+        record_present = record_key in existing_record
+        if present != record_present:
+            return False
+        value = existing_record.get(record_key, default)
+        if present and value != snapshot.get(snapshot_value):
+            return False
+    if snapshot["generation_present"] and not valid_generation(snapshot["generation"]):
+        return False
+    if snapshot["active_present"] and type(snapshot["active"]) is not bool:
+        return False
+    if snapshot["invalidated_present"] and type(snapshot["invalidated"]) is not bool:
+        return False
+    if snapshot["operation_present"] and not valid_operation_id(snapshot["operation_id"]):
+        return False
+    return True
+
 with open(record_file, encoding="utf-8") as records:
     for line in records:
         fields = line.rstrip("\n").split("\t")
@@ -629,6 +898,10 @@ with open(record_file, encoding="utf-8") as records:
         imported_package_mutation_operation_id_present = False
         imported_packages = None
         imported_packages_present = False
+        imported_package_mutation_quiescent = None
+        imported_package_mutation_quiescent_present = False
+        imported_package_mutation_quiescent_at = None
+        controller_check_snapshot = None
         imported_status_metadata = False
 
         def parse_json_field(value):
@@ -649,6 +922,10 @@ with open(record_file, encoding="utf-8") as records:
                                        "package_check_started_during_mutation_present",
                                        "package_mutation_operation_id",
                                        "package_mutation_operation_id_present",
+                                       "package_mutation_quiescent",
+                                       "package_mutation_quiescent_present",
+                                       "package_mutation_quiescent_at",
+                                       "controller_check_snapshot",
                                        "packages", "packages_present"}):
                 return None, None, None, parsed
             if isinstance(parsed, dict) and isinstance(parsed.get("history"), list):
@@ -702,6 +979,12 @@ with open(record_file, encoding="utf-8") as records:
                 ) is True
                 imported_packages = metadata.get("packages")
                 imported_packages_present = metadata.get("packages_present") is True or "packages" in metadata
+                imported_package_mutation_quiescent = metadata.get("package_mutation_quiescent")
+                imported_package_mutation_quiescent_present = metadata.get(
+                    "package_mutation_quiescent_present"
+                ) is True
+                imported_package_mutation_quiescent_at = metadata.get("package_mutation_quiescent_at")
+                controller_check_snapshot = metadata.get("controller_check_snapshot")
                 imported_status_metadata = metadata.get("source") == "status_import"
             cursor += 1
         else:
@@ -729,6 +1012,12 @@ with open(record_file, encoding="utf-8") as records:
                     ) is True
                     imported_packages = metadata.get("packages")
                     imported_packages_present = metadata.get("packages_present") is True or "packages" in metadata
+                    imported_package_mutation_quiescent = metadata.get("package_mutation_quiescent")
+                    imported_package_mutation_quiescent_present = metadata.get(
+                        "package_mutation_quiescent_present"
+                    ) is True
+                    imported_package_mutation_quiescent_at = metadata.get("package_mutation_quiescent_at")
+                    controller_check_snapshot = metadata.get("controller_check_snapshot")
                     imported_status_metadata = metadata.get("source") == "status_import"
                 cursor += 1
             elif cursor < len(optional_fields):
@@ -761,6 +1050,12 @@ with open(record_file, encoding="utf-8") as records:
                     ) is True
                     imported_packages = metadata.get("packages")
                     imported_packages_present = metadata.get("packages_present") is True or "packages" in metadata
+                    imported_package_mutation_quiescent = metadata.get("package_mutation_quiescent")
+                    imported_package_mutation_quiescent_present = metadata.get(
+                        "package_mutation_quiescent_present"
+                    ) is True
+                    imported_package_mutation_quiescent_at = metadata.get("package_mutation_quiescent_at")
+                    controller_check_snapshot = metadata.get("controller_check_snapshot")
                     imported_status_metadata = metadata.get("source") == "status_import"
                 elif imported_last_update is None:
                     imported_last_update = candidate_last
@@ -824,6 +1119,11 @@ with open(record_file, encoding="utf-8") as records:
                 updater == "apt" or security_updates is not None
             ),
         })
+        if target_type == "host":
+            # A quiescence proof is scoped to one successful host package
+            # observation. Never let a previous proof survive a later check.
+            record["package_mutation_quiescent"] = False
+            record.pop("package_mutation_quiescent_at", None)
         existing_package_checked_at = existing_record.get("package_checked_at") if isinstance(existing_record, dict) else None
         if isinstance(existing_package_checked_at, str) and existing_package_checked_at:
             record["package_checked_at"] = existing_package_checked_at
@@ -907,6 +1207,21 @@ with open(record_file, encoding="utf-8") as records:
         package_result_ok = valid_package_result(
             check_status, reachable, updates, error_code or error_message, imported_package_checked_at
         )
+        controller_snapshot = (
+            controller_check_snapshot if imported_status_metadata else
+            controller_check_snapshots.get(target_id)
+        )
+        controller_snapshot_unchanged = controller_snapshot_matches(
+            controller_snapshot, existing_record, package_timestamp
+        )
+        if imported_status_metadata:
+            package_quiescence_proven = (
+                imported_package_mutation_quiescent_present and
+                imported_package_mutation_quiescent is True and
+                imported_package_mutation_quiescent_at == package_timestamp
+            )
+        else:
+            package_quiescence_proven = target_type == "host" and local_package_mutation_quiescent
         imported_provenance_valid = (
             not imported_status_metadata or (
                 imported_package_data_invalidated_present and
@@ -963,6 +1278,22 @@ with open(record_file, encoding="utf-8") as records:
                 )
             except (TypeError, ValueError):
                 fresh_after_invalidation = False
+        local_quiescent_invalidation_clear = (
+            not imported_status_metadata and target_type == "host" and
+            existing_invalidated and package_result_ok and package_quiescence_proven and
+            controller_snapshot_unchanged and incoming_started_during_mutation is False and
+            imported_package_data_invalidated is False and fresh_after_invalidation
+        )
+        remote_quiescent_invalidation_clear = (
+            imported_status_metadata and target_type == "host" and
+            existing_invalidated and package_result_ok and package_quiescence_proven and
+            controller_snapshot_unchanged and incoming_started_during_mutation is False and
+            imported_package_data_invalidated_present and imported_package_data_invalidated is False and
+            imported_provenance_valid and fresh_after_invalidation
+        )
+        quiescent_invalidation_clear = (
+            local_quiescent_invalidation_clear or remote_quiescent_invalidation_clear
+        )
         # Controller and remote workers maintain independent generations. A
         # matching number is therefore only meaningful for a local check.
         # Remote operation completion is authorized by the exact operation ID
@@ -982,18 +1313,19 @@ with open(record_file, encoding="utf-8") as records:
             incoming_started_during_mutation is False and
             imported_package_data_invalidated_present and
             imported_package_data_invalidated is False and
-            imported_provenance_valid and package_result_ok and fresh_after_invalidation
+            imported_provenance_valid and package_result_ok and fresh_after_invalidation and
+            controller_snapshot_unchanged and package_quiescence_proven
         )
         if existing_invalidated:
             invalidation_clear_allowed = (
                 remote_operation_completion if imported_status_metadata else generation_matches
-            ) or inactive_invalidation_clear
+            ) or inactive_invalidation_clear or quiescent_invalidation_clear
         else:
             invalidation_clear_allowed = True
         package_result_safe = (
             check_status != "history_only" and package_result_ok and
             incoming_started_during_mutation is not True and
-            (not existing_mutation_active or remote_operation_completion) and
+            (not existing_mutation_active or remote_operation_completion or quiescent_invalidation_clear) and
             existing_generation_valid and
             existing_mutation_active_valid and
             existing_operation_valid and
@@ -1013,20 +1345,24 @@ with open(record_file, encoding="utf-8") as records:
             incoming_available = int(updates) if re.fullmatch(r"[0-9]+", updates or "") else None
             record["package_checked_at"] = package_timestamp
             record["package_mutation_generation"] = (
-                existing_generation if remote_operation_completion or inactive_invalidation_clear else (
+                existing_generation if remote_operation_completion or inactive_invalidation_clear or
+                quiescent_invalidation_clear else (
                     incoming_generation if valid_generation(incoming_generation) else existing_generation
                 )
             )
             record["package_mutation_in_progress"] = False
             record["package_data_invalidated"] = False
             record.pop("package_data_invalidated_at", None)
-            if inactive_invalidation_clear:
+            if inactive_invalidation_clear or quiescent_invalidation_clear:
                 # This operation marker belongs to an orphaned reservation:
-                # the controller explicitly records no active mutation and
-                # the fresh remote observation independently confirms that
-                # the worker is inactive. Do not retain a stale operation ID
-                # that could make the repaired target look reserved again.
+                # an unchanged controller snapshot and a fresh, successful
+                # host check independently prove that no mutation is active.
+                # Do not retain a stale operation ID that could make the
+                # repaired target look reserved again.
                 record.pop("package_mutation_operation_id", None)
+            if target_type == "host" and package_quiescence_proven:
+                record["package_mutation_quiescent"] = True
+                record["package_mutation_quiescent_at"] = package_timestamp
             normalized_packages = normalize_packages(
                 imported_packages, incoming_available
             ) if imported_packages_present else None

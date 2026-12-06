@@ -46,6 +46,7 @@ class ApiFixture:
         self.tokens = root / "api-tokens.json"
         self.runner = root / "job-runner.sh"
         self.config = root / "update.conf"
+        self.inventory = root / "inventory.conf"
         self.update_script = root / "update.sh"
         self.fixture_now = datetime.now(timezone.utc).replace(microsecond=0)
         self.fixture_stamp = self.fixture_now.isoformat().replace("+00:00", "Z")
@@ -84,6 +85,7 @@ class ApiFixture:
         self.runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         self.runner.chmod(0o750)
         self.config.write_text('USED_BRANCH="develop"\n', encoding="utf-8")
+        self.inventory.write_text("", encoding="utf-8")
         self.update_script.write_text('VERSION="5.2"\n', encoding="utf-8")
         self.update_script.chmod(0o750)
         self.jobs_output = (
@@ -116,12 +118,19 @@ class ApiFixture:
         self.httpd.jobs_dir = self.root / "jobs"
         self.httpd.jobs_dir.mkdir()
         self.httpd.config_file = self.config
+        self.httpd.inventory_file = self.inventory
+        self.httpd.inventory_script = ROOT / "inventory.sh"
+        self.httpd.backup_state_file = root / "backup-state.json"
         self.httpd.update_script = self.update_script
         self.httpd.version_last_data = None
         self.httpd.command_calls = []
         self.httpd.jobs_output = self.jobs_output
         self.httpd.job_log = self.job_log
-        self.httpd.auth = SimpleNamespace(configured=True, session=lambda token: None)
+        self.httpd.auth = SimpleNamespace(
+            configured=True,
+            session=lambda token: {"user": "fixture-user", "csrf": "fixture-csrf"}
+            if token == "fixture-session" else None,
+        )
         self.thread = Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
 
@@ -343,9 +352,33 @@ with tempfile.TemporaryDirectory() as temporary:
         status, payload = fixture.request("/api/v1/status", fixture.read_token)
         assert status == 200
         assert payload["targets"][0]["package_freshness"]["state"] == "stale"
+        assert payload["targets"][0]["updates"]["available"] is None
+        assert payload["targets"][0]["normal_updates"] is None
+        assert payload["targets"][0]["security_updates"] is None
         status, summary = fixture.request("/api/v1/status-summary", fixture.read_token)
         assert status == 200
         assert summary["package_freshness"]["stale"] == 1
+        assert summary["updates_available"] is None
+
+        # The browser API hides stale counts in its projection but leaves the
+        # persisted historical record untouched for later reconciliation.
+        from unittest.mock import patch
+        with patch.object(web, "proxmox_inventory_snapshot", return_value=None), \
+                patch.object(web.StatusHandler, "inventory_data", return_value=[]), \
+                patch.object(web, "canonical_inventory", side_effect=lambda payload, *args, **kwargs: payload):
+            status, browser_payload = fixture.request(
+                "/api/status", extra_headers={"Cookie": "UU_SESSION=fixture-session"},
+            )
+        assert status == 200, browser_payload
+        browser_target = browser_payload["targets"][0]
+        assert browser_target["package_freshness"]["state"] == "stale"
+        assert browser_target["updates"]["available"] is None
+        assert browser_target["normal_updates"] is None
+        assert browser_target["security_updates"] is None
+        assert browser_target["health_state"] == "unknown"
+        persisted_target = json.loads(fixture.status.read_text(encoding="utf-8"))["targets"][0]
+        assert persisted_target["updates"]["available"] == 0
+        assert persisted_target["package_data_invalidated"] is True
         fixture.status.write_text(original_status, encoding="utf-8")
 
         status, payload = fixture.request("/api/v1/jobs", fixture.read_token)

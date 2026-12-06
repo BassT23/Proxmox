@@ -1321,16 +1321,17 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     const nodeNameOrder=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
     const sortNodes=items=>[...items].sort((a,b)=>nodeNameOrder.compare(nodeLabel(a),nodeLabel(b)));
     const targetNode=(t,nodes)=>t.node|| (nodes.length===1?nodeLabel(nodes[0]):null);
-    const knownUpdates=t=>t.updates&&Number.isInteger(t.updates.available)?t.updates.available:null;
+    const packageDataCurrent=t=>{if(t?.package_freshness&&typeof t.package_freshness==='object')return t.package_freshness.state==='current';return t?.package_data_invalidated!==true&&t?.package_mutation_in_progress!==true};
+    const knownUpdates=t=>packageDataCurrent(t)&&t.updates&&Number.isInteger(t.updates.available)?t.updates.available:null;
     const securitySplitSupported=t=>t?.security_split_supported===true||(!Object.prototype.hasOwnProperty.call(t||{},'security_split_supported')&&(t?.updater==='apt'||Object.prototype.hasOwnProperty.call(t||{},'normal_updates')||Object.prototype.hasOwnProperty.call(t||{},'security_updates')));
-    const knownNormalUpdates=t=>securitySplitSupported(t)&&Number.isInteger(t?.normal_updates)?t.normal_updates:null;
-    const knownSecurityUpdates=t=>securitySplitSupported(t)&&Number.isInteger(t?.security_updates)?t.security_updates:null;
-    const knownTotalOnlyUpdates=t=>!securitySplitSupported(t)&&Number.isInteger(t?.updates?.available)?t.updates.available:null;
+    const knownNormalUpdates=t=>packageDataCurrent(t)&&securitySplitSupported(t)&&Number.isInteger(t?.normal_updates)?t.normal_updates:null;
+    const knownSecurityUpdates=t=>packageDataCurrent(t)&&securitySplitSupported(t)&&Number.isInteger(t?.security_updates)?t.security_updates:null;
+    const knownTotalOnlyUpdates=t=>packageDataCurrent(t)&&!securitySplitSupported(t)&&Number.isInteger(t?.updates?.available)?t.updates.available:null;
     const updateValue=value=>Number.isInteger(value)?String(value):'Unknown';
-    const updateSummary=targets=>{const items=targets.filter(Boolean),normal=items.map(knownNormalUpdates),security=items.map(knownSecurityUpdates),other=items.map(knownTotalOnlyUpdates),knownNormal=normal.filter(Number.isInteger),knownSecurity=security.filter(Number.isInteger),knownOther=other.filter(Number.isInteger),parts=[];if(knownNormal.length)parts.push(`${knownNormal.reduce((a,v)=>a+v,0)} normal`);if(knownSecurity.length)parts.push(`${knownSecurity.reduce((a,v)=>a+v,0)} security`);if(knownOther.length)parts.push(`${knownOther.reduce((a,v)=>a+v,0)} other`);return items.length?(parts.length?parts.join(' · '):'Updates unknown'):'Updates unknown'};
+    const updateSummary=targets=>{const items=targets.filter(Boolean);if(!items.length||items.some(t=>!packageDataCurrent(t)))return'Updates unknown';const complete=items.every(t=>securitySplitSupported(t)?Number.isInteger(knownNormalUpdates(t))&&Number.isInteger(knownSecurityUpdates(t)):Number.isInteger(knownTotalOnlyUpdates(t)));if(!complete)return'Updates unknown';const normal=items.filter(securitySplitSupported).map(knownNormalUpdates),security=items.filter(securitySplitSupported).map(knownSecurityUpdates),other=items.filter(t=>!securitySplitSupported(t)).map(knownTotalOnlyUpdates),parts=[];if(normal.length)parts.push(`${normal.reduce((a,v)=>a+v,0)} normal`);if(security.length)parts.push(`${security.reduce((a,v)=>a+v,0)} security`);if(other.length)parts.push(`${other.reduce((a,v)=>a+v,0)} other`);return parts.length?parts.join(' · '):'Updates unknown'};
     const osOverviewName=t=>text(t.os_display,'Unknown');
     const osDetailName=t=>text(t.os_detail_display,t.os||'Unknown');
-    const healthState=t=>{if(t?.health_state)return t.health_state;const status=t?.check_status;if(status==='error'||status==='offline')return'attention';if(!['ok','updates_available'].includes(status))return['not_checked','skipped','stopped','unknown',undefined,null,''].includes(status)?'unknown':'known';if(t?.reachable!==true||!t?.last_check||!Number.isInteger(t?.updates?.available))return'unknown';const split=securitySplitSupported(t);return split&&(!Number.isInteger(t?.normal_updates)||!Number.isInteger(t?.security_updates))?'unknown':'known'};
+    const healthState=t=>{if(t?.health_state)return t.health_state;const status=t?.check_status;if(status==='error'||status==='offline')return'attention';if(!['ok','updates_available'].includes(status))return['not_checked','skipped','stopped','unknown',undefined,null,''].includes(status)?'unknown':'known';if(!packageDataCurrent(t)||t?.reachable!==true||!t?.last_check||!Number.isInteger(t?.updates?.available))return'unknown';const split=securitySplitSupported(t);return split&&(!Number.isInteger(t?.normal_updates)||!Number.isInteger(t?.security_updates))?'unknown':'known'};
     const statusTone=t=>{const [fallbackLabel,fallbackTone]=statusLabel(t.check_status),normal=knownNormalUpdates(t),security=knownSecurityUpdates(t),totalOnly=knownTotalOnlyUpdates(t),health=healthState(t),hasError=['bad'].includes(fallbackTone),securityClass=security!==null&&security>0&&!hasError?' security-warn':'';let label=fallbackLabel,tone=fallbackTone;if(!hasError){if(['ok','updates_available'].includes(t.check_status)&&health==='unknown'){label='Unknown';tone='neutral'}else if(security!==null&&security>0){label='Security updates';tone='warn'}else if((normal!==null&&normal>0)||(totalOnly!==null&&totalOnly>0)){label='Updates available';tone='warn'}else if((securitySplitSupported(t)&&normal===0&&security===0)||(!securitySplitSupported(t)&&totalOnly===0)){label='Healthy';tone='good'}else if(securitySplitSupported(t)&&normal===0&&security===null){label='Unknown';tone='neutral'}}return `<span class="pill ${tone}${securityClass}">${label}</span>`};
     const updateFields=t=>securitySplitSupported(t)?`<div><span>Normal updates</span><strong>${updateValue(knownNormalUpdates(t))}</strong></div><div><span>Security updates</span><strong>${updateValue(knownSecurityUpdates(t))}</strong></div>`:`<div><span>Updates</span><strong>${updateValue(knownTotalOnlyUpdates(t))}</strong></div>`;
     const isWindowsTarget=t=>/windows/i.test([t?.os,t?.os_version,t?.os_detail_display,t?.os_display,t?.updater,t?.windows_update?.source].filter(Boolean).join(' '));
@@ -1352,7 +1353,7 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     function toggleGroup(key){if(openNodes.has(key))openNodes.clear();else{openNodes.clear();openNodes.add(key)}render(currentStatus)}
     async function nodeAction(node,update=false,target=null){const key=`${update?'update':'check'}:${node}`,button=document.querySelector(`[data-node-action="${CSS.escape(key)}"]`);if(button?.disabled)return;const gate=update&&target?updateGate(target):{enabled:true,warning:null};if(update&&!gate.enabled)return;if(update&&!confirm(`${gate.warning?`${gate.warning}\n\n`:''}Update ${node.replace(/^host:/,'')}?\n\nOnly this Proxmox node will be updated. LXCs and VMs are not updated.`))return;const originalButtonText=button?.textContent,selector=`[data-node="${CSS.escape(node)}"]`,controls=[...document.querySelectorAll(selector)].map(item=>({item,disabled:item.disabled}));for(const control of controls)control.item.disabled=true;if(button)button.textContent=update?'Starting update…':'Starting check…';try{const d=await api(`/api/${update?'update-node':'check-node'}/${encodeURIComponent(node)}`,{method:'POST',body:'{}'}),prefix=`ultimate-updater-${update?'update':'check'}-`;if(!d||typeof d.job!=='string'||!d.job.startsWith(prefix)||!/^ultimate-updater-(?:update|check)-[A-Za-z0-9_.-]+$/.test(d.job)||d.state!=='running')throw new Error('The server did not confirm a valid job start.');await loadStatus();await loadJobs();if(!jobs.some(job=>job.unit===d.job)){notice(`The request was accepted, but job ${d.job} could not be confirmed in the job list. Refresh the job list before retrying.`,true);return}notice(`${d.message||'Job started.'} (${d.job})`)}catch(error){notice(error.message||'The node action could not be started.',true)}finally{for(const control of controls){if(control.item.isConnected)control.item.disabled=control.disabled}if(button?.isConnected)button.textContent=originalButtonText}}
     async function refreshStatusSoon(attempt=0){if(attempt>=12)return;await new Promise(resolve=>setTimeout(resolve,2500));try{await loadStatus()}finally{refreshStatusSoon(attempt+1)}}
-    function globalAction(update=false){const button=document.getElementById(update?'update-all':'check-all');if(button?.disabled)return;if(update){const ts=Array.isArray(currentStatus.targets)?currentStatus.targets:[],updates=ts.map(knownUpdates).filter(Number.isInteger).reduce((a,v)=>a+v,0),offline=ts.filter(t=>t.reachable===false).length;if(!confirm(`Update all systems?\n\n${updates} available updates are currently reported across the visible status. ${offline} system${offline===1?' is':'s are'} offline.\n\nConfigured update rules and safety checks will be respected.`))return}document.querySelectorAll('.global-action').forEach(item=>{item.disabled=true});button.textContent=update?'Starting updates…':'Starting check…';api(`/api/${update?'update-all':'check-all'}`,{method:'POST',body:'{}'}).then(async d=>{notice(d.message||'Action accepted.');await loadStatus();await loadJobs();refreshStatusSoon()}).catch(error=>notice(error.message,true)).finally(()=>{document.querySelectorAll('.global-action').forEach(item=>{item.disabled=false});button.textContent=update?'Update all systems':'Check all systems'})}
+    function globalAction(update=false){const button=document.getElementById(update?'update-all':'check-all');if(button?.disabled)return;if(update){const ts=Array.isArray(currentStatus.targets)?currentStatus.targets:[],known=ts.length>0&&ts.every(t=>Number.isInteger(knownUpdates(t))),updates=known?ts.reduce((sum,t)=>sum+knownUpdates(t),0):'unknown',offline=ts.filter(t=>t.reachable===false).length;if(!confirm(`Update all systems?\n\n${updates} available updates are currently reported across the visible status. ${offline} system${offline===1?' is':'s are'} offline.\n\nConfigured update rules and safety checks will be respected.`))return}document.querySelectorAll('.global-action').forEach(item=>{item.disabled=true});button.textContent=update?'Starting updates…':'Starting check…';api(`/api/${update?'update-all':'check-all'}`,{method:'POST',body:'{}'}).then(async d=>{notice(d.message||'Action accepted.');await loadStatus();await loadJobs();refreshStatusSoon()}).catch(error=>notice(error.message,true)).finally(()=>{document.querySelectorAll('.global-action').forEach(item=>{item.disabled=false});button.textContent=update?'Update all systems':'Check all systems'})}
     function nodeGroup(node,guests,host){const actionNode=host?.id||node,open=openNodes.has(node),guestLabel=`${guests.length} guest${guests.length===1?'':'s'}`,rebootBadge=host?.reboot_required===true?'<span class="reboot-required-badge">Reboot required</span>':'',statusBadges=host?`${statusTone(host)}${rebootBadge}`:'',card=document.createElement('article');card.className=`node-group${open?' open':''}`;card.innerHTML=`<div class="group-header"><button class="group-toggle" type="button" aria-expanded="${open}" aria-label="${open?'Collapse':'Expand'} ${esc(node)}"><span class="chevron" aria-hidden="true"></span></button><div class="group-title"><strong>${esc(node)}</strong><small>Proxmox node</small></div>${host?`<div class="group-status">${statusBadges}</div>`:''}</div><div class="group-info"><span class="group-updates">${updateSummary((host?[host]:guests).filter(Boolean))} · ${guestLabel}</span></div><div class="group-actions"><button class="node-action node-check" data-node-action="check:${esc(actionNode)}" data-node="${esc(actionNode)}" type="button">Check node</button><button class="node-action node-update" data-node-action="update:${esc(actionNode)}" data-node="${esc(actionNode)}" type="button">Update node</button><button class="node-details">Details</button></div>`;const nodeGate=host?updateGate(host):{enabled:true,warning:null};card.querySelector('.node-update').disabled=!nodeGate.enabled;card.querySelector('.group-header').addEventListener('click',e=>{if(e.target.closest('.group-toggle'))return;toggleGroup(node)});card.querySelector('.group-toggle').addEventListener('click',e=>{e.stopPropagation();toggleGroup(node)});card.querySelector('.node-details').addEventListener('click',e=>{e.stopPropagation();if(host)renderDetails(host)});card.querySelector('.node-check').addEventListener('click',e=>{e.stopPropagation();nodeAction(actionNode)});card.querySelector('.node-update').addEventListener('click',e=>{e.stopPropagation();nodeAction(actionNode,true,host)});const groupActions=card.querySelector('.group-actions'),groupActionsLabel=document.createElement('span');groupActionsLabel.className='group-actions-label';groupActionsLabel.textContent='Node actions';groupActions.prepend(groupActionsLabel,selectionControls(host||{id:actionNode,type:'host'},true));let panel=null;if(open){panel=document.createElement('section');panel.className='guest-panel';panel.innerHTML=`<div class="guest-panel-title">Guests on ${esc(node)}</div>${selectionHeader()}<div class="guest-list"></div>`;guests.forEach(t=>panel.querySelector('.guest-list').appendChild(targetRow(t)))}return{card,panel}}
     function externalGroup(targets){const group=document.createElement('section');const open=openNodes.has('__external__');group.className=`external-group${open?' open':''}`;group.innerHTML=`<div class="group-header"><button class="group-toggle" type="button" aria-expanded="${open}" aria-label="${open?'Collapse':'Expand'} external systems"><span class="chevron" aria-hidden="true"></span></button><div class="group-title"><div><strong>External systems</strong><small>${targets.length} target${targets.length===1?'':'s'}</small></div></div><div class="group-summary"><span>${updateSummary(targets)}</span></div></div><div class="group-body">${selectionHeader()}<div class="guest-list"></div></div>`;group.querySelector('.group-header').addEventListener('click',()=>toggleGroup('__external__'));group.querySelector('.group-toggle').addEventListener('click',e=>{e.stopPropagation();toggleGroup('__external__')});targets.forEach(t=>group.querySelector('.guest-list').appendChild(targetRow(t)));return group}
     function render(data){currentStatus=data;const ts=Array.isArray(data.targets)?data.targets:[],nodes=sortNodes(ts.filter(isProxmoxNode)),guests=ts.filter(t=>t.type==='lxc'||t.type==='vm'),external=ts.filter(t=>!isProxmoxNode(t)&&t.type!=='lxc'&&t.type!=='vm');set('total',ts.length);set('online',ts.filter(t=>t.reachable===true).length);set('attention',ts.filter(t=>healthState(t)==='attention'||t.check_status==='updates_available').length);set('generated',`Schema ${text(data.schema_version)} · generated ${date(data.generated_at)}`);const list=document.getElementById('targets');list.replaceChildren();if(!ts.length){list.innerHTML='<div class="empty">No target status is available yet. Run a check to populate the view.</div>';return}if(nodes.length){const grid=document.createElement('div');grid.className='node-grid';let openPanel=null,assigned=new Set();nodes.forEach(host=>{const node=nodeLabel(host),members=guests.filter(t=>targetNode(t,nodes)===node);members.forEach(t=>assigned.add(t.id));const parts=nodeGroup(node,members,host);grid.appendChild(parts.card);if(parts.panel)openPanel=parts.panel});const unassigned=guests.filter(t=>!assigned.has(t.id));if(unassigned.length){const parts=nodeGroup('Guests without node assignment',unassigned,null);grid.appendChild(parts.card);if(parts.panel)openPanel=parts.panel}list.appendChild(grid);if(openPanel)list.appendChild(openPanel)}else if(guests.length){const grid=document.createElement('div');grid.className='node-grid';const parts=nodeGroup('Guests without node assignment',guests,null);grid.appendChild(parts.card);list.appendChild(grid);if(parts.panel)list.appendChild(parts.panel)}if(external.length)list.appendChild(externalGroup(external))}
@@ -1524,11 +1525,11 @@ body:has(#login-screen.open) .nav-scrim { display:none !important; }
     const targetRowWithSelection=targetRow;targetRow=function(t){const row=targetRowWithSelection(t),id=selectionKey(t);if(!id)return row;row.querySelector('.row-actions')?.prepend(selectionControls(t));return row};
     let bootstrapInProgress=false;
     async function bootstrap(){if(bootstrapInProgress)return;bootstrapInProgress=true;const loading=document.getElementById('auth-loading'),message=document.getElementById('auth-loading-message'),retry=document.getElementById('auth-loading-retry');loading.classList.add('open');message.textContent='Loading…';retry.hidden=true;retry.disabled=true;try{await ensureSession();showDashboard();applyPageRoute();startDashboardLoad()}catch(error){if(error.status===401)return;loading.classList.add('open');message.textContent=error.message||'Proxmox authorization is temporarily unavailable.';retry.hidden=false;retry.disabled=false}finally{bootstrapInProgress=false}}
-    const aggregateField=field=>{const targets=Array.isArray(currentStatus?.targets)?currentStatus.targets:[],values=targets.map(t=>t?.[field]).filter(Number.isInteger);return values.length?values.reduce((sum,value)=>sum+value,0):null};
-    const aggregateTotalOnly=()=>{const targets=Array.isArray(currentStatus?.targets)?currentStatus.targets:[],values=targets.map(knownTotalOnlyUpdates).filter(Number.isInteger);return values.length?values.reduce((sum,value)=>sum+value,0):null};
-    const aggregateFieldComplete=field=>{const targets=Array.isArray(currentStatus?.targets)?currentStatus.targets:[];return targets.length&&targets.every(t=>Number.isInteger(t?.[field])||!securitySplitSupported(t))?aggregateField(field):null};
+    const aggregateField=field=>{const targets=Array.isArray(currentStatus?.targets)?currentStatus.targets:[];if(!targets.length||targets.some(t=>!packageDataCurrent(t)))return null;const relevant=targets.filter(securitySplitSupported),values=relevant.map(t=>t?.[field]);return relevant.length&&values.every(Number.isInteger)?values.reduce((sum,value)=>sum+value,0):null};
+    const aggregateTotalOnly=()=>{const targets=Array.isArray(currentStatus?.targets)?currentStatus.targets:[];if(!targets.length)return null;const relevant=targets.filter(t=>!securitySplitSupported(t));if(!relevant.length)return 0;if(relevant.some(t=>!packageDataCurrent(t)))return null;const values=relevant.map(knownTotalOnlyUpdates);return values.every(Number.isInteger)?values.reduce((sum,value)=>sum+value,0):null};
+    const aggregateFieldComplete=field=>{const targets=Array.isArray(currentStatus?.targets)?currentStatus.targets:[];return targets.length&&targets.every(t=>packageDataCurrent(t)&&(!securitySplitSupported(t)||Number.isInteger(t?.[field])))?aggregateField(field):null};
     const renderWithSplitSummary=render;
-    render=function(data){renderWithSplitSummary(data);const normal=aggregateField('normal_updates'),security=aggregateFieldComplete('security_updates'),other=aggregateTotalOnly();set('normal-updates',normal===null?'Unknown':normal);set('security-updates',security===null?'Unknown':security);set('other-updates',other===null?'0':other)};
+    render=function(data){renderWithSplitSummary(data);const normal=aggregateField('normal_updates'),security=aggregateFieldComplete('security_updates'),other=aggregateTotalOnly();set('normal-updates',normal===null?'Unknown':normal);set('security-updates',security===null?'Unknown':security);set('other-updates',other===null?'Unknown':other)};
     bootstrap();
   </script>
 </main></body></html>"""
@@ -3358,6 +3359,11 @@ def derive_health_state(target):
         return "attention"
     if target.get("reachable") is not True or not target.get("last_check"):
         return "unknown"
+    freshness = target.get("package_freshness")
+    if (target.get("package_data_invalidated") is True
+            or target.get("package_mutation_in_progress") is True
+            or (isinstance(freshness, dict) and freshness.get("state") != "current")):
+        return "unknown"
     updates = target.get("updates")
     if not isinstance(updates, dict) or type(updates.get("available")) is not int:
         return "unknown"
@@ -4657,6 +4663,34 @@ def package_freshness(target, max_age_seconds=PACKAGE_FRESHNESS_DEFAULT_MAX_AGE_
     }
 
 
+def project_package_status(payload, max_age_seconds=PACKAGE_FRESHNESS_DEFAULT_MAX_AGE_SECONDS, now=None):
+    """Expose stale package counts as unknown without altering persisted history."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
+        return payload
+    projected = dict(payload)
+    projected_targets = []
+    for target in payload["targets"]:
+        if not isinstance(target, dict):
+            projected_targets.append(target)
+            continue
+        item = dict(target)
+        freshness = package_freshness(item, max_age_seconds, now=now)
+        item["package_freshness"] = freshness
+        item.pop("package_mutation_quiescent", None)
+        item.pop("package_mutation_quiescent_at", None)
+        if freshness["state"] != "current":
+            updates = item.get("updates")
+            updates = dict(updates) if isinstance(updates, dict) else {}
+            updates["available"] = None
+            item["updates"] = updates
+            for key in ("normal_updates", "security_updates", "packages"):
+                if key in item or key == "packages":
+                    item[key] = None
+        projected_targets.append(item)
+    projected["targets"] = projected_targets
+    return projected
+
+
 class StatusSummaryDataError(ValueError):
     """The persisted status document cannot safely be summarized."""
 
@@ -4702,11 +4736,12 @@ def build_status_summary(payload, max_age_seconds=86400, now=None, package_max_a
     for item in targets:
         available = item.get("updates")
         available = available.get("available") if isinstance(available, dict) else None
+        package_state = package_freshness(item, package_max_age_seconds, now=current)["state"]
         observation_known = (
             item.get("reachable") is True and isinstance(item.get("check_status"), str)
             and item.get("check_status") in successful_statuses
         )
-        if observation_known and type(available) is int and available >= 0:
+        if observation_known and package_state == "current" and type(available) is int and available >= 0:
             known_updates += available
         else:
             unknown_updates += 1
@@ -4717,7 +4752,6 @@ def build_status_summary(payload, max_age_seconds=86400, now=None, package_max_a
             pass
         else:
             unknown_reboot += 1
-        package_state = package_freshness(item, package_max_age_seconds, now=current)["state"]
         package_counts[package_state] += 1
 
     return {
@@ -5431,6 +5465,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         neutral_status = record.get("check_status") in ("not_checked", "skipped", "stopped")
         error = cls._api_v1_error(record.get("error"))
         package_state = package_freshness(record, package_max_age_seconds, now=now)
+        package_is_current = package_state["state"] == "current"
         skip_reason = (
             cls._api_v1_skip_reason(record.get("skip_reason"))
             if neutral_status and error is None else None
@@ -5450,9 +5485,9 @@ class StatusHandler(BaseHTTPRequestHandler):
             "check_status": cls._api_v1_public_value(record.get("check_status"), maximum=64),
             "error": error,
             "last_check": cls._api_v1_public_value(record.get("last_check"), maximum=128),
-            "updates": {"available": cls._api_v1_public_value(updates.get("available"), "int")},
-            "normal_updates": cls._api_v1_public_value(record.get("normal_updates"), "int"),
-            "security_updates": cls._api_v1_public_value(record.get("security_updates"), "int"),
+            "updates": {"available": cls._api_v1_public_value(updates.get("available") if package_is_current else None, "int")},
+            "normal_updates": cls._api_v1_public_value(record.get("normal_updates") if package_is_current else None, "int"),
+            "security_updates": cls._api_v1_public_value(record.get("security_updates") if package_is_current else None, "int"),
             "security_split_supported": cls._api_v1_public_value(record.get("security_split_supported"), "bool"),
             "reboot_required": cls._api_v1_public_value(record.get("reboot_required"), "bool"),
             "last_update": cls._api_v1_last_update(record.get("last_update")),
@@ -7617,6 +7652,14 @@ class StatusHandler(BaseHTTPRequestHandler):
                 payload = canonical_inventory(
                     payload, inventory, proxmox_inventory_snapshot(), self.server.backup_state_file,
                 )
+                payload = project_package_status(
+                    payload,
+                    getattr(
+                        self.server, "package_freshness_max_age_seconds",
+                        PACKAGE_FRESHNESS_DEFAULT_MAX_AGE_SECONDS,
+                    ),
+                )
+                payload = annotate_health_state(payload)
             except FileNotFoundError:
                 self.send_json(error_payload("STATUS_NOT_FOUND", "No status file is available yet."), HTTPStatus.NOT_FOUND)
             except (OSError, UnicodeError, json.JSONDecodeError, ValueError):

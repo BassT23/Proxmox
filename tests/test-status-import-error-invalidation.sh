@@ -13,16 +13,49 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 # import_case <name> <existing target json> <remote target json>
 import_case() {
   local dir="$WORK_DIR/$1"
+  local remote_quiescent="${4:-true}"
   mkdir -p "$dir"
   printf '{"schema_version":1,"targets":[%s]}\n' "$2" > "$dir/status.json"
   printf '{"schema_version":1,"targets":[%s]}\n' "$3" > "$dir/remote.json"
+  python3 - "$dir/status.json" <<'PY'
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as source:
+    payload = json.load(source)
+stamp = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="microseconds").replace("+00:00", "Z")
+for target in payload.get("targets", []):
+    if isinstance(target, dict) and target.get("package_data_invalidated") is True:
+        target["package_data_invalidated_at"] = stamp
+with open(path, "w", encoding="utf-8") as output:
+    json.dump(payload, output)
+PY
   (
     export LOCAL_FILES="$dir" STATUS_MODEL_FILE="$dir/status.json" STATUS_MODEL_RECORD_FILE="$dir/records" \
-      STATUS_MODEL_NODE=ctl
+      STATUS_MODEL_NODE=ctl REMOTE_QUIESCENT="$remote_quiescent"
     # shellcheck disable=SC1091
     source "$ROOT_DIR/status-model.sh"
     STATUS_MODEL_INIT
-    STATUS_MODEL_IMPORT_FILE "$dir/remote.json"
+    python3 - "$dir/remote.json" "$REMOTE_QUIESCENT" <<'PY'
+import json
+import sys
+from datetime import datetime, timezone
+
+path, quiescent = sys.argv[1:]
+with open(path, encoding="utf-8") as source:
+    payload = json.load(source)
+stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+for target in payload.get("targets", []):
+    if isinstance(target, dict):
+        target["package_checked_at"] = stamp
+        target["package_mutation_quiescent"] = quiescent == "true"
+        target["package_mutation_quiescent_at"] = stamp
+with open(path, "w", encoding="utf-8") as output:
+    json.dump(payload, output)
+PY
+    STATUS_MODEL_IMPORT_FILE "$dir/remote.json" cluster-check
     STATUS_MODEL_PARTIAL=true STATUS_MODEL_FINISH
   ) > "$dir/output" 2>&1 || { cat "$dir/output" >&2; return 1; }
 }
@@ -49,7 +82,8 @@ remote() { # remote <extra json fields>
 #    controller's own generation and stores the observation.
 import_case clears "$ERROR_FLAGGED" "$(remote ',"package_data_invalidated":false')"
 test "$(field clears package_data_invalidated)" = false
-test "$(field clears package_checked_at)" = '"2026-11-30T21:31:54.790385Z"'
+test "$(field clears package_checked_at)" != null
+test "$(field clears package_checked_at)" != '"2026-11-30T21:31:54.790385Z"'
 test "$(field clears package_mutation_generation)" = 0
 test "$(field clears normal_updates)" = 0
 test "$(field clears package_data_invalidated_at)" = null
@@ -59,7 +93,7 @@ test "$(field clears package_data_invalidated_at)" = null
 RESERVED=${ERROR_FLAGGED/\"normal_updates\":null/\"normal_updates\":3}
 RESERVED=${RESERVED/\"package_mutation_in_progress\":false/\"package_mutation_in_progress\":true}
 RESERVED=${RESERVED/\"package_data_invalidated\":true/\"package_checked_at\":\"2026-11-30T10:00:00.000000Z\",\"package_data_invalidated\":true}
-import_case reserved "$RESERVED" "$(remote ',"package_data_invalidated":false')"
+import_case reserved "$RESERVED" "$(remote ',"package_data_invalidated":false')" false
 test "$(field reserved package_data_invalidated)" = true
 test "$(field reserved normal_updates)" = 3
 
@@ -73,7 +107,7 @@ test "$(field operation package_mutation_operation_id)" = null
 
 # 4. An active mutation on the flagged record keeps it.
 ACTIVE=${ERROR_FLAGGED/\"package_mutation_in_progress\":false/\"package_mutation_in_progress\":true}
-import_case active "$ACTIVE" "$(remote ',"package_data_invalidated":false')"
+import_case active "$ACTIVE" "$(remote ',"package_data_invalidated":false')" false
 test "$(field active package_data_invalidated)" = true
 
 # 5. A remote result taken during a mutation, flagged invalid itself, or
