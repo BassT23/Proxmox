@@ -14,6 +14,7 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 import_case() {
   local dir="$WORK_DIR/$1"
   local remote_quiescent="${4:-true}"
+  local expected_rc="${5:-0}" actual_rc=0
   mkdir -p "$dir"
   printf '{"schema_version":1,"targets":[%s]}\n' "$2" > "$dir/status.json"
   printf '{"schema_version":1,"targets":[%s]}\n' "$3" > "$dir/remote.json"
@@ -32,7 +33,7 @@ for target in payload.get("targets", []):
 with open(path, "w", encoding="utf-8") as output:
     json.dump(payload, output)
 PY
-  (
+  if (
     export LOCAL_FILES="$dir" STATUS_MODEL_FILE="$dir/status.json" STATUS_MODEL_RECORD_FILE="$dir/records" \
       STATUS_MODEL_NODE=ctl REMOTE_QUIESCENT="$remote_quiescent"
     # shellcheck disable=SC1091
@@ -57,7 +58,17 @@ with open(path, "w", encoding="utf-8") as output:
 PY
     STATUS_MODEL_IMPORT_FILE "$dir/remote.json" cluster-check
     STATUS_MODEL_PARTIAL=true STATUS_MODEL_FINISH
-  ) > "$dir/output" 2>&1 || { cat "$dir/output" >&2; return 1; }
+  ) > "$dir/output" 2>&1; then
+    actual_rc=0
+  else
+    actual_rc=$?
+  fi
+  if [[ "$actual_rc" -ne "$expected_rc" ]]; then
+    cat "$dir/output" >&2
+    printf 'unexpected status finalization result for %s: expected=%s actual=%s\n' \
+      "$1" "$expected_rc" "$actual_rc" >&2
+    return 1
+  fi
 }
 
 # field <name> <key> prints the stored value of the target's key.
@@ -93,7 +104,7 @@ test "$(field clears package_data_invalidated_at)" = null
 RESERVED=${ERROR_FLAGGED/\"normal_updates\":null/\"normal_updates\":3}
 RESERVED=${RESERVED/\"package_mutation_in_progress\":false/\"package_mutation_in_progress\":true}
 RESERVED=${RESERVED/\"package_data_invalidated\":true/\"package_checked_at\":\"2026-11-30T10:00:00.000000Z\",\"package_data_invalidated\":true}
-import_case reserved "$RESERVED" "$(remote ',"package_data_invalidated":false')" false
+import_case reserved "$RESERVED" "$(remote ',"package_data_invalidated":false')" false 3
 test "$(field reserved package_data_invalidated)" = true
 test "$(field reserved normal_updates)" = 3
 
@@ -107,16 +118,16 @@ test "$(field operation package_mutation_operation_id)" = null
 
 # 4. An active mutation on the flagged record keeps it.
 ACTIVE=${ERROR_FLAGGED/\"package_mutation_in_progress\":false/\"package_mutation_in_progress\":true}
-import_case active "$ACTIVE" "$(remote ',"package_data_invalidated":false')" false
+import_case active "$ACTIVE" "$(remote ',"package_data_invalidated":false')" false 3
 test "$(field active package_data_invalidated)" = true
 
 # 5. A remote result taken during a mutation, flagged invalid itself, or
 #    without the provenance fields is not enough.
-import_case during "$ERROR_FLAGGED" "$(remote ',"package_data_invalidated":false' | sed 's/"package_mutation_in_progress":false/"package_mutation_in_progress":true/')"
+import_case during "$ERROR_FLAGGED" "$(remote ',"package_data_invalidated":false' | sed 's/"package_mutation_in_progress":false/"package_mutation_in_progress":true/')" true 3
 test "$(field during package_data_invalidated)" = true
-import_case remote-invalid "$ERROR_FLAGGED" "$(remote ',"package_data_invalidated":true')"
+import_case remote-invalid "$ERROR_FLAGGED" "$(remote ',"package_data_invalidated":true')" true 3
 test "$(field remote-invalid package_data_invalidated)" = true
-import_case no-provenance "$ERROR_FLAGGED" "$(remote '')"
+import_case no-provenance "$ERROR_FLAGGED" "$(remote '')" true 3
 test "$(field no-provenance package_data_invalidated)" = true
 
 # 6. A remote result that is not a valid package result does not clear it.

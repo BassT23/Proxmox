@@ -85,30 +85,62 @@ REFRESH_APT_PACKAGE_LISTS() {
 READ_APT_UPDATE_COUNTS() {
   local script="${APT_COUNT_SHELL_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.sh}"
   local python_script="${APT_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.py}"
-  local result
-  REFRESH_APT_PACKAGE_LISTS || return 1
-  if [[ ! -f "$script" ]]; then
-    result=$(UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" python3 "$python_script") || {
-      SECURITY_APT_UPDATES=null
-      NORMAL_APT_UPDATES=null
-      APT_COUNTS_TOTAL=null
-      return 1
-    }
+  local result command_rc
+  APT_CHECK_FAILURE_REASON=""
+  APT_CHECK_FAILURE_RC=0
+  if REFRESH_APT_PACKAGE_LISTS; then
+    :
   else
-    result=$(UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" APT_COUNT_PYTHON_SCRIPT="$python_script" sh "$script") || {
+    command_rc=$?
+    APT_CHECK_FAILURE_REASON=APT_REFRESH_FAILED
+    APT_CHECK_FAILURE_RC=$command_rc
+    return "$command_rc"
+  fi
+  if [[ ! -f "$script" ]]; then
+    if result=$(UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" python3 "$python_script"); then
+      :
+    else
+      command_rc=$?
       SECURITY_APT_UPDATES=null
       NORMAL_APT_UPDATES=null
       APT_COUNTS_TOTAL=null
-      return 1
-    }
+      APT_CHECK_FAILURE_REASON=APT_COUNT_HELPER_FAILED
+      APT_CHECK_FAILURE_RC=$command_rc
+      return "$command_rc"
+    fi
+  else
+    if result=$(UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES="${INCLUDE_PHASED_UPDATES:-false}" APT_COUNT_PYTHON_SCRIPT="$python_script" sh "$script"); then
+      :
+    else
+      command_rc=$?
+      SECURITY_APT_UPDATES=null
+      NORMAL_APT_UPDATES=null
+      APT_COUNTS_TOTAL=null
+      APT_CHECK_FAILURE_REASON=APT_COUNT_HELPER_FAILED
+      APT_CHECK_FAILURE_RC=$command_rc
+      return "$command_rc"
+    fi
   fi
   if [[ -z "$result" ]]; then
     SECURITY_APT_UPDATES=null
     NORMAL_APT_UPDATES=null
     APT_COUNTS_TOTAL=null
-    return 1
+    # shellcheck disable=SC2034 # Consumed by CHECK_HOST_ITSELF in check-updates.sh.
+    APT_CHECK_FAILURE_REASON=APT_COUNT_OUTPUT_INVALID
+    # shellcheck disable=SC2034 # Consumed by CHECK_HOST_ITSELF in check-updates.sh.
+    APT_CHECK_FAILURE_RC=65
+    return 65
   fi
-  PARSE_APT_UPDATE_COUNTS "$result"
+  if PARSE_APT_UPDATE_COUNTS "$result"; then
+    return 0
+  else
+    command_rc=$?
+    # shellcheck disable=SC2034 # Consumed by CHECK_HOST_ITSELF in check-updates.sh.
+    APT_CHECK_FAILURE_REASON=APT_COUNT_OUTPUT_INVALID
+    # shellcheck disable=SC2034 # Consumed by CHECK_HOST_ITSELF in check-updates.sh.
+    APT_CHECK_FAILURE_RC=$command_rc
+    return "$command_rc"
+  fi
 }
 
 PARSE_APT_UPDATE_COUNTS() {

@@ -55,8 +55,20 @@ chmod +x "$WORK_DIR/bin/pct"
 
 cat > "$WORK_DIR/check-updates.sh" <<'SH'
 #!/bin/bash
+if [[ "${TEST_STALE_STATUS:-false}" == true ]]; then
 cat > "$UU_LOCAL_FILES/status.json" <<'JSON'
-{"schema_version":1,"targets":[{"id":"910","type":"lxc","name":"debian12","reachable":true,"updates":{"available":0},"check_status":"ok"}]}
+{"schema_version":1,"targets":[{"id":"910","type":"lxc","name":"debian12","reachable":true,"updates":{"available":229},"normal_updates":171,"security_updates":58,"check_status":"ok","last_check":"2026-12-06T11:00:00Z","package_checked_at":"2026-12-06T03:00:00Z","package_data_invalidated":true,"package_mutation_in_progress":true}]}
+JSON
+exit 0
+fi
+if [[ "${TEST_SINGLE_SECURITY:-false}" == true ]]; then
+cat > "$UU_LOCAL_FILES/status.json" <<'JSON'
+{"schema_version":1,"targets":[{"id":"910","type":"lxc","name":"debian12","reachable":true,"updates":{"available":1},"normal_updates":0,"security_updates":1,"check_status":"updates_available","last_check":"2026-12-06T10:00:00Z","package_checked_at":"2026-12-06T10:00:00.000001Z","package_data_invalidated":false,"package_mutation_in_progress":false}]}
+JSON
+exit 0
+fi
+cat > "$UU_LOCAL_FILES/status.json" <<'JSON'
+{"schema_version":1,"targets":[{"id":"910","type":"lxc","name":"debian12","reachable":true,"updates":{"available":0},"check_status":"ok","last_check":"2026-12-06T10:00:00Z","package_checked_at":"2026-12-06T10:00:00.000001Z","package_data_invalidated":false,"package_mutation_in_progress":false}]}
 JSON
 SH
 chmod +x "$WORK_DIR/check-updates.sh"
@@ -71,6 +83,18 @@ grep -Fq 'Target: 910' <<<"$start_output"
 check_output=$(PATH="$WORK_DIR/bin:$PATH" UU_CHECK_JOB_EXECUTION=true UU_LOCAL_FILES="$WORK_DIR" "$ROOT_DIR/ultimate-updater" check 910)
 diff -u "$ROOT_DIR/tests/golden/check-no-updates.txt" <(printf '%s\n' "$check_output")
 grep -Fq '0 updates available' <<<"$check_output"
+
+single_security_output=$(PATH="$WORK_DIR/bin:$PATH" UU_CHECK_JOB_EXECUTION=true TEST_SINGLE_SECURITY=true \
+  UU_LOCAL_FILES="$WORK_DIR" "$ROOT_DIR/ultimate-updater" check 910)
+grep -Fq 'CHECK 910 · debian12 completed: 1 update available' <<<"$single_security_output"
+
+stale_output=$(PATH="$WORK_DIR/bin:$PATH" UU_CHECK_JOB_EXECUTION=true TEST_STALE_STATUS=true \
+  UU_LOCAL_FILES="$WORK_DIR" "$ROOT_DIR/ultimate-updater" check 910)
+grep -Fq 'CHECK 910 · debian12 unavailable: package data is not current' <<<"$stale_output"
+if grep -Fq '229 updates available' <<<"$stale_output"; then
+  echo 'CLI summary exposed historical package counts as a successful current check' >&2
+  exit 1
+fi
 
 for golden in "$ROOT_DIR"/tests/golden/*.txt; do
   if grep -Pq $'\033\\[[0-9;]*[A-Za-z]' "$golden"; then exit 1; fi

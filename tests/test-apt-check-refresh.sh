@@ -54,16 +54,48 @@ READ_APT_UPDATE_COUNTS
 : > "$WORK_DIR/refresh.log"
 : > "$WORK_DIR/count.log"
 export APT_REFRESH_RC=42
+apt_refresh_rc=0
 if READ_APT_UPDATE_COUNTS; then
   echo 'failed APT refresh unexpectedly succeeded' >&2
   exit 1
+else
+  apt_refresh_rc=$?
 fi
+[[ "$apt_refresh_rc" -eq 42 ]]
+[[ "$APT_CHECK_FAILURE_REASON" == APT_REFRESH_FAILED ]]
+[[ "$APT_CHECK_FAILURE_RC" -eq 42 ]]
 [[ "$APT_COUNTS_TOTAL" == null ]]
 [[ "$NORMAL_APT_UPDATES" == null ]]
 [[ "$SECURITY_APT_UPDATES" == null ]]
 [[ "$(cat "$WORK_DIR/refresh.log")" == refresh ]]
 [[ ! -s "$WORK_DIR/count.log" ]]
 unset APT_REFRESH_RC
+
+# CHECK_HOST_ITSELF must preserve the failed APT check as a non-zero
+# invocation even when the status-record writer itself succeeds.
+sed -n '/^CHECK_HOST_ITSELF () {/,/^}/p' "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/check-host-function.sh"
+source "$WORK_DIR/check-host-function.sh"
+HOSTNAME=node-fixture
+# shellcheck disable=SC2034 # Read by the extracted CHECK_HOST_ITSELF fixture.
+STATUS_MODEL_NODE=node-fixture
+STATUS_MODEL_CAPTURE_TARGET_GENERATION() { :; }
+READ_APT_UPDATE_COUNTS() {
+  APT_CHECK_FAILURE_REASON=APT_REFRESH_FAILED
+  APT_CHECK_FAILURE_RC=42
+  return 42
+}
+STATUS_MODEL_RECORD() { :; }
+STATUS_MODEL_DIAGNOSTIC() { printf '%s\n' "$*" >> "$WORK_DIR/diagnostics.log"; }
+host_check_rc=0
+if CHECK_HOST_ITSELF 2> "$WORK_DIR/host-check.err"; then
+  echo 'failed host APT check unexpectedly returned success' >&2
+  exit 1
+else
+  host_check_rc=$?
+fi
+[[ "$host_check_rc" -eq 42 ]]
+grep -Fq 'HOST_APT_CHECK_FAILED node=node-fixture reason=APT_REFRESH_FAILED rc=42' "$WORK_DIR/host-check.err"
+grep -Fq 'HOST_APT_CHECK_FAILED node=node-fixture reason=APT_REFRESH_FAILED rc=42' "$WORK_DIR/diagnostics.log"
 
 remote_command=$(APT_COUNT_REMOTE_COMMAND)
 : > "$WORK_DIR/refresh.log"

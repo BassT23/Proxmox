@@ -170,6 +170,9 @@ STATUS_MODEL_CAPTURE_TARGET_GENERATION() {
   STATUS_MODEL_CHECK_GENERATION=""
   STATUS_MODEL_CHECK_STARTED_DURING_MUTATION=""
   STATUS_MODEL_CHECK_OPERATION_ID=""
+  STATUS_MODEL_CHECK_MUTATION_ACTIVE_PRESENT=false
+  STATUS_MODEL_CHECK_OPERATION_PRESENT=false
+  STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID=""
   if [[ -f "$STATUS_MODEL_GENERATION_FILE" || -f "$STATUS_MODEL_FILE" ]]; then
     local generation_output=""
     generation_output=$(python3 - "$STATUS_MODEL_GENERATION_FILE" "$STATUS_MODEL_FILE" "$target_id" <<'PY'
@@ -207,7 +210,9 @@ try:
         if entry.get("active_present") is False:
             active = False
         if type(generation) is int and generation >= 0 and type(active) is bool:
-            print(generation, str(active).lower(), operation_id or "")
+            print(generation, str(active).lower(), operation_id or "",
+                  str(entry.get("active_present", False)).lower(),
+                  str(entry.get("operation_present", False)).lower())
     elif path != status_path:
         # STATUS_MODEL_INIT creates a sidecar for every run.  A valid legacy
         # status file may not contain this target yet; its first check starts
@@ -218,19 +223,33 @@ try:
                 status_payload = json.load(source)
             status_targets = status_payload.get("targets") if isinstance(status_payload, dict) else None
             if isinstance(status_targets, list):
-                print(0, "false", "")
+                print(0, "false", "", "false", "false")
         except (FileNotFoundError, OSError, ValueError, TypeError):
             if not os.path.exists(status_path):
-                print(0, "false", "")
+                print(0, "false", "", "false", "false")
 except (OSError, ValueError, TypeError):
     pass
 PY
     ) || generation_output=""
     if [[ -n "$generation_output" ]]; then
-      read -r STATUS_MODEL_CHECK_GENERATION STATUS_MODEL_CHECK_STARTED_DURING_MUTATION STATUS_MODEL_CHECK_OPERATION_ID <<< "$generation_output" || true
+      read -r STATUS_MODEL_CHECK_GENERATION STATUS_MODEL_CHECK_STARTED_DURING_MUTATION \
+        STATUS_MODEL_CHECK_OPERATION_ID STATUS_MODEL_CHECK_MUTATION_ACTIVE_PRESENT \
+        STATUS_MODEL_CHECK_OPERATION_PRESENT <<< "$generation_output" || true
     fi
   fi
-  export STATUS_MODEL_CHECK_GENERATION STATUS_MODEL_CHECK_STARTED_DURING_MUTATION STATUS_MODEL_CHECK_OPERATION_ID
+  # A post-update status check may execute inside the same streamed worker
+  # that performed the mutation. Its persisted inactive reservation and
+  # matching operation ID are the only authority to ignore that worker's
+  # inherited operation marker during the final quiescence probe.
+  if [[ "$STATUS_MODEL_CHECK_STARTED_DURING_MUTATION" == false &&
+    "$STATUS_MODEL_CHECK_MUTATION_ACTIVE_PRESENT" == true &&
+    "$STATUS_MODEL_CHECK_OPERATION_PRESENT" == true &&
+    "$STATUS_MODEL_CHECK_OPERATION_ID" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ]]; then
+    STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID="$STATUS_MODEL_CHECK_OPERATION_ID"
+  fi
+  export STATUS_MODEL_CHECK_GENERATION STATUS_MODEL_CHECK_STARTED_DURING_MUTATION \
+    STATUS_MODEL_CHECK_OPERATION_ID STATUS_MODEL_CHECK_MUTATION_ACTIVE_PRESENT \
+    STATUS_MODEL_CHECK_OPERATION_PRESENT STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID
   # A persisted active bit can outlive an interrupted updater. For host checks,
   # only downgrade that captured bit when the node itself positively confirms
   # no active updater unit, updater process, or package-manager process. The
@@ -249,13 +268,18 @@ PY
 # production callers always use the real /proc tree.
 STATUS_MODEL_PACKAGE_MUTATION_QUIESCENT() {
   local proc_root="${1:-/proc}"
-  python3 - "$proc_root" <<'PY'
+  local completed_operation_id="${2:-}"
+  local cgroup_file="${3:-/proc/self/cgroup}"
+  python3 - "$proc_root" "$completed_operation_id" "$cgroup_file" <<'PY'
 import os
+import re
 import shutil
 import subprocess
 import sys
 
-proc_root = sys.argv[1]
+proc_root, completed_operation_id, cgroup_file = sys.argv[1:]
+if completed_operation_id and not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", completed_operation_id):
+    raise SystemExit(1)
 systemctl = shutil.which("systemctl")
 if not systemctl:
     raise SystemExit(1)
@@ -269,6 +293,33 @@ try:
 except (OSError, subprocess.SubprocessError):
     raise SystemExit(1)
 
+def current_update_unit():
+    try:
+        with open(cgroup_file, encoding="utf-8") as source:
+            lines = source.readlines()
+    except OSError:
+        return None
+    units = set()
+    for line in lines:
+        _, separator, path = line.rstrip("\n").partition(":")
+        if not separator:
+            return None
+        _, separator, path = path.partition(":")
+        if not separator:
+            return None
+        for component in path.split("/"):
+            if component.startswith("ultimate-updater-update-") and component.endswith(".service"):
+                units.add(component)
+    if len(units) > 1:
+        return None
+    return next(iter(units)) if units else None
+
+current_unit = current_update_unit()
+same_completed_operation = (
+    bool(completed_operation_id) and
+    os.environ.get("UU_PACKAGE_MUTATION_OPERATION_ID") == completed_operation_id
+)
+
 for line in result.stdout.splitlines():
     fields = line.split()
     if not fields:
@@ -278,6 +329,13 @@ for line in result.stdout.splitlines():
             raise SystemExit(1)
         active_state = fields[2]
         if active_state == "inactive":
+            continue
+        if (active_state == "active" and fields[0] == current_unit and
+                same_completed_operation):
+            # The package mutation has already been completed and this exact
+            # worker is performing its read-only post-check. Package-manager
+            # processes are still checked below; every other active updater
+            # unit remains a hard blocker.
             continue
         if active_state != "failed":
             raise SystemExit(1)
@@ -333,18 +391,14 @@ for entry in entries:
     basenames = {os.path.basename(token) for token in argv if token}
     if comm in package_commands or basenames & package_commands:
         raise SystemExit(1)
-    if "update.sh" in basenames:
-        raise SystemExit(1)
+    update_script = "update.sh" in basenames
     # The CLI wrapper can remain in a shell process while it dispatches the
     # update script; only update-like invocations count as a mutation.
-    if "ultimate-updater" in basenames and any(
+    cli_update = "ultimate-updater" in basenames and any(
         token in {"-up", "--update", "update", "upgrade"} for token in argv[1:]
-    ):
-        raise SystemExit(1)
-    # Streamed workers may run as `bash -s` rather than exposing update.sh in
-    # argv. Their systemd update unit is checked above; an inherited operation
-    # ID is an additional active-mutation signal when available.
-    if comm in {"bash", "sh", "job-runner.sh"}:
+    )
+    shell_worker = comm in {"bash", "sh", "job-runner.sh"}
+    if update_script or cli_update or shell_worker:
         try:
             with open(os.path.join(process_dir, "environ"), "rb") as source:
                 environment = source.read(131072)
@@ -352,8 +406,21 @@ for entry in entries:
             continue
         except OSError:
             raise SystemExit(1)
-        if any(value.startswith(b"UU_PACKAGE_MUTATION_OPERATION_ID=")
-               for value in environment.split(b"\0")):
+        operation_ids = []
+        for value in environment.split(b"\0"):
+            if value.startswith(b"UU_PACKAGE_MUTATION_OPERATION_ID="):
+                try:
+                    operation_ids.append(value.split(b"=", 1)[1].decode("ascii"))
+                except UnicodeDecodeError:
+                    raise SystemExit(1)
+        if update_script or cli_update:
+            if (not completed_operation_id or len(operation_ids) != 1 or
+                    operation_ids[0] != completed_operation_id):
+                raise SystemExit(1)
+        elif operation_ids and (
+            len(operation_ids) != 1 or not completed_operation_id or
+            operation_ids[0] != completed_operation_id
+        ):
             raise SystemExit(1)
 
 raise SystemExit(0)
@@ -673,7 +740,8 @@ STATUS_MODEL_FINISH() {
     exec {status_lock_fd}>&-
     return 1
   fi
-  if [[ "${STATUS_MODEL_HAS_HOST_RECORD:-false}" == true ]] && STATUS_MODEL_PACKAGE_MUTATION_QUIESCENT; then
+  if [[ "${STATUS_MODEL_HAS_HOST_RECORD:-false}" == true ]] &&
+    STATUS_MODEL_PACKAGE_MUTATION_QUIESCENT /proc "${STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID:-}"; then
     local_package_mutation_quiescent=true
   fi
   python3 - "$record_file" "$status_file" "${STATUS_MODEL_PARTIAL:-false}" \
@@ -693,6 +761,7 @@ generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().rep
 targets = {}
 existing_targets = {}
 controller_check_snapshots = {}
+rejected_package_results = []
 try:
     with open(generation_file, encoding="utf-8") as source:
         candidate_snapshots = json.load(source)
@@ -1384,6 +1453,33 @@ with open(record_file, encoding="utf-8") as records:
             # is not safe to publish as fresh package data.  Keep historical
             # fields, but make the current observation fail closed.
             record["package_data_invalidated"] = True
+            reasons = []
+            if incoming_started_during_mutation is True:
+                reasons.append("check_started_during_mutation")
+            if existing_mutation_active:
+                reasons.append("mutation_still_reserved")
+            if existing_invalidated and imported_status_metadata and not package_quiescence_proven:
+                reasons.append("remote_quiescence_unproven")
+            if existing_operation_present and incoming_operation_valid and not operation_matches:
+                reasons.append("operation_id_mismatch")
+            if imported_status_metadata and not imported_provenance_valid:
+                reasons.append("remote_provenance_incomplete")
+            if existing_invalidated and not fresh_after_invalidation:
+                reasons.append("observation_not_newer_than_invalidation")
+            if existing_invalidated and not invalidation_clear_allowed:
+                reasons.append("invalidation_not_reconciled")
+            if not existing_generation_valid or not valid_generation(incoming_generation):
+                reasons.append("generation_invalid")
+            if existing_operation_present and not existing_operation_valid:
+                reasons.append("operation_id_invalid")
+            if not reasons:
+                reasons.append("safety_gate_rejected")
+            record["check_status"] = "error"
+            record["error"] = {
+                "code": "PACKAGE_STATUS_REJECTED",
+                "message": "Fresh package data was rejected by the mutation safety gates",
+            }
+            rejected_package_results.append((target_id, ",".join(reasons)))
 
         # APT refresh/privilege failures must not leave a previous numeric
         # count looking like the result of this check.  Preserve mutation
@@ -1476,6 +1572,10 @@ except Exception:
     except FileNotFoundError:
         pass
     raise
+for target_id, reason in rejected_package_results:
+    print(f"PACKAGE_STATUS_REJECTED target={target_id} reason={reason}", file=sys.stderr)
+if rejected_package_results:
+    raise SystemExit(3)
 PY
   local result=$?
   exec {status_lock_fd}>&-

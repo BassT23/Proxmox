@@ -9,6 +9,11 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Completed remote host checks now reconcile their matching post-update
+  mutation reservation even while the same worker remains alive for its
+  read-only status check. Rejected package observations are reported as failed
+  checks, and CLI summaries no longer present invalidated historical counts
+  as current results.
 - A successful cluster-host check can now reconcile a proven orphaned package
   mutation marker after systemd and process checks confirm the member is idle;
   active or unverifiable mutations remain blocked. Invalidated package counts

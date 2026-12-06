@@ -1337,17 +1337,27 @@ PY
 CHECK_HOST_ITSELF () {
   STATUS_MODEL_GUEST_NAME=""
   REBOOT_REQUIRED=false
-  local STATUS_HOST_NAME="${STATUS_MODEL_NODE:-$HOSTNAME}"
+  local STATUS_HOST_NAME="${STATUS_MODEL_NODE:-$HOSTNAME}" apt_check_rc apt_failure_rc apt_failure_reason
   if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
     STATUS_MODEL_CAPTURE_TARGET_GENERATION "host:$STATUS_HOST_NAME" || true
   fi
   # Counts come from a read-only structured query after refreshing only the
   # local APT package lists.  No package installation or lifecycle action is
   # performed by a check.
-  if ! READ_APT_UPDATE_COUNTS; then
+  if READ_APT_UPDATE_COUNTS; then
+    :
+  else
+    apt_check_rc=$?
+    apt_failure_rc="${APT_CHECK_FAILURE_RC:-$apt_check_rc}"
+    [[ "$apt_failure_rc" =~ ^[1-9][0-9]*$ ]] || apt_failure_rc=1
+    apt_failure_reason="${APT_CHECK_FAILURE_REASON:-APT_COUNT_UNAVAILABLE}"
     STATUS_MODEL_RECORD "host:$STATUS_HOST_NAME" host local true "" apt "null" "null" error APT_COUNT_UNAVAILABLE \
-      "Could not determine APT update counts from package metadata" "$STATUS_HOST_NAME" "$STATUS_HOST_NAME"
-    return
+      "Could not determine APT update counts from package metadata ($apt_failure_reason)" \
+      "$STATUS_HOST_NAME" "$STATUS_HOST_NAME"
+    STATUS_MODEL_DIAGNOSTIC "HOST_APT_CHECK_FAILED node=$STATUS_HOST_NAME reason=$apt_failure_reason rc=$apt_failure_rc"
+    printf 'HOST_APT_CHECK_FAILED node=%s reason=%s rc=%s\n' \
+      "$STATUS_HOST_NAME" "$apt_failure_reason" "$apt_failure_rc" >&2
+    return "$apt_failure_rc"
   fi
   if [[ $SECURITY_APT_UPDATES != 0 ]]; then SECURITY_UPDATES_AVALABLE=true; fi
   if [[ -f /var/run/reboot-required || -f /var/run/reboot-required.pkgs ]] ||
@@ -2987,6 +2997,10 @@ if [[ "$STATUS_MODEL_ENABLED" == true && "${UU_REMOTE_DEFER_STATUS_FINISH:-false
   if [[ "$status_finish_rc" -ne 0 ]]; then
     CHECK_FAILURE=1
     mark_check_hard_failure
+    # The run summary is captured before the status merge. If the merge
+    # rejects package provenance, do not report those uncommitted counts as
+    # the result of a successful check.
+    rm -f -- "$CHECK_RUN_META_FILE"
   fi
   status_finish_reason=none
   if [[ -s "$status_finish_error_file" ]]; then

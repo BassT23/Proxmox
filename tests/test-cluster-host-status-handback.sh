@@ -54,6 +54,11 @@ printf '%s\n' "$command" >> "$SSH_LOG"
 bash -c "$command"
 EOF
 chmod 755 "$WORK_DIR/bin/ssh"
+cat > "$WORK_DIR/bin/logger" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${!#}" >> "$LOGGER_LOG"
+EOF
+chmod 755 "$WORK_DIR/bin/logger"
 
 cat > "$WORK_DIR/check-cli" <<'EOF'
 #!/usr/bin/env bash
@@ -72,6 +77,7 @@ write_remote_fixture() {
   local node="$1" mode="$2" index workspace unit operation_id
   if [[ "$node" == node2 ]]; then index=2; workspace=$REMOTE_NODE2; else index=3; workspace=$REMOTE_NODE3; fi
   operation_id="uu-op-cluster-${node}-20261206T100000"
+  [[ "$mode" != p1-single-security ]] || operation_id="uu-op-20261206T102639169500811-1094409-2196"
   unit="ultimate-updater-update-host-${node}-fixture"
   mkdir -p "$workspace"
   cat > "$WORK_DIR/jobs/remote/$unit.ref" <<EOF
@@ -118,6 +124,16 @@ record = {
     "last_update": {"status": "success", "timestamp": "2026-12-06T10:04:00Z",
                     "exit_code": 0, "pending_before": 5},
 }
+if mode == "p1-single-security":
+    record.update({
+        "updates": {"available": 1}, "normal_updates": 0, "security_updates": 1,
+        "package_checked_at": "2026-12-06T10:27:00Z",
+        "package_mutation_operation_id": "uu-op-20261206T102639169500811-1094409-2196",
+        "package_mutation_quiescent": False,
+        "package_mutation_quiescent_at": "2026-12-06T10:27:00Z",
+        "packages": [{"name": "libde265-0", "old_version": "1.0.15-1+deb13u2",
+                      "new_version": "1.1.3-0+deb13u1"}],
+    })
 if mode == "wrong-operation":
     record["package_mutation_operation_id"] = "uu-op-other-node3-20261206T100000"
 elif mode == "stale-operation":
@@ -130,6 +146,7 @@ PY
 
 export PATH="$WORK_DIR/bin:$PATH"
 export SSH_LOG="$WORK_DIR/ssh.log"
+export LOGGER_LOG="$WORK_DIR/logger.log"
 export UU_ROOT="$ROOT_DIR"
 export UU_JOB_STATE_DIR="$WORK_DIR/jobs"
 export UU_REMOTE_JOB_STATE_DIR="$WORK_DIR/workers"
@@ -175,6 +192,46 @@ for node in node2 node3; do
   assert_imported "$node"
 done
 
+# P1 reproducer: the controller retained 233 old updates despite a current
+# remote artifact with exactly one security update, a matching operation ID,
+# and an explicit inactive mutation state. The artifact includes a false
+# quiescence bit because the worker may still be alive for its read-only
+# post-check; the exact operation handback remains sufficient and scoped.
+python3 - "$WORK_DIR/status.json" <<'PY'
+import json, sys
+path=sys.argv[1]
+payload=json.load(open(path, encoding="utf-8"))
+record=next(item for item in payload["targets"] if item.get("id") == "host:node2")
+record.update({
+    "updates": {"available": 229}, "normal_updates": 171, "security_updates": 58,
+    "package_checked_at": "2026-12-06T03:04:10.418565Z",
+    "package_data_invalidated": True,
+    "package_data_invalidated_at": "2026-12-06T10:26:39.221799Z",
+    "package_mutation_generation": 17, "package_mutation_in_progress": True,
+    "package_mutation_operation_id": "uu-op-20261206T102639169500811-1094409-2196",
+    "last_update": {"status": "unknown", "timestamp": None},
+})
+json.dump(payload, open(path, "w", encoding="utf-8"))
+PY
+p1_unit=$(write_remote_fixture node2 p1-single-security)
+"$ROOT_DIR/job-runner.sh" reconcile-remote "$p1_unit" > "$WORK_DIR/p1.result" 2> "$WORK_DIR/p1.log"
+grep -Fxq 'status_refresh=done' "$WORK_DIR/jobs/remote/$p1_unit.ref"
+grep -Fq 'REMOTE_PACKAGE_STATUS_IMPORTED target=host:node2 available=1 normal=0 security=1 package_checked_at=2026-12-06T10:27:00Z invalidated=false mutation=false quiescent=false details=1' \
+  "$LOGGER_LOG"
+python3 - "$WORK_DIR/status.json" <<'PY'
+import json, sys
+record=next(item for item in json.load(open(sys.argv[1], encoding="utf-8"))["targets"]
+            if item.get("id") == "host:node2")
+assert record["updates"] == {"available": 1}, record
+assert record["normal_updates"] == 0 and record["security_updates"] == 1, record
+assert record["packages"] == [{"name": "libde265-0",
+    "old_version": "1.0.15-1+deb13u2", "new_version": "1.1.3-0+deb13u1"}], record
+assert record["package_checked_at"] == "2026-12-06T10:27:00Z", record
+assert record["package_data_invalidated"] is False, record
+assert record["package_mutation_in_progress"] is False, record
+assert record["last_update"]["status"] == "success", record
+PY
+
 # An active worker mutation cannot clear the controller marker or destroy the
 # workspace. A later fresh inactive post-update artifact completes the handback.
 python3 - "$WORK_DIR/status.json" <<'PY'
@@ -213,6 +270,11 @@ PY
 write_remote_fixture node3 wrong-operation >/dev/null
 "$ROOT_DIR/job-runner.sh" reconcile-remote "$active_unit" > "$WORK_DIR/wrong-operation.log" 2>&1
 grep -Fq 'Remote post-update status refresh failed for node-node3' "$WORK_DIR/wrong-operation.log"
+if ! grep -Fq 'REMOTE_PACKAGE_STATUS_HANDOFF_REJECTED target=host:node3 reason=identity_operation_or_freshness_provenance' \
+  "$LOGGER_LOG"; then
+  cat "$LOGGER_LOG" >&2
+  exit 1
+fi
 grep -Fxq 'status_refresh=pending' "$WORK_DIR/jobs/remote/$active_unit.ref"
 python3 - "$WORK_DIR/status.json" <<'PY'
 import json

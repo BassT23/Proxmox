@@ -1470,6 +1470,7 @@ print_check_summary() {
   python3 - "$STATUS_FILE" "$target" "$result" <<'PY'
 import json
 import sys
+from datetime import datetime, timezone
 
 status_file, wanted, result = sys.argv[1:]
 try:
@@ -1479,6 +1480,37 @@ except ValueError:
 
 def fallback_label(value):
     return value.removeprefix("host:")
+
+def package_observation_is_current(item):
+    # A cached count is not the result of this check unless its provenance
+    # explicitly says the package observation is valid and outside a
+    # mutation. Legacy/malformed records are deliberately not presented as
+    # current CLI results.
+    if item.get("package_data_invalidated") is not False:
+        return False
+    if item.get("package_mutation_in_progress") is not False:
+        return False
+    checked_at = item.get("package_checked_at")
+    if not isinstance(checked_at, str) or not checked_at:
+        return False
+    try:
+        checked = datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    if checked.tzinfo is None:
+        return False
+    last_check = item.get("last_check")
+    if isinstance(last_check, str) and last_check:
+        try:
+            observed = datetime.fromisoformat(last_check.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return False
+        if observed.tzinfo is None or checked.astimezone(timezone.utc) < observed.astimezone(timezone.utc):
+            return False
+    freshness = item.get("package_freshness")
+    if isinstance(freshness, dict) and freshness.get("state") != "current":
+        return False
+    return True
 
 try:
     with open(status_file, encoding="utf-8") as source:
@@ -1515,8 +1547,11 @@ elif target.get("reachable") is False or target.get("check_status") == "offline"
 else:
     updates = target.get("updates")
     available = updates.get("available") if isinstance(updates, dict) else None
-    if isinstance(available, int) and not isinstance(available, bool):
-        print(f"CHECK {label} completed: {available} updates available")
+    if not package_observation_is_current(target):
+        print(f"CHECK {label} unavailable: package data is not current")
+    elif isinstance(available, int) and not isinstance(available, bool):
+        unit = "update" if available == 1 else "updates"
+        print(f"CHECK {label} completed: {available} {unit} available")
     else:
         print(f"CHECK {label} completed")
 PY

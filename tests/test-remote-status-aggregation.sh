@@ -46,7 +46,8 @@ grep -Fq 'REMOTE_STATUS_FAILURE_SUMMARY' "$ROOT_DIR/check-updates.sh"
 grep -Fq 'Remote check target' "$ROOT_DIR/check-updates.sh"
 grep -Fq 'status-diagnostics' "$ROOT_DIR/check-updates.sh"
 grep -Fq 'UU_REMOTE_DEFER_STATUS_FINISH=true' "$ROOT_DIR/check-updates.sh"
-grep -Fq 'TAG_OUTPUT=false STATUS_MODEL_NODE=' "$ROOT_DIR/check-updates.sh"
+grep -Fq 'TAG_OUTPUT=false' "$ROOT_DIR/check-updates.sh"
+grep -Fq 'remote_status_env+=" STATUS_MODEL_NODE=' "$ROOT_DIR/check-updates.sh"
 grep -Fq 'REMOTE_CHECK_RETURN node=' "$ROOT_DIR/check-updates.sh"
 grep -Fq 'STATUS_MODEL_FINISH_START node=' "$ROOT_DIR/check-updates.sh"
 grep -Fq 'STATUS_MODEL_FINISH_END node=' "$ROOT_DIR/check-updates.sh"
@@ -70,7 +71,7 @@ for marker in \
 done
 grep -Fq 'bash -s -- host' "$ROOT_DIR/check-updates.sh"
 # shellcheck disable=SC2016 # the literal shell fragment is the assertion target.
-grep -Fq '"$LOCAL_FILES/update.conf" "$HOST:$LOCAL_FILES/update.conf"' "$ROOT_DIR/check-updates.sh"
+grep -Fq '"$LOCAL_FILES/update.conf" "$HOST:$remote_check_dir/update.conf"' "$ROOT_DIR/check-updates.sh"
 grep -Fq 'DEBUG:-false' "$ROOT_DIR/check-updates.sh"
 
 # Internal remote correlation diagnostics are debug-only.  Target failures

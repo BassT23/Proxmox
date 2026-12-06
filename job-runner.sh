@@ -542,11 +542,77 @@ except Exception:
 PY
 }
 
+# Emit a one-line, secret-free summary of the exact host status artifact read
+# from the remote workspace. Package names and versions are deliberately not
+# copied to the controller journal; counts and freshness provenance are enough
+# to distinguish an old payload from a rejected import.
+remote_status_artifact_summary() {
+  local status_file="$1" target_id="$2"
+  python3 - "$status_file" "$target_id" <<'PY'
+import json
+import re
+import sys
+
+path, target_id = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    print(f"target={target_id} artifact=unreadable")
+    raise SystemExit(0)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+matches = [item for item in targets or [] if isinstance(item, dict) and str(item.get("id")) == target_id]
+if len(matches) != 1:
+    print(f"target={target_id} artifact=identity_mismatch")
+    raise SystemExit(0)
+record = matches[0]
+updates = record.get("updates")
+available = updates.get("available") if isinstance(updates, dict) else None
+available = str(available) if type(available) is int and available >= 0 else "unknown"
+normal = record.get("normal_updates")
+security = record.get("security_updates")
+normal = str(normal) if type(normal) is int and normal >= 0 else "unknown"
+security = str(security) if type(security) is int and security >= 0 else "unknown"
+checked = record.get("package_checked_at")
+checked = checked if isinstance(checked, str) and re.fullmatch(r"[0-9TZ:+.-]+", checked) else "unknown"
+invalidated = record.get("package_data_invalidated")
+active = record.get("package_mutation_in_progress")
+quiescent = record.get("package_mutation_quiescent")
+for name, value in (("invalidated", invalidated), ("mutation", active), ("quiescent", quiescent)):
+    if type(value) is not bool:
+        if name == "invalidated":
+            invalidated = "unknown"
+        elif name == "mutation":
+            active = "unknown"
+        else:
+            quiescent = "unknown"
+    elif name == "invalidated":
+        invalidated = str(value).lower()
+    elif name == "mutation":
+        active = str(value).lower()
+    else:
+        quiescent = str(value).lower()
+details = record.get("packages")
+details_count = str(len(details)) if isinstance(details, list) else "unknown"
+print(f"target={target_id} available={available} normal={normal} security={security} "
+      f"package_checked_at={checked} invalidated={invalidated} mutation={active} "
+      f"quiescent={quiescent} details={details_count}")
+PY
+}
+
+remote_status_log() {
+  local message="$1"
+  if command -v logger >/dev/null 2>&1 && logger -t ultimate-updater -- "$message" 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$message" >&2
+}
+
 refresh_remote_target_status() {
   local unit="$1" owner_node="$2" target="$3" remote_state="${4:-}" remote_started="${5:-}"
-  local refresh_state refresh_rc=0 lock
+  local refresh_state refresh_rc=0 lock refresh_failure_reason=""
   local ref_file workspace local_status_file remote_status_file filtered_status_file prune_lock owner_host port
-  local expected_status_target expected_node operation_id
+  local expected_status_target="$target" expected_node="" operation_id="" status_summary=""
   ref_file=$(remote_ref_file "$unit")
   refresh_state=$(state_value "$ref_file" status_refresh)
   case "$remote_state" in
@@ -561,7 +627,9 @@ refresh_remote_target_status() {
       : # stale package markers: retry the handback
     else
       refresh_rc=$?
-      [[ "$refresh_rc" -eq 1 ]] && return 0 # explicit, valid inactive state
+      if [[ "$refresh_rc" -eq 1 ]]; then
+        return 0 # explicit, valid inactive state
+      fi
       # An unknown/malformed controller record must remain fail-closed and
       # retryable rather than being treated as an already-finished handback.
     fi
@@ -663,7 +731,12 @@ PY
         if [[ -z "$operation_id" ]] ||
           ! authorize_remote_host_handoff "$local_status_file" "$target" "$operation_id" "$remote_started"; then
           refresh_rc=1
+          refresh_failure_reason=identity_operation_or_freshness_provenance
         fi
+      fi
+      if [[ "$refresh_rc" -eq 0 ]]; then
+        status_summary=$(remote_status_artifact_summary "$local_status_file" "$expected_status_target") || \
+          status_summary="target=$expected_status_target artifact=summary_failed"
       fi
       if [[ "$refresh_rc" -eq 0 ]] && validate_status_target "$local_status_file" "$expected_status_target" &&
         "$CHECK_CLI" status-import "$local_status_file" </dev/null &&
@@ -675,6 +748,7 @@ PY
         # accepted by the controller.
         if remote_target_package_refresh_needed "$target"; then
           refresh_rc=1
+          refresh_failure_reason=controller_reconciliation_not_accepted
         else
           refresh_rc=$?
           if [[ "$refresh_rc" -eq 1 ]]; then
@@ -690,13 +764,16 @@ PY
               "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || true
           else
             refresh_rc=1
+            refresh_failure_reason=controller_reconciliation_state_unknown
           fi
         fi
       else
         refresh_rc=1
+        refresh_failure_reason="${refresh_failure_reason:-status_import_or_identity_validation}"
       fi
     else
       refresh_rc=1
+      refresh_failure_reason=remote_status_artifact_unavailable
     fi
     rm -f -- "$local_status_file"
     [[ -z "$filtered_status_file" ]] || rm -f -- "$filtered_status_file"
@@ -711,12 +788,16 @@ PY
   fi
   if [[ "$refresh_rc" -eq 0 ]]; then
     mark_remote_status_refresh "$unit" "done" || true
+    if [[ -n "$status_summary" ]]; then
+      remote_status_log "REMOTE_PACKAGE_STATUS_IMPORTED $status_summary"
+    fi
   else
     # Keep the reference eligible for a later status refresh.  The remote job
     # itself is not retried and no new worker is started here.
     mark_remote_status_refresh "$unit" "pending" || true
     printf 'Remote post-update status refresh failed for %s (exit code %s).\n' \
       "$target" "$refresh_rc" >&2
+    remote_status_log "REMOTE_PACKAGE_STATUS_HANDOFF_REJECTED target=${expected_status_target:-$target} reason=${refresh_failure_reason:-remote_status_refresh_failed} ${status_summary:-artifact=unavailable}"
   fi
   rmdir "$lock" 2>/dev/null || true
   rmdir "$prune_lock" 2>/dev/null || true

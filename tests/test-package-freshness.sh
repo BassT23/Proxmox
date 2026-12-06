@@ -85,19 +85,29 @@ PY
 
 # A valid-looking result without a captured mutation generation must fail
 # closed; it must not turn legacy package data into a fresh observation.
-LOCAL_FILES="$WORK_DIR" STATUS_MODEL_FILE="$WORK_DIR/status.json" \
+no_generation_rc=0
+if LOCAL_FILES="$WORK_DIR" STATUS_MODEL_FILE="$WORK_DIR/status.json" \
   STATUS_MODEL_RECORD_FILE="$WORK_DIR/no-generation.records" STATUS_MODEL_PARTIAL=true bash -c '
     source "$1"
     STATUS_MODEL_INIT
     STATUS_MODEL_RECORD 910 lxc pct true Debian apt 0 false ok "" "" node1 lxc-910 0 0 "" now
     STATUS_MODEL_FINISH
-  ' _ "$ROOT_DIR/status-model.sh"
+  ' _ "$ROOT_DIR/status-model.sh" 2> "$WORK_DIR/no-generation.err"; then
+  echo 'package result without captured generation unexpectedly succeeded' >&2
+  exit 1
+else
+  no_generation_rc=$?
+fi
+[[ "$no_generation_rc" -eq 3 ]]
 python3 - "$WORK_DIR/status.json" <<'PY'
 import json
 import sys
 target = next(item for item in json.load(open(sys.argv[1], encoding="utf-8"))["targets"] if item["id"] == "910")
 assert target["package_data_invalidated"] is True
+assert target["check_status"] == "error"
+assert target["error"]["code"] == "PACKAGE_STATUS_REJECTED"
 PY
+grep -Fq 'PACKAGE_STATUS_REJECTED target=910 reason=generation_invalid' "$WORK_DIR/no-generation.err"
 
 # History-only data may be imported repeatedly, but cannot change the latest
 # package-check provenance or the other check metadata.
@@ -289,7 +299,8 @@ assert not any(item.get("id") == "missing-target" for item in payload["targets"]
 PY
 
 # An observation captured before a mutation cannot clear the newer generation.
-STATUS_MODEL_FILE="$WORK_DIR/invalidation.json" STATUS_MODEL_RECORD_FILE="$WORK_DIR/race.records" \
+race_rc=0
+if STATUS_MODEL_FILE="$WORK_DIR/invalidation.json" STATUS_MODEL_RECORD_FILE="$WORK_DIR/race.records" \
   STATUS_MODEL_PARTIAL=true LOCAL_FILES="$WORK_DIR" bash -c '
     source "$1"
     STATUS_MODEL_INIT
@@ -297,7 +308,13 @@ STATUS_MODEL_FILE="$WORK_DIR/invalidation.json" STATUS_MODEL_RECORD_FILE="$WORK_
     STATUS_MODEL_INVALIDATE_PACKAGE_DATA 910 lxc node1
     STATUS_MODEL_RECORD 910 lxc pct true Debian apt 0 false ok "" "" node1 lxc-910 null null "" now
     STATUS_MODEL_FINISH
-  ' _ "$ROOT_DIR/status-model.sh"
+  ' _ "$ROOT_DIR/status-model.sh" 2> "$WORK_DIR/race.err"; then
+  echo 'check result captured before invalidation unexpectedly succeeded' >&2
+  exit 1
+else
+  race_rc=$?
+fi
+[[ "$race_rc" -eq 3 ]]
 python3 - "$WORK_DIR/invalidation.json" <<'PY'
 import json
 import sys
@@ -308,7 +325,8 @@ PY
 
 # A check that starts after invalidation but before the mutation is complete
 # must not clear the reservation merely because the mutation later ends.
-STATUS_MODEL_FILE="$WORK_DIR/invalidation.json" STATUS_MODEL_RECORD_FILE="$WORK_DIR/race-after-invalidation.records" \
+race_after_invalidation_rc=0
+if STATUS_MODEL_FILE="$WORK_DIR/invalidation.json" STATUS_MODEL_RECORD_FILE="$WORK_DIR/race-after-invalidation.records" \
   STATUS_MODEL_PARTIAL=true LOCAL_FILES="$WORK_DIR" bash -c '
     source "$1"
     STATUS_MODEL_INVALIDATE_PACKAGE_DATA 910 lxc node1 uu-op-race-after-invalidation-20261017T120000
@@ -317,7 +335,13 @@ STATUS_MODEL_FILE="$WORK_DIR/invalidation.json" STATUS_MODEL_RECORD_FILE="$WORK_
     STATUS_MODEL_RECORD 910 lxc pct true Debian apt 0 false ok "" "" node1 lxc-910 null null "" now
     STATUS_MODEL_COMPLETE_PACKAGE_MUTATION 910 lxc node1 uu-op-race-after-invalidation-20261017T120000
     STATUS_MODEL_FINISH
-  ' _ "$ROOT_DIR/status-model.sh"
+  ' _ "$ROOT_DIR/status-model.sh" 2> "$WORK_DIR/race-after-invalidation.err"; then
+  echo 'check captured during active mutation unexpectedly succeeded' >&2
+  exit 1
+else
+  race_after_invalidation_rc=$?
+fi
+[[ "$race_after_invalidation_rc" -eq 3 ]]
 python3 - "$WORK_DIR/invalidation.json" <<'PY'
 import json
 import sys
