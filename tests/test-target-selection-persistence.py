@@ -15,7 +15,7 @@ assert 'INITIALIZE_TARGET_SELECTION_STATE || {' in installer
 assert 'def ensure_target_selection_file(path):' in server
 assert "clearTimeout(targetSelectionSaveTimer);targetSelectionSaveQueued=false;targetSelectionRevision+=1" in server
 assert "targetSelectionConfirmed=copyTargetSelection(targetSelection)" in server
-bootstrap = server[server.index("async function bootstrap"):server.index("const aggregateField")]
+bootstrap = server[server.index("async function bootstrap"):server.index("const setAggregateMetric")]
 assert "startDashboardLoad()" in bootstrap
 assert "loadTargetSelection(generation)" in server
 assert "saveTargetSelection" not in bootstrap

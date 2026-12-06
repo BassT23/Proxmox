@@ -20,7 +20,7 @@ assert "button.disabled=unavailable" in page
 assert "selectionLoadState==='loading'" not in page  # state is held in targetSelectionLoadState
 assert "function retryTargetSelection()" in page
 assert "target-selection-retry" in page
-assert "startDashboardLoad()" in page[page.index("async function bootstrap"):page.index("const aggregateField")]
+assert "startDashboardLoad()" in page[page.index("async function bootstrap"):page.index("const setAggregateMetric")]
 login_handler = page[page.index("document.getElementById('login-form').onsubmit"):page.index("const logout")]
 assert "startDashboardLoad()" in login_handler
 assert "saveTargetSelection" not in page[page.index("async function loadTargetSelection"):page.index("function retryTargetSelection")]

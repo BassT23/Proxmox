@@ -61,6 +61,8 @@ assert summary["targets"] == {
     "unknown": 0, "failed": 0, "unknown_updates": 0, "unknown_reboot": 0,
 }
 assert summary["updates_available"] == 5
+assert summary["updates_available_known"] == 5
+assert summary["updates_available_complete"] is True
 assert summary["reboot_required"] == 1
 
 partial = {"schema_version": 1, "generated_at": current,
@@ -71,6 +73,8 @@ assert partial_summary["targets"]["checked"] == 1
 assert partial_summary["targets"]["failed"] == 1
 assert partial_summary["targets"]["unreachable"] == 1
 assert partial_summary["updates_available"] is None
+assert partial_summary["updates_available_known"] == 2
+assert partial_summary["updates_available_complete"] is False
 assert partial_summary["reboot_required"] is None
 
 unknown = {"schema_version": 1, "generated_at": current,
@@ -79,6 +83,8 @@ unknown = {"schema_version": 1, "generated_at": current,
 unknown_summary = web.build_status_summary(unknown, now=now)
 assert unknown_summary["targets"]["unknown"] == 1
 assert unknown_summary["updates_available"] is None
+assert unknown_summary["updates_available_known"] == 2
+assert unknown_summary["updates_available_complete"] is False
 assert unknown_summary["reboot_required"] is None
 
 malformed_target = {"schema_version": 1, "generated_at": current,
@@ -87,24 +93,38 @@ malformed_target = {"schema_version": 1, "generated_at": current,
 malformed_summary = web.build_status_summary(malformed_target, now=now)
 assert malformed_summary["targets"]["unknown"] == 1
 assert malformed_summary["updates_available"] is None
+assert malformed_summary["updates_available_known"] is None
+assert malformed_summary["updates_available_complete"] is False
 assert malformed_summary["reboot_required"] is None
 
 stale = {**complete, "generated_at": stamp(now - timedelta(days=2))}
 stale_summary = web.build_status_summary(stale, now=now)
 assert stale_summary["state"] == "stale"
 assert stale_summary["updates_available"] is None
+assert stale_summary["updates_available_known"] is None
+assert stale_summary["updates_available_complete"] is False
 assert stale_summary["reboot_required"] is None
 
 missing_timestamp = {"schema_version": 1, "targets": complete["targets"]}
 unknown_document = web.build_status_summary(missing_timestamp, now=now)
 assert unknown_document["state"] == "unknown"
 assert unknown_document["updates_available"] is None
+assert unknown_document["updates_available_known"] is None
+assert unknown_document["updates_available_complete"] is False
 assert unknown_document["reboot_required"] is None
 
 empty = web.build_status_summary({"schema_version": 1, "generated_at": current, "targets": []}, now=now)
 assert empty["targets"]["total"] == 0
 assert empty["updates_available"] is None
+assert empty["updates_available_known"] is None
+assert empty["updates_available_complete"] is False
 assert empty["reboot_required"] is None
+
+valid_zero = {"schema_version": 1, "generated_at": current, "targets": [record(updates=0)]}
+zero_summary = web.build_status_summary(valid_zero, now=now)
+assert zero_summary["updates_available"] == 0
+assert zero_summary["updates_available_known"] == 0
+assert zero_summary["updates_available_complete"] is True
 
 try:
     web.build_status_summary({"schema_version": 2, "generated_at": current, "targets": []}, now=now)
@@ -167,6 +187,8 @@ with tempfile.TemporaryDirectory() as temporary:
         assert payload["stale"] is False
         assert payload["summary"]["checked"] == 2
         assert payload["updates_available"] == 5
+        assert payload["updates_available_known"] == 5
+        assert payload["updates_available_complete"] is True
         assert payload["reboot_required"] == 1
         assert "fixture-target" not in json.dumps(payload)
 

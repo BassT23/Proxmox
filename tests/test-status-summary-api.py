@@ -162,6 +162,8 @@ assert payload["targets"]["total"] == 2
 assert payload["targets"]["reachable"] == 2
 assert payload["targets"]["failed"] == 0
 assert payload["updates_available"] == 6
+assert payload["updates_available_known"] == 6
+assert payload["updates_available_complete"] is True
 assert payload["reboot_required"] == 1
 assert payload["generated_at"] == stamp
 assert "host:node" not in str(payload), payload
@@ -177,8 +179,18 @@ invalidated["targets"][0]["updates"]["available"] = 229
 code, payload = exercise(invalidated)
 assert code == 200
 assert payload["updates_available"] is None
+assert payload["updates_available_known"] == 2
+assert payload["updates_available_complete"] is False
 assert payload["targets"]["unknown_updates"] == 1
 assert payload["package_freshness"]["stale"] == 1
+
+invalidated_only = json.loads(json.dumps(invalidated))
+invalidated_only["targets"] = [invalidated_only["targets"][0]]
+code, payload = exercise(invalidated_only)
+assert code == 200
+assert payload["updates_available"] is None
+assert payload["updates_available_known"] is None
+assert payload["updates_available_complete"] is False
 
 unknown = json.loads(json.dumps(status))
 unknown["targets"][1]["updates"]["available"] = None
@@ -186,6 +198,8 @@ unknown["targets"][1]["reboot_required"] = None
 code, payload = exercise(unknown)
 assert code == 200
 assert payload["updates_available"] is None
+assert payload["updates_available_known"] == 4
+assert payload["updates_available_complete"] is False
 assert payload["reboot_required"] is None
 assert payload["targets"]["unknown_updates"] == 1
 

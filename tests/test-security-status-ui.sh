@@ -117,10 +117,10 @@ assert "reboot_required" in source
 assert "reboot-required-badge" in source
 assert "knownTotalOnlyUpdates" in source
 assert "securitySplitSupported" in source
-assert "knownOther" in source and "other-updates" in source
+assert "knownTotalOnlyUpdates" in source and "other-updates" in source
 assert "normal===0&&security===null" in source
-assert "const aggregateFieldComplete" in source
-assert "updateSummary((host?[host]:guests).filter(Boolean))" in source
+assert "const aggregateCategory=" in source
+assert "updateSummaryDetails((host?[host]:guests).filter(Boolean))" in source
 
 legacy = {"schema_version": 1, "targets": [{"id": "191", "type": "lxc", "updates": {"available": 18}}]}
 modern = {"schema_version": 1, "targets": [{"id": "191", "type": "lxc", "updates": {"available": 18}, "normal_updates": 14, "security_updates": 4}]}

@@ -258,6 +258,14 @@ stale or unknown document, an empty inventory, or any incomplete/ambiguous
 target result. A stale response is never presented as current: consumers must
 honor `state` and `stale` before using any aggregate.
 
+The additive `updates_available_known` field reports the sum of only targets
+with current package data and a successful reachable check. It is `null` when
+there is no such observation, and can be `0` when a current check confirms no
+updates. `updates_available_complete` indicates whether that known sum covers
+every target in a current, non-empty status document. These fields do not
+change the existing all-target `updates_available` contract; unknown, stale,
+offline, not-checked, and invalidated observations are never counted.
+
 For example, a summary response has this shape (values are illustrative):
 
 ```json
@@ -285,6 +293,8 @@ For example, a summary response has this shape (values are illustrative):
     "unknown": 0
   },
   "updates_available": null,
+  "updates_available_known": 4,
+  "updates_available_complete": false,
   "reboot_required": null
 }
 ```

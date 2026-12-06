@@ -9,6 +9,11 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- System Overview, node groups, and global update confirmations now sum only
+  current, reachable package observations. Known partial totals remain visible
+  with completeness details, while categories without a valid observation stay
+  unknown; the versioned status summary additively exposes known-total and
+  completeness fields without changing its existing aggregate contract.
 - Individual remote node checks now validate the returned host identity and
   carry the controller snapshot into package-status reconciliation. Remote
   check and finalization failures remain visible to the caller instead of
