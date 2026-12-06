@@ -6,6 +6,7 @@ from pathlib import Path
 from http import HTTPStatus
 import subprocess
 import sys
+from unittest import TestCase
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "web-ui"))
 import server  # noqa: E402
@@ -34,6 +35,12 @@ class Handler:
 
     def send_json(self, payload, status):
         self.responses.append((payload, status))
+
+    def known_node(self, node):
+        return node == "host:node3"
+
+    def node_action_target(self, node):
+        return node
 
 
 class NodeHandler(Handler):
@@ -103,6 +110,33 @@ assert other_failure.responses[0] == (
     {"error": {"code": "UPDATE_START_FAILED", "message": "The full update job could not be started. (exit code 9)."}},
     HTTPStatus.UNPROCESSABLE_ENTITY,
 )
+
+remote_failure = Handler(result(
+    6,
+    stderr=(
+        "UU_REMOTE_UPDATE_START_FAILURE stage=remote_ssh_start "
+        "ssh_exit=255 reason=ssh_authentication_failed\n"
+        "Could not start update job on node3.\n"
+        "PRIVATE_TOKEN=must-not-be-logged-or-returned"
+    ),
+))
+with TestCase().assertLogs(server.UPDATE_START_LOGGER, level="WARNING") as captured:
+    server.StatusHandler.action_update_node(remote_failure, "host:node3")
+remote_payload, remote_status = remote_failure.responses[0]
+assert remote_status == HTTPStatus.UNPROCESSABLE_ENTITY
+assert remote_payload == {
+    "error": {
+        "code": "UPDATE_START_FAILED",
+        "message": "The remote job runner could not start the job.",
+    }
+}
+assert "PRIVATE_TOKEN" not in str(remote_payload)
+logged = "\n".join(captured.output)
+assert "node=node3" in logged
+assert "ssh_exit=255" in logged
+assert "reason=ssh_authentication_failed" in logged
+assert "PRIVATE_TOKEN" not in logged
+assert "Permission denied" not in logged
 
 already_running = Handler(result(3))
 server.StatusHandler.action_update_all(already_running)

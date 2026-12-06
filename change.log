@@ -76,6 +76,9 @@ Improved:
   including when a terminal job is first observed after its status import; node
   actions identify the accepted job and report when it cannot be confirmed in
   the job list.
+- Remote node-update start failures preserve the final SSH/worker exit code and
+  a bounded failure classification in the controller journal; API responses
+  remain free of raw remote diagnostics.
 - Classic theme target-selection controls now retain the graphite palette
   for shared action groups, table headers, borders, backgrounds, and focus states
   instead of inheriting Modern blue styling.

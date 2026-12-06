@@ -35,6 +35,33 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 
 PROXMOX_AUTH_LOGGER = logging.getLogger("ultimate-updater-web.proxmox-auth")
+UPDATE_START_LOGGER = logging.getLogger("ultimate-updater-web.update-start")
+
+REMOTE_UPDATE_START_REASONS = frozenset({
+    "remote_start_timeout",
+    "ssh_host_key_rejected",
+    "ssh_authentication_failed",
+    "ssh_name_resolution_failed",
+    "ssh_connection_timeout",
+    "ssh_connection_refused",
+    "ssh_no_route",
+    "ssh_transport_failed",
+    "remote_systemd_run_missing",
+    "remote_systemd_bus_unavailable",
+    "remote_systemd_access_denied",
+    "remote_systemd_unit_conflict",
+    "remote_job_conflict",
+    "remote_job_start_lock_failed",
+    "remote_state_dir_unavailable",
+    "remote_interactive_bridge_unavailable",
+    "remote_runner_not_root",
+    "remote_systemd_run_failed",
+    "remote_command_failed",
+})
+REMOTE_UPDATE_START_DIAGNOSTIC_RE = re.compile(
+    r"^UU_REMOTE_UPDATE_START_FAILURE stage=remote_ssh_start "
+    r"ssh_exit=([0-9]{1,3}) reason=([a-z0-9_]+)$", re.MULTILINE,
+)
 
 
 def log_proxmox_auth_diagnostic(operation, classification, **metadata):
@@ -2542,6 +2569,30 @@ PAGE = PAGE.replace(
 
 def error_payload(code, message):
     return {"error": {"code": code, "message": message}}
+
+
+def log_remote_update_start_failure(node, result):
+    """Log only the allowlisted remote-start code, never raw SSH diagnostics."""
+    diagnostic = "\n".join(
+        str(value or "") for value in (getattr(result, "stdout", ""), getattr(result, "stderr", ""))
+    )
+    match = REMOTE_UPDATE_START_DIAGNOSTIC_RE.search(diagnostic)
+    if not match:
+        return False
+    ssh_exit = int(match.group(1))
+    reason = match.group(2)
+    if ssh_exit > 255 or reason not in REMOTE_UPDATE_START_REASONS:
+        return False
+    safe_node = str(node or "")
+    if safe_node.startswith("host:"):
+        safe_node = safe_node[5:]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", safe_node):
+        safe_node = "unknown"
+    UPDATE_START_LOGGER.warning(
+        "Remote update start failed: node=%s stage=remote_ssh_start ssh_exit=%d reason=%s",
+        safe_node, ssh_exit, reason,
+    )
+    return True
 
 
 def update_start_failure_message(result, generic_message, operation=None):
@@ -8095,6 +8146,7 @@ class StatusHandler(BaseHTTPRequestHandler):
             self.send_json(error_payload("JOB_ALREADY_RUNNING", "An update job is already running for this node."), HTTPStatus.CONFLICT)
             return
         if result.returncode or not job_match or not JOB_RE.fullmatch(job_match.group(1)):
+            log_remote_update_start_failure(node, result)
             message = update_start_failure_message(result, "The node update job could not be started.")
             self.send_json(error_payload("UPDATE_START_FAILED", message), HTTPStatus.UNPROCESSABLE_ENTITY)
             return

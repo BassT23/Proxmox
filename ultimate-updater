@@ -982,6 +982,39 @@ run_node_check() {
   return "$result"
 }
 
+remote_update_start_failure_reason() {
+  local exit_code="$1" diagnostic="${2:-}"
+  if [[ "$exit_code" == 124 ]]; then
+    printf 'remote_start_timeout\n'
+    return 0
+  fi
+  if [[ "$exit_code" == 255 ]]; then
+    case "$diagnostic" in
+      *'Host key verification failed'*|*'REMOTE HOST IDENTIFICATION HAS CHANGED'*) printf 'ssh_host_key_rejected\n' ;;
+      *'Permission denied'*|*'Authentication failed'*) printf 'ssh_authentication_failed\n' ;;
+      *'Could not resolve hostname'*|*'Name or service not known'*) printf 'ssh_name_resolution_failed\n' ;;
+      *'Connection timed out'*) printf 'ssh_connection_timeout\n' ;;
+      *'Connection refused'*) printf 'ssh_connection_refused\n' ;;
+      *'No route to host'*) printf 'ssh_no_route\n' ;;
+      *) printf 'ssh_transport_failed\n' ;;
+    esac
+    return 0
+  fi
+  case "$diagnostic" in
+    *'systemd-run is required to start update jobs.'*) printf 'remote_systemd_run_missing\n' ;;
+    *'Failed to connect to bus'*|*'System has not been booted with systemd as init system'*) printf 'remote_systemd_bus_unavailable\n' ;;
+    *'Failed to start transient service unit: Access denied'*|*'Interactive authentication required'*) printf 'remote_systemd_access_denied\n' ;;
+    *'already exists'*) printf 'remote_systemd_unit_conflict\n' ;;
+    *'A job is already running for target'*) printf 'remote_job_conflict\n' ;;
+    *'Could not acquire the job start lock.'*) printf 'remote_job_start_lock_failed\n' ;;
+    *'Cannot prepare job state directory:'*) printf 'remote_state_dir_unavailable\n' ;;
+    *'Interactive job bridge is not available:'*) printf 'remote_interactive_bridge_unavailable\n' ;;
+    *'Starting update jobs requires root.'*) printf 'remote_runner_not_root\n' ;;
+    *'systemd-run failed'*) printf 'remote_systemd_run_failed\n' ;;
+    *) printf 'remote_command_failed\n' ;;
+  esac
+}
+
 remote_update_job() {
   local remote_target="$1" target="$2" node="$3" host="${REMOTE_NODE_HOST:-$4}"
   local operation_id="${5:-${REMOTE_UPDATE_OPERATION_ID:-}}"
@@ -1015,6 +1048,7 @@ remote_update_job() {
   local port="${REMOTE_NODE_PORT:-$(configured_ssh_port)}"
   local legacy_profile="$LOCAL_FILES/VMs/$target"
   local user="${REMOTE_NODE_USER:-root}" output job_unit command remote_update_dir source scope_env='' context_env=''
+  local remote_start_stderr_file remote_start_stderr remote_start_exit remote_start_reason
   local apt_count_file="$LOCAL_FILES/apt-count.py"
   local apt_count_shell_file="$LOCAL_FILES/apt-count.sh"
   local rpm_count_file="$LOCAL_FILES/rpm-count.py"
@@ -1122,7 +1156,21 @@ remote_update_job() {
   printf -v command 'exec /usr/bin/env %s%s%sUU_TEMPORARY_WORKER=true UU_LOCAL_FILES=%q UU_REMOTE_WORK_DIR=%q UU_TARGET_SELECTION_FILE=%q %q start %q %q' \
     "$scope_env" "$interactive_env" "$context_env" "$remote_update_dir" "$remote_update_dir" "$remote_update_dir/target-selection.json" "$remote_update_dir/job-runner.sh" \
     "$remote_update_dir/update.sh" "$remote_target"
-  if ! output=$(timeout 30 ssh "${ssh_args[@]}" -p "$port" "$user@$host" "$command"); then
+  remote_start_stderr_file=$(mktemp /tmp/uu-remote-update-start.XXXXXX) || {
+    printf 'Could not prepare remote update start diagnostics on %s.\n' "$node" >&2
+    return 6
+  }
+  if output=$(timeout 30 ssh "${ssh_args[@]}" -p "$port" "$user@$host" "$command" 2>"$remote_start_stderr_file"); then
+    remote_start_stderr=$(<"$remote_start_stderr_file")
+    rm -f -- "$remote_start_stderr_file"
+    [[ -z "$remote_start_stderr" ]] || printf '%s\n' "$remote_start_stderr" >&2
+  else
+    remote_start_exit=$?
+    remote_start_stderr=$(cat -- "$remote_start_stderr_file" 2>/dev/null || true)
+    rm -f -- "$remote_start_stderr_file"
+    remote_start_reason=$(remote_update_start_failure_reason "$remote_start_exit" "$remote_start_stderr")
+    printf 'UU_REMOTE_UPDATE_START_FAILURE stage=remote_ssh_start ssh_exit=%s reason=%s\n' \
+      "$remote_start_exit" "$remote_start_reason" >&2
     timeout 15 ssh "${ssh_args[@]}" -p "$port" "$user@$host" "rm -rf -- '$remote_update_dir'" >/dev/null 2>&1 || true
     printf 'Could not start update job on %s.\n' "$node" >&2
     return 6
