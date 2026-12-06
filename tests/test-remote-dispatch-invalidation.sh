@@ -164,9 +164,14 @@ PY
 
 import_remote_fixture() {
   local fixture="$1" records="$2"
+  local finish_rc=0
   STATUS_MODEL_RECORD_FILE="$records" STATUS_MODEL_PARTIAL=true \
     bash -c 'source "$1/status-model.sh"; STATUS_MODEL_INIT; STATUS_MODEL_IMPORT_FILE "$2"; STATUS_MODEL_FINISH' \
-    _ "$ROOT_DIR" "$fixture"
+    _ "$ROOT_DIR" "$fixture" || finish_rc=$?
+  # STATUS_MODEL_FINISH returns 3 when it correctly rejects unsafe package
+  # provenance. Each caller below asserts that the prior reservation remains
+  # intact; other finalization failures are still test failures.
+  [[ "$finish_rc" -eq 0 || "$finish_rc" -eq 3 ]]
 }
 
 # Exercise the real successful-check record boundary used by a remote
@@ -223,8 +228,9 @@ assert item["package_checked_at"] == "2026-10-17T12:00:00Z", item
 PY
 }
 
-# An orphaned marker is recoverable only when the controller explicitly knows
-# no mutation is active and a complete source check is newer than invalidation.
+# A remote guest check cannot clear an orphan marker without a matching
+# operation handback or host-side quiescence proof. Fresh timestamps alone do
+# not prove that the guest's package mutation has stopped.
 python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/orphan-fresh.json" <<'PY'
 import json
 import sys
@@ -243,6 +249,7 @@ item.update({
 })
 json.dump(payload, open(status_path, "w", encoding="utf-8"))
 checked = (now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+open(result_path + ".expected", "w", encoding="utf-8").write(item["package_checked_at"])
 json.dump({"targets": [{
     "id": "200", "type": "vm", "node": "node2", "reachable": True,
     "updater": "apt", "updates": {"available": 0}, "check_status": "ok",
@@ -251,19 +258,18 @@ json.dump({"targets": [{
 }]}, open(result_path, "w", encoding="utf-8"))
 PY
 import_remote_fixture "$WORK_DIR/orphan-fresh.json" "$WORK_DIR/orphan-fresh.records"
-python3 - "$STATUS_MODEL_FILE" <<'PY'
+python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/orphan-fresh.json.expected" <<'PY'
 import json
 import sys
-item = next(x for x in json.load(open(sys.argv[1], encoding="utf-8"))["targets"] if x["id"] == "200")
-assert item["package_data_invalidated"] is False, item
+status_path, expected_path = sys.argv[1:]
+item = next(x for x in json.load(open(status_path, encoding="utf-8"))["targets"] if x["id"] == "200")
+assert item["package_data_invalidated"] is True, item
 assert item["package_mutation_in_progress"] is False, item
-assert item["package_checked_at"] != "2026-10-17T12:00:00Z", item
-assert item["package_mutation_generation"] == 1
+assert item["package_checked_at"] == open(expected_path, encoding="utf-8").read(), item
 PY
 
-# Older status schemas may not carry an invalidation timestamp. An explicitly
-# inactive marker can then be cleared only by a complete check newer than the
-# previous package observation.
+# The same fail-closed rule applies to legacy records without an invalidation
+# timestamp: a remote guest result alone is not proof of package quiescence.
 python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/orphan-legacy.json" <<'PY'
 import json
 import sys
@@ -279,6 +285,7 @@ item.update({"package_checked_at": prior, "package_data_invalidated": True,
              "package_mutation_in_progress": False})
 item.pop("package_data_invalidated_at", None)
 json.dump(payload, open(status_path, "w", encoding="utf-8"))
+open(result_path + ".expected", "w", encoding="utf-8").write(prior)
 json.dump({"targets": [{
     "id": "200", "type": "vm", "node": "node2", "reachable": True,
     "updater": "apt", "updates": {"available": 0}, "check_status": "ok",
@@ -287,12 +294,14 @@ json.dump({"targets": [{
 }]}, open(result_path, "w", encoding="utf-8"))
 PY
 import_remote_fixture "$WORK_DIR/orphan-legacy.json" "$WORK_DIR/orphan-legacy.records"
-python3 - "$STATUS_MODEL_FILE" <<'PY'
+python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/orphan-legacy.json.expected" <<'PY'
 import json
 import sys
-item = next(x for x in json.load(open(sys.argv[1], encoding="utf-8"))["targets"] if x["id"] == "200")
-assert item["package_data_invalidated"] is False, item
+status_path, expected_path = sys.argv[1:]
+item = next(x for x in json.load(open(status_path, encoding="utf-8"))["targets"] if x["id"] == "200")
+assert item["package_data_invalidated"] is True, item
 assert item["package_mutation_in_progress"] is False, item
+assert item["package_checked_at"] == open(expected_path, encoding="utf-8").read(), item
 assert item["package_mutation_generation"] == 1
 PY
 

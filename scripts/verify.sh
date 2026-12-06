@@ -65,6 +65,7 @@ shell_tests=(
   tests/test-target-scoped-status-refresh.sh
   tests/test-remote-status-reconciliation.sh
   tests/test-remote-status-aggregation.sh
+  tests/test-remote-status-finish-process-boundary.sh
   tests/test-remote-stopped-job.sh
   tests/test-remote-update-start-diagnostics.sh
   tests/test-job-conflict-reconcile.sh

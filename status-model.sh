@@ -177,6 +177,7 @@ STATUS_MODEL_CAPTURE_TARGET_GENERATION() {
     local generation_output=""
     generation_output=$(python3 - "$STATUS_MODEL_GENERATION_FILE" "$STATUS_MODEL_FILE" "$target_id" <<'PY'
 import json
+import re
 import sys
 
 generation_path, status_path, target_id = sys.argv[1:]
@@ -210,7 +211,9 @@ try:
         if entry.get("active_present") is False:
             active = False
         if type(generation) is int and generation >= 0 and type(active) is bool:
-            print(generation, str(active).lower(), operation_id or "",
+            if operation_id and not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", str(operation_id)):
+                operation_id = "invalid-operation-id"
+            print(generation, str(active).lower(), operation_id or "-",
                   str(entry.get("active_present", False)).lower(),
                   str(entry.get("operation_present", False)).lower())
     elif path != status_path:
@@ -223,10 +226,10 @@ try:
                 status_payload = json.load(source)
             status_targets = status_payload.get("targets") if isinstance(status_payload, dict) else None
             if isinstance(status_targets, list):
-                print(0, "false", "", "false", "false")
+                print(0, "false", "-", "false", "false")
         except (FileNotFoundError, OSError, ValueError, TypeError):
             if not os.path.exists(status_path):
-                print(0, "false", "", "false", "false")
+                print(0, "false", "-", "false", "false")
 except (OSError, ValueError, TypeError):
     pass
 PY
@@ -235,6 +238,7 @@ PY
       read -r STATUS_MODEL_CHECK_GENERATION STATUS_MODEL_CHECK_STARTED_DURING_MUTATION \
         STATUS_MODEL_CHECK_OPERATION_ID STATUS_MODEL_CHECK_MUTATION_ACTIVE_PRESENT \
         STATUS_MODEL_CHECK_OPERATION_PRESENT <<< "$generation_output" || true
+      [[ "$STATUS_MODEL_CHECK_OPERATION_ID" != - ]] || STATUS_MODEL_CHECK_OPERATION_ID=""
     fi
   fi
   # A post-update status check may execute inside the same streamed worker
@@ -278,11 +282,16 @@ import subprocess
 import sys
 
 proc_root, completed_operation_id, cgroup_file = sys.argv[1:]
-if completed_operation_id and not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", completed_operation_id):
+
+def reject(reason):
+    print(f"PACKAGE_MUTATION_QUIESCENCE_REJECTED reason={reason}", file=sys.stderr)
     raise SystemExit(1)
+
+if completed_operation_id and not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", completed_operation_id):
+    reject("invalid_completed_operation_id")
 systemctl = shutil.which("systemctl")
 if not systemctl:
-    raise SystemExit(1)
+    reject("systemctl_unavailable")
 try:
     result = subprocess.run(
         [systemctl, "list-units", "--all", "--type=service", "--no-legend",
@@ -291,7 +300,7 @@ try:
         text=True, timeout=5,
     )
 except (OSError, subprocess.SubprocessError):
-    raise SystemExit(1)
+    reject("systemd_list_units_failed")
 
 def current_update_unit():
     try:
@@ -326,7 +335,7 @@ for line in result.stdout.splitlines():
         continue
     if fields[0].startswith("ultimate-updater-update-") and fields[0].endswith(".service"):
         if len(fields) < 3:
-            raise SystemExit(1)
+            reject("systemd_unit_list_malformed")
         active_state = fields[2]
         if active_state == "inactive":
             continue
@@ -338,7 +347,7 @@ for line in result.stdout.splitlines():
             # unit remains a hard blocker.
             continue
         if active_state != "failed":
-            raise SystemExit(1)
+            reject("updater_unit_active_or_unresolved")
         unit = fields[0]
         try:
             state = subprocess.run(
@@ -349,19 +358,19 @@ for line in result.stdout.splitlines():
                 text=True, timeout=5,
             )
         except (OSError, subprocess.SubprocessError):
-            raise SystemExit(1)
+            reject("systemd_show_failed")
         properties = {}
         for property_line in state.stdout.splitlines():
             key, separator, value = property_line.partition("=")
             if not separator or key in properties:
-                raise SystemExit(1)
+                reject("systemd_show_malformed")
             properties[key] = value
         if set(properties) != {"LoadState", "ActiveState", "SubState", "Result", "MainPID"}:
-            raise SystemExit(1)
+            reject("systemd_show_incomplete")
         if properties["LoadState"] != "loaded" or not properties["SubState"] or not properties["Result"]:
-            raise SystemExit(1)
+            reject("systemd_unit_state_unverified")
         if properties["ActiveState"] != "failed" or properties["MainPID"] != "0":
-            raise SystemExit(1)
+            reject("systemd_unit_not_confirmed_stopped")
 
 package_commands = {
     "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-divert",
@@ -371,7 +380,7 @@ package_commands = {
 try:
     entries = list(os.scandir(proc_root))
 except OSError:
-    raise SystemExit(1)
+    reject("proc_scan_failed")
 
 for entry in entries:
     if not entry.name.isdigit():
@@ -386,11 +395,11 @@ for entry in entries:
         # A process can exit between readdir and reading its proc entry.
         continue
     except OSError:
-        raise SystemExit(1)
+        reject("proc_entry_unreadable")
     argv = [part.decode("utf-8", "replace") for part in raw_cmdline.split(b"\0") if part]
     basenames = {os.path.basename(token) for token in argv if token}
     if comm in package_commands or basenames & package_commands:
-        raise SystemExit(1)
+        reject("package_manager_process_active")
     update_script = "update.sh" in basenames
     # The CLI wrapper can remain in a shell process while it dispatches the
     # update script; only update-like invocations count as a mutation.
@@ -405,23 +414,23 @@ for entry in entries:
         except FileNotFoundError:
             continue
         except OSError:
-            raise SystemExit(1)
+            reject("proc_environment_unreadable")
         operation_ids = []
         for value in environment.split(b"\0"):
             if value.startswith(b"UU_PACKAGE_MUTATION_OPERATION_ID="):
                 try:
                     operation_ids.append(value.split(b"=", 1)[1].decode("ascii"))
                 except UnicodeDecodeError:
-                    raise SystemExit(1)
+                    reject("mutation_operation_id_unreadable")
         if update_script or cli_update:
             if (not completed_operation_id or len(operation_ids) != 1 or
                     operation_ids[0] != completed_operation_id):
-                raise SystemExit(1)
+                reject("update_worker_operation_unverified")
         elif operation_ids and (
             len(operation_ids) != 1 or not completed_operation_id or
             operation_ids[0] != completed_operation_id
         ):
-            raise SystemExit(1)
+            reject("shell_worker_operation_mismatch")
 
 raise SystemExit(0)
 PY
@@ -523,6 +532,7 @@ STATUS_MODEL_RECORD() {
   local package_check_started_during_mutation="${20:-${STATUS_MODEL_CHECK_STARTED_DURING_MUTATION:-}}"
   local package_mutation_operation_id="${21:-${UU_PACKAGE_MUTATION_OPERATION_ID:-${STATUS_MODEL_CHECK_OPERATION_ID:-}}}"
   local package_details_json="${22:-}"
+  local package_check_completed_operation_id="${STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID:-}"
   local status_metadata=""
   [[ "$type" != host ]] || STATUS_MODEL_HAS_HOST_RECORD=true
   # A successful check must carry explicit package provenance into remote
@@ -538,14 +548,17 @@ STATUS_MODEL_RECORD() {
   fi
   if [[ -n "$package_checked_at" || -n "$package_data_invalidated" ||
     -n "$package_check_generation" || -n "$package_check_started_during_mutation" ||
-    -n "$package_mutation_operation_id" || -n "$package_details_json" ]]; then
+    -n "$package_mutation_operation_id" || -n "$package_details_json" ||
+    -n "$package_check_completed_operation_id" ]]; then
     status_metadata=$(python3 - "$package_checked_at" "$package_data_invalidated" \
       "$package_check_generation" "$package_check_started_during_mutation" \
-      "$package_mutation_operation_id" "$package_details_json" <<'PY'
+      "$package_mutation_operation_id" "$package_details_json" \
+      "$package_check_completed_operation_id" <<'PY'
 import json
+import re
 import sys
 
-package_checked_at, package_data_invalidated, package_check_generation, started_during_mutation, operation_id, package_details_json = sys.argv[1:]
+package_checked_at, package_data_invalidated, package_check_generation, started_during_mutation, operation_id, package_details_json, completed_operation_id = sys.argv[1:]
 metadata = {}
 if package_checked_at:
     metadata["package_checked_at"] = package_checked_at
@@ -562,6 +575,11 @@ if package_details_json:
         metadata["packages"] = json.loads(package_details_json)
     except (TypeError, ValueError):
         metadata["packages"] = package_details_json
+if re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", completed_operation_id):
+    # This transient record is shared with the parent remote wrapper. A Bash
+    # child cannot export this value back to that process, but finalization
+    # needs it to recognize its own completed update unit during post-check.
+    metadata["package_check_completed_operation_id"] = completed_operation_id
 print(json.dumps(metadata, separators=(",", ":")))
 PY
     ) || return 1
@@ -730,20 +748,156 @@ PY
   return 0
 }
 
+# Read finish-time facts from the persisted record file. Remote checks run in
+# a child Bash and the streamed wrapper calls STATUS_MODEL_FINISH only after
+# that child exits, so shell variables set by STATUS_MODEL_RECORD or
+# STATUS_MODEL_CAPTURE_TARGET_GENERATION cannot be treated as shared state.
+# Output is restricted to fixed status tokens, a numeric package count, and a
+# validated operation ID; no record content is logged.
+STATUS_MODEL_FINISH_CONTEXT() {
+  python3 - "${1:-$STATUS_MODEL_RECORD_FILE}" <<'PY'
+import base64
+import binascii
+import json
+import re
+import sys
+from datetime import datetime
+
+record_file = sys.argv[1]
+host_found = False
+fresh_counts = []
+fresh_count_unknown = False
+completed_operation_ids = set()
+
+def decode(value):
+    return base64.b64decode(value.encode("ascii"), validate=True).decode("utf-8")
+
+def valid_timestamp(value):
+    if value == "now":
+        return True
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    return parsed.tzinfo is not None
+
+try:
+    with open(record_file, encoding="utf-8") as source:
+        for line in source:
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) not in (12, 13, 14, 15, 16, 17, 18, 19, 20):
+                raise ValueError("record-field-count")
+            values = [decode(value) for value in fields]
+            target_id, target_type = values[0], values[1]
+            if target_type != "host":
+                continue
+            host_found = True
+            if (values[3] == "true" and values[8] in {"ok", "updates_available"}
+                    and re.fullmatch(r"[0-9]+", values[6] or "")):
+                metadata = {}
+                for optional in values[16:]:
+                    try:
+                        candidate = json.loads(optional)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(candidate, dict) and (
+                        "package_checked_at" in candidate or
+                        "package_check_completed_operation_id" in candidate
+                    ):
+                        metadata = candidate
+                if valid_timestamp(metadata.get("package_checked_at")):
+                    fresh_counts.append(int(values[6]))
+                else:
+                    fresh_count_unknown = True
+            for optional in values[16:]:
+                try:
+                    candidate = json.loads(optional)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(candidate, dict):
+                    continue
+                operation_id = candidate.get("package_check_completed_operation_id")
+                if operation_id:
+                    if not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation_id):
+                        raise ValueError("invalid-completed-operation-id")
+                    completed_operation_ids.add(operation_id)
+except FileNotFoundError:
+    print("unknown\tunknown\tnone\tmissing-record-file")
+    raise SystemExit(0)
+except (OSError, UnicodeError, ValueError, binascii.Error) as exc:
+    reason = str(exc) if str(exc) in {"record-field-count", "invalid-completed-operation-id"} else "record-unreadable"
+    print(f"unknown\tunknown\tnone\t{reason}")
+    raise SystemExit(0)
+
+if fresh_count_unknown:
+    fresh_count = "unknown"
+elif fresh_counts:
+    fresh_count = str(sum(fresh_counts))
+else:
+    fresh_count = "none"
+if len(completed_operation_ids) == 1:
+    completed_operation_id = next(iter(completed_operation_ids))
+    operation_state = "valid"
+elif len(completed_operation_ids) > 1:
+    completed_operation_id = "none"
+    operation_state = "conflict"
+else:
+    completed_operation_id = "none"
+    operation_state = "none"
+print(f"{'true' if host_found else 'false'}\t{fresh_count}\t{completed_operation_id}\t{operation_state}")
+PY
+}
+
 STATUS_MODEL_FINISH() {
   local status_file="$STATUS_MODEL_FILE" record_file="$STATUS_MODEL_RECORD_FILE"
   local generation_file="$STATUS_MODEL_GENERATION_FILE"
   local status_lock_file="${status_file}.lock" status_lock_fd
   local local_package_mutation_quiescent=false
+  local finish_context="" host_record_state=unknown fresh_package_count=unknown
+  local persisted_completed_operation_id=none operation_id_state=unknown
+  local completed_operation_id="${STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID:-}"
+  local quiescence_executed=false quiescence_result=skipped quiescence_reason=no_host_record
   exec {status_lock_fd}>"$status_lock_file" || return 1
   if ! flock -x "$status_lock_fd"; then
     exec {status_lock_fd}>&-
     return 1
   fi
-  if [[ "${STATUS_MODEL_HAS_HOST_RECORD:-false}" == true ]] &&
-    STATUS_MODEL_PACKAGE_MUTATION_QUIESCENT /proc "${STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID:-}"; then
-    local_package_mutation_quiescent=true
+  if finish_context=$(STATUS_MODEL_FINISH_CONTEXT "$record_file"); then
+    IFS=$'\t' read -r host_record_state fresh_package_count persisted_completed_operation_id \
+      operation_id_state <<< "$finish_context"
+  else
+    host_record_state=unknown
+    fresh_package_count=unknown
+    persisted_completed_operation_id=none
+    operation_id_state=unreadable
   fi
+  if [[ "$persisted_completed_operation_id" != none ]]; then
+    if [[ -z "$completed_operation_id" || "$completed_operation_id" == "$persisted_completed_operation_id" ]]; then
+      completed_operation_id="$persisted_completed_operation_id"
+    else
+      completed_operation_id=""
+      operation_id_state=conflict
+    fi
+  fi
+  if [[ "$host_record_state" != false ]]; then
+    quiescence_executed=true
+    quiescence_reason=systemd_or_process_state_unproven
+    if STATUS_MODEL_PACKAGE_MUTATION_QUIESCENT /proc "$completed_operation_id"; then
+      local_package_mutation_quiescent=true
+      quiescence_result=proven
+      quiescence_reason=none
+    else
+      quiescence_result=unproven
+    fi
+  elif [[ "$host_record_state" == unknown ]]; then
+    quiescence_reason=record_context_unreadable
+  fi
+  printf 'STATUS_MODEL_QUIESCENCE executed=%s host_record=%s host_record_shell_hint=%s result=%s fresh_package_count=%s operation_id=%s reason=%s\n' \
+    "$quiescence_executed" "$host_record_state" \
+    "${STATUS_MODEL_HAS_HOST_RECORD:-false}" "$quiescence_result" "$fresh_package_count" \
+    "$operation_id_state" "$quiescence_reason" >&2
   python3 - "$record_file" "$status_file" "${STATUS_MODEL_PARTIAL:-false}" \
     "$local_package_mutation_quiescent" "$generation_file" <<'PY'
 import base64
@@ -989,6 +1143,7 @@ with open(record_file, encoding="utf-8") as records:
                                        "package_check_generation", "package_check_generation_present",
                                        "package_check_started_during_mutation",
                                        "package_check_started_during_mutation_present",
+                                       "package_check_completed_operation_id",
                                        "package_mutation_operation_id",
                                        "package_mutation_operation_id_present",
                                        "package_mutation_quiescent",

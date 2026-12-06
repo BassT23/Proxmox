@@ -9,6 +9,9 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Deferred remote status finalization now derives host-check and completed
+  operation context from persisted child-process records, so validated
+  quiescence proofs are not skipped across the Bash process boundary.
 - Completed remote host checks now reconcile their matching post-update
   mutation reservation even while the same worker remains alive for its
   read-only status check. Rejected package observations are reported as failed
