@@ -23,7 +23,7 @@ assert 'system-data-loading-spinner" aria-hidden="true"' in module.PAGE
 assert 'function beginInitialSystemDataLoad' in source
 assert "completeInitialSystemDataPart('inventory',generation)" in source
 assert "completeInitialSystemDataPart('status',generation)" in source
-assert "finally{completeInitialSystemDataPart('inventory',generation);completeInitialSystemDataPart('status',generation)}" in source
+assert "finally{if(request===statusLoadSequence){completeInitialSystemDataPart('inventory',generation);completeInitialSystemDataPart('status',generation)}}" in source
 assert 'function resetInitialSystemDataLoading' in source
 assert 'html[data-theme="classic"] .system-data-loading' in module.PAGE
 assert 'setTimeout' not in source[source.index('function updateInitialSystemDataLoading'):source.index('function resetInitialSystemDataLoading')]

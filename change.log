@@ -78,7 +78,8 @@ Improved:
 - Node cards now reload status after remote update reconciliation completes,
   including when a terminal job is first observed after its status import; node
   actions identify the accepted job and report when it cannot be confirmed in
-  the job list.
+  the job list. Older overlapping status responses are ignored so they cannot
+  overwrite the refreshed node data.
 - Remote node-update start failures preserve the final SSH/worker exit code and
   a bounded failure classification in the controller journal; API responses
   remain free of raw remote diagnostics.
