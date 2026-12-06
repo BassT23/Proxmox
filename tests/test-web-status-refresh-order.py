@@ -25,8 +25,10 @@ const completeInitialSystemDataPart = (...args) => completed.push(args);
 __LOAD_STATUS__
 
 (async () => {
-  const stale = {targets:[{id:'host:node3', updates:{available:233}, reboot_required:false}]};
-  const fresh = {targets:[{id:'host:node3', updates:{available:0}, reboot_required:true}]};
+  const stale = {targets:[{id:'host:node3', normal_updates:174, security_updates:59,
+                           updates:{available:233}, reboot_required:false}]};
+  const fresh = {targets:[{id:'host:node3', normal_updates:0, security_updates:0,
+                           updates:{available:0}, reboot_required:true}]};
 
   // The initial dashboard request can remain in flight while the first
   // terminal /api/jobs poll observes status_refresh=done and starts a refresh.
@@ -42,6 +44,8 @@ __LOAD_STATUS__
   pending[0].resolve(stale);
   await initialLoad;
   assert.equal(currentStatus, fresh);
+  assert.equal(currentStatus.targets[0].normal_updates, 0);
+  assert.equal(currentStatus.targets[0].security_updates, 0);
   assert.equal(currentStatus.targets[0].updates.available, 0);
   assert.equal(currentStatus.targets[0].reboot_required, true);
   assert.deepEqual(notices, []);
