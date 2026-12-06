@@ -2744,7 +2744,7 @@ UPDATE_HOST () {
         remote_handoff_rc=1
       elif [[ -x "$LOCAL_FILES/job-runner.sh" ]] &&
         ! "$LOCAL_FILES/job-runner.sh" record-remote "$remote_job_unit" \
-          "node-${host_node}" "$host_node" "$HOST" "$SSH_PORT" "$remote_workspace"; then
+          "node-${host_node}" "$host_node" "$HOST" "$SSH_PORT" "$remote_workspace" "$remote_operation_id"; then
         remote_handoff_rc=1
       fi
       if [[ "$remote_handoff_rc" -ne 0 ]]; then
@@ -2764,9 +2764,10 @@ UPDATE_HOST () {
     ssh -q -p "$SSH_PORT" "$HOST" "if [[ -f $LOCAL_FILES/update.conf.uu-backup ]]; then mv -f $LOCAL_FILES/update.conf.uu-backup $LOCAL_FILES/update.conf; else rm -f $LOCAL_FILES/update.conf; fi"
   fi
   if [[ "${host_node,,}" != "${local_node,,}" ]]; then
-    MARK_PACKAGE_DATA_MUTATION_COMPLETE "host:$host_node" host "$host_node" "$remote_operation_id" || UPDATE_FAILURE=true
-    # The node result is imported only after the reservation is released, and a
-    # failed import stays pending for a later retry.
+    # Keep the controller reservation intact until the validated remote
+    # status artifact is imported. STATUS_MODEL_FINISH only releases the
+    # matching operation when the worker proves a fresh inactive package
+    # result; a failed handback remains invalidated and retryable.
     if [[ "$remote_handoff_rc" -eq 0 && -n "$remote_workspace" && -n "$remote_job_unit" && -x "$LOCAL_FILES/job-runner.sh" ]]; then
       "$LOCAL_FILES/job-runner.sh" reconcile-remote "$remote_job_unit" >/dev/null 2>&1 || true
     fi

@@ -80,6 +80,7 @@ shell_tests=(
   tests/test-cluster-host-reservation.sh
   tests/test-cluster-final-result.sh
   tests/test-cluster-node-handback-reconcile.sh
+  tests/test-cluster-host-status-handback.sh
   tests/test-cli-post-update-capture-default.sh
   tests/test-welcome-age-from-status.sh
   tests/test-welcome-reboot-required.sh

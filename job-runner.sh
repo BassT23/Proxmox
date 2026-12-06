@@ -312,17 +312,23 @@ valid_remote_value() {
   [[ -n "$1" && "$1" != *[!A-Za-z0-9_.:-]* ]]
 }
 
+valid_operation_id() {
+  [[ "$1" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ]]
+}
+
 REMOTE_CONTEXT_WORKSPACE=""
 REMOTE_CONTEXT_OWNER_NODE=""
 REMOTE_CONTEXT_OWNER_HOST=""
 REMOTE_CONTEXT_PORT=""
+REMOTE_CONTEXT_OPERATION_ID=""
 
 remote_reconciliation_context_valid() {
-  local ref_file="$1" unit workspace owner_node owner_host port
+  local ref_file="$1" unit workspace owner_node owner_host port operation_id
   REMOTE_CONTEXT_WORKSPACE=""
   REMOTE_CONTEXT_OWNER_NODE=""
   REMOTE_CONTEXT_OWNER_HOST=""
   REMOTE_CONTEXT_PORT=""
+  REMOTE_CONTEXT_OPERATION_ID=""
   [[ -f "$ref_file" && -r "$ref_file" ]] || return 1
   unit=$(state_value "$ref_file" unit 2>/dev/null || printf '')
   valid_unit "$unit" || return 1
@@ -332,21 +338,26 @@ remote_reconciliation_context_valid() {
   owner_node=$(state_value "$ref_file" owner_node 2>/dev/null || printf '')
   owner_host=$(state_value "$ref_file" owner_host 2>/dev/null || printf '')
   port=$(state_value "$ref_file" port 2>/dev/null || printf '')
+  operation_id=$(state_value "$ref_file" operation_id 2>/dev/null || printf '')
   remote_owner_identity_valid "$owner_node" "$owner_host" "$port" || return 1
+  [[ -z "$operation_id" ]] || valid_operation_id "$operation_id" || return 1
   REMOTE_CONTEXT_WORKSPACE="$workspace"
   REMOTE_CONTEXT_OWNER_NODE="$owner_node"
   REMOTE_CONTEXT_OWNER_HOST="$owner_host"
   REMOTE_CONTEXT_PORT="$port"
+  REMOTE_CONTEXT_OPERATION_ID="$operation_id"
 }
 
 write_remote_ref() {
-  local unit="$1" target="$2" owner_node="$3" owner_host="$4" port="$5" workspace="${6:-}" file temp
+  local unit="$1" target="$2" owner_node="$3" owner_host="$4" port="$5"
+  local workspace="${6:-}" operation_id="${7:-}" file temp
   valid_unit "$unit" || return 2
   valid_target "$target" || return 2
   valid_remote_value "$owner_node" || return 2
   valid_remote_value "$owner_host" || return 2
   [[ "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]] || return 2
   [[ -z "$workspace" || "$workspace" =~ ^/tmp/ultimate-updater-update-node-[0-9]+-[0-9]+-[0-9]+$ ]] || return 2
+  [[ -z "$operation_id" ]] || valid_operation_id "$operation_id" || return 2
   mkdir -p "$REMOTE_REF_DIR" || return 1
   chmod 0755 "$REMOTE_REF_DIR" || return 1
   file=$(remote_ref_file "$unit")
@@ -361,6 +372,7 @@ write_remote_ref() {
     printf 'registered_at=%s\n' "$(now)"
     printf 'status_refresh=pending\n'
     printf 'workspace=%s\n' "$workspace"
+    [[ -z "$operation_id" ]] || printf 'operation_id=%s\n' "$operation_id"
   } > "$temp" || return 1
   chmod 0644 "$temp" || return 1
   mv -f -- "$temp" "$file"
@@ -377,16 +389,183 @@ mark_remote_status_refresh() {
   mv -f -- "$temp" "$file"
 }
 
+remote_target_package_refresh_needed() {
+  local target="$1" target_id target_node="" target_type=""
+  if [[ "$target" == node-* ]]; then
+    target_node="${target#node-}"
+    [[ -n "$target_node" && "$target_node" != "$target" ]] || return 1
+    target_id="host:$target_node"
+    target_type=host
+  elif [[ "$target" =~ ^[0-9]+$ ]]; then
+    target_id="$target"
+  else
+    return 1
+  fi
+  python3 - "$STATUS_MODEL_FILE" "$target_id" "$target_type" "$target_node" <<'PY'
+import json
+import sys
+
+path, target_id, expected_type, expected_node = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        targets = json.load(source).get("targets")
+except (OSError, ValueError, TypeError, AttributeError):
+    raise SystemExit(2)
+if not isinstance(targets, list):
+    raise SystemExit(2)
+records = [item for item in targets if isinstance(item, dict) and str(item.get("id")) == target_id]
+if not records:
+    # A previously completed reference may outlive its status record; that is
+    # not evidence that package freshness must be reconciled again.
+    raise SystemExit(1)
+if len(records) != 1:
+    raise SystemExit(2)
+record = records[0]
+if expected_type and (record.get("type") != expected_type or record.get("node") != expected_node):
+    raise SystemExit(2)
+invalidated = record.get("package_data_invalidated")
+in_progress = record.get("package_mutation_in_progress")
+if type(invalidated) is not bool or type(in_progress) is not bool:
+    raise SystemExit(2)
+if invalidated or in_progress:
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+controller_host_reservation_operation() {
+  local target="$1" node
+  [[ "$target" == node-* ]] || return 1
+  node="${target#node-}"
+  [[ -n "$node" && "$node" != "$target" ]] || return 1
+  python3 - "$STATUS_MODEL_FILE" "$node" <<'PY'
+import json
+import re
+import sys
+
+path, node = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        targets = json.load(source).get("targets")
+except (OSError, ValueError, TypeError, AttributeError):
+    raise SystemExit(1)
+if not isinstance(targets, list):
+    raise SystemExit(1)
+matches = [item for item in targets if isinstance(item, dict) and item.get("id") == f"host:{node}"]
+if len(matches) != 1:
+    raise SystemExit(1)
+record = matches[0]
+operation_id = record.get("package_mutation_operation_id")
+if (record.get("type") != "host" or record.get("node") != node or
+        record.get("package_data_invalidated") is not True or
+        record.get("package_mutation_in_progress") is not True or
+        type(record.get("package_mutation_generation")) is not int or
+        record["package_mutation_generation"] < 0 or
+        not isinstance(operation_id, str) or
+        not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation_id)):
+    raise SystemExit(1)
+print(operation_id)
+PY
+}
+
+# A terminal remote host reference is the authority for the controller's
+# operation ID. Older worker artifacts may omit that ID even though their
+# status record is otherwise a fresh, complete post-update observation. Add
+# the ID only to that exact, validated host result; never promote an active,
+# invalidated, stale, or malformed worker record into completion provenance.
+authorize_remote_host_handoff() {
+  local status_file="$1" target="$2" operation_id="$3" started_at="$4"
+  [[ "$target" == node-* && -n "$operation_id" ]] || return 1
+  valid_operation_id "$operation_id" || return 1
+  python3 - "$status_file" "host:${target#node-}" "${target#node-}" "$operation_id" "$started_at" <<'PY'
+import json
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+path, target_id, node, operation_id, started_value = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list):
+    raise SystemExit(1)
+matches = [item for item in targets if isinstance(item, dict) and str(item.get("id")) == target_id]
+if len(matches) != 1:
+    raise SystemExit(1)
+record = matches[0]
+if record.get("type") != "host" or record.get("node") != node:
+    raise SystemExit(1)
+updates = record.get("updates")
+available = updates.get("available") if isinstance(updates, dict) else None
+checked_at = record.get("package_checked_at")
+if (record.get("reachable") is not True or
+        record.get("check_status") not in {"ok", "updates_available"} or
+        type(available) is not int or available < 0 or
+        record.get("package_data_invalidated") is not False or
+        record.get("package_mutation_in_progress") is not False or
+        type(record.get("package_mutation_generation")) is not int or
+        record["package_mutation_generation"] < 0 or
+        not isinstance(checked_at, str) or
+        not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation_id)):
+    raise SystemExit(1)
+try:
+    checked = datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
+    started = datetime.fromisoformat(started_value.replace("Z", "+00:00"))
+except (TypeError, ValueError):
+    raise SystemExit(1)
+if (checked.tzinfo is None or started.tzinfo is None or
+        checked.astimezone(timezone.utc) <= started.astimezone(timezone.utc)):
+    raise SystemExit(1)
+if "package_mutation_operation_id" in record:
+    raise SystemExit(0 if record.get("package_mutation_operation_id") == operation_id else 1)
+record["package_mutation_operation_id"] = operation_id
+directory = os.path.dirname(os.path.abspath(path)) or "."
+fd, temporary = tempfile.mkstemp(prefix=".remote-status.", dir=directory, text=True)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(payload, output)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, path)
+except Exception:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+PY
+}
+
 refresh_remote_target_status() {
-  local unit="$1" owner_node="$2" target="$3" refresh_state refresh_rc=0 lock
+  local unit="$1" owner_node="$2" target="$3" remote_state="${4:-}" remote_started="${5:-}"
+  local refresh_state refresh_rc=0 lock
   local ref_file workspace local_status_file remote_status_file filtered_status_file prune_lock owner_host port
-  local expected_status_target expected_node
+  local expected_status_target expected_node operation_id
   ref_file=$(remote_ref_file "$unit")
   refresh_state=$(state_value "$ref_file" status_refresh)
+  case "$remote_state" in
+    completed|completed_with_warnings|skipped|failed|interrupted) : ;;
+    *) return 0 ;;
+  esac
   # A failed refresh is retryable.  It may only mean that the remote host or
   # its workspace was temporarily unavailable; it must not become a stale
   # terminal state that hides a later completed remote job.
-  [[ "$refresh_state" == "done" ]] && return 0
+  if [[ "$refresh_state" == "done" ]]; then
+    if remote_target_package_refresh_needed "$target"; then
+      : # stale package markers: retry the handback
+    else
+      refresh_rc=$?
+      [[ "$refresh_rc" -eq 1 ]] && return 0 # explicit, valid inactive state
+      # An unknown/malformed controller record must remain fail-closed and
+      # retryable rather than being treated as an already-finished handback.
+    fi
+  fi
   # Coordinate with cleanup_remote_refs: either reconciliation or pruning owns
   # this lock while it decides what to do with the reference and workspace.
   prune_lock="$ref_file.prune.lock"
@@ -408,6 +587,13 @@ refresh_remote_target_status() {
   owner_node="$REMOTE_CONTEXT_OWNER_NODE"
   owner_host="$REMOTE_CONTEXT_OWNER_HOST"
   port="$REMOTE_CONTEXT_PORT"
+  operation_id="$REMOTE_CONTEXT_OPERATION_ID"
+  if [[ "$target" == node-* && -z "$operation_id" ]]; then
+    # Older refs predate operation_id persistence. Recover it only from the
+    # controller's exact active canonical host reservation; never infer it
+    # from a worker-local label or an unrelated target record.
+    operation_id=$(controller_host_reservation_operation "$target") || operation_id=""
+  fi
   if [[ ( "$target" =~ ^[0-9]+$ || "$target" == node-* ) && -n "$workspace" && -x "$CHECK_CLI" ]]; then
     local_status_file=$(mktemp)
     remote_status_file="$workspace/status.json"
@@ -473,24 +659,39 @@ PY
           refresh_rc=1
         fi
       fi
+      if [[ "$refresh_rc" -eq 0 && "$target" == node-* ]]; then
+        if [[ -z "$operation_id" ]] ||
+          ! authorize_remote_host_handoff "$local_status_file" "$target" "$operation_id" "$remote_started"; then
+          refresh_rc=1
+        fi
+      fi
       if [[ "$refresh_rc" -eq 0 ]] && validate_status_target "$local_status_file" "$expected_status_target" &&
         "$CHECK_CLI" status-import "$local_status_file" </dev/null &&
         validate_status_target "$STATUS_MODEL_FILE" "$expected_status_target"; then
-        # The status artifact is the authoritative reconciliation result.  In
-        # particular, a remote update may legitimately have a non-zero
-        # update exit code while its terminal status was imported correctly.
-        # Do not use post-update-status.rc to decide whether reconciliation
-        # succeeded; sync_remote_last_update() preserves that result below.
-        refresh_rc=0
-        # Read the capture marker for compatibility/diagnostics, but do not
-        # let a non-zero update result turn a successful status import into a
-        # failed reconciliation.
-        remote_node_ssh "$owner_node" \
-          "$owner_host" "$port" \
-          "cat $(printf '%q' "$workspace/post-update-status.rc")" >/dev/null 2>&1 || true
-        remote_node_ssh "$owner_node" \
-          "$owner_host" "$port" \
-          "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || true
+        # A successful status-import command is not enough: STATUS_MODEL_FINISH
+        # may have deliberately retained an active controller reservation
+        # because the worker result lacked matching mutation provenance. Keep
+        # the reference/workspace retryable until package freshness is actually
+        # accepted by the controller.
+        if remote_target_package_refresh_needed "$target"; then
+          refresh_rc=1
+        else
+          refresh_rc=$?
+          if [[ "$refresh_rc" -eq 1 ]]; then
+            # A remote update may legitimately have a non-zero process result
+            # while its status artifact was imported correctly. last_update is
+            # synchronized separately, after this package handback succeeds.
+            refresh_rc=0
+            remote_node_ssh "$owner_node" \
+              "$owner_host" "$port" \
+              "cat $(printf '%q' "$workspace/post-update-status.rc")" >/dev/null 2>&1 || true
+            remote_node_ssh "$owner_node" \
+              "$owner_host" "$port" \
+              "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || true
+          else
+            refresh_rc=1
+          fi
+        fi
       else
         refresh_rc=1
       fi
@@ -569,6 +770,7 @@ remote_state_line() {
   local unit="$1" target="$2" owner_node="$3" owner_host="$4" port="$5" output remote_line
   local remote_state_file="$REMOTE_JOB_STATE_DIR/$unit.state"
   local ref_file registered_at state_payload systemd_payload systemd_query systemd_details line
+  local expected_target
   local remote_target remote_status remote_started remote_type remote_source remote_interactive
   local active_state load_state main_pid result exec_main_code exec_main_status started_epoch age_seconds
   local systemd_active systemd_terminal terminal_exit_code cached_file cached_line cached_status
@@ -582,6 +784,17 @@ remote_state_line() {
   owner_node="$REMOTE_CONTEXT_OWNER_NODE"
   owner_host="$REMOTE_CONTEXT_OWNER_HOST"
   port="$REMOTE_CONTEXT_PORT"
+  expected_target=$(state_value "$ref_file" target 2>/dev/null || printf '')
+  valid_target "$expected_target" || {
+    printf '%s\t%s\tremote_unavailable\t%s\t\t\t%s\n' \
+      "$unit" "$target" "${registered_at:-$(now)}" "$owner_node"
+    return 0
+  }
+  if [[ "$expected_target" == node-* && "${expected_target#node-}" != "$owner_node" ]]; then
+    printf '%s\t%s\tremote_unavailable\t%s\t\t\t%s\n' \
+      "$unit" "$expected_target" "${registered_at:-$(now)}" "$owner_node"
+    return 0
+  fi
   # Read the worker's persisted state and, only while it still says running,
   # ask systemd for the unit result in the same SSH round-trip. This recovers
   # workers stopped outside the updater without adding SSH work to cached
@@ -621,6 +834,27 @@ fi' \
           values["type"], owner, values["source"], values["interactive"],
           (values["state"] == "running" && values["interactive"] == "true" ? "true" : "false")
       }' <<< "$state_payload") || remote_line=""
+    if [[ -n "$remote_line" ]]; then
+      IFS=$'\t' read -r _ remote_target _ <<< "$remote_line"
+      if [[ "$expected_target" == node-* ]]; then
+        # A temporary cluster-host worker stores its local job target as
+        # "host", while the controller reference carries the logical member
+        # identity (node-nodeX). Never let that worker-local label redirect
+        # status import to the controller's own host record.
+        if [[ "$remote_target" != host && "$remote_target" != "$expected_target" ]]; then
+          remote_line=""
+        else
+          remote_line=$(awk -F '\t' -v wanted="$expected_target" 'BEGIN { OFS="\t" } {$2=wanted; print}' <<< "$remote_line")
+        fi
+      elif [[ "$remote_target" != "$expected_target" ]]; then
+        remote_line=""
+      fi
+    fi
+    if [[ -z "$remote_line" ]]; then
+      printf '%s\t%s\tremote_unavailable\t%s\t\t\t%s\n' \
+        "$unit" "$expected_target" "${registered_at:-$(now)}" "$owner_node"
+      return 0
+    fi
     if [[ -n "$remote_line" ]]; then
       IFS=$'\t' read -r _ remote_target remote_status remote_started _ _ _ \
         remote_type _ remote_source remote_interactive _ <<< "$remote_line"
@@ -741,10 +975,16 @@ cached_local_state_line() {
 
 sync_remote_last_update() {
   local target="$1" state="$2" finished="$3" exit_code="$4"
+  local status_target="$target" expected_node=""
   local status_file="${UU_STATUS_MODEL_FILE:-/etc/ultimate-updater/status.json}"
   local status_lock_file="${status_file}.lock" status_lock_fd
   [[ "$state" == completed || "$state" == completed_with_warnings || "$state" == skipped || "$state" == failed || "$state" == interrupted ]] || return 0
-  [[ "$target" =~ ^[0-9]+$ ]] || return 0
+  if [[ "$target" =~ ^node-([A-Za-z0-9][A-Za-z0-9_.-]*)$ ]]; then
+    expected_node="${BASH_REMATCH[1]}"
+    status_target="host:$expected_node"
+  elif [[ ! "$target" =~ ^[0-9]+$ ]]; then
+    return 0
+  fi
   [[ "$exit_code" =~ ^[0-9]+$ ]] || exit_code=1
   exec {status_lock_fd}>"$status_lock_file" || return 1
   if ! flock -x "$status_lock_fd"; then
@@ -752,13 +992,13 @@ sync_remote_last_update() {
     return 1
   fi
   python3 - "$status_file" \
-    "$target" "$state" "$finished" "$exit_code" <<'PY'
+    "$status_target" "$expected_node" "$state" "$finished" "$exit_code" <<'PY'
 import json
 import os
 import sys
 import tempfile
 
-status_file, target_id, job_state, finished, exit_code = sys.argv[1:]
+status_file, target_id, expected_node, job_state, finished, exit_code = sys.argv[1:]
 try:
     with open(status_file, encoding="utf-8") as source:
         payload = json.load(source)
@@ -772,6 +1012,8 @@ if not isinstance(targets, list):
 record = next((item for item in targets
                if isinstance(item, dict) and str(item.get("id")) == target_id), None)
 if record is None:
+    raise SystemExit(0)
+if expected_node and (record.get("type") != "host" or record.get("node") != expected_node):
     raise SystemExit(0)
 
 last_update = record.get("last_update")
@@ -2247,6 +2489,7 @@ list_jobs() {
     cleanup_completed_jobs || true
   fi
   local file unit target state started finished exit_code owner_node owner_host port interactive socket_available socket_path refresh_ref refresh_state cached_file remote_state registered_at
+  local remote_target remote_status remote_started remote_finished remote_exit cached_target
   shopt -s nullglob
   for file in "$JOB_STATE_DIR"/*.state; do
     unit=$(state_value "$file" unit)
@@ -2288,6 +2531,10 @@ list_jobs() {
     owner_host=$(state_value "$file" owner_host)
     port=$(state_value "$file" port)
     [[ -n "$unit" && -n "$target" && -n "$owner_node" && -n "$owner_host" && -n "$port" ]] || continue
+    remote_reconciliation_context_valid "$file" || continue
+    owner_node="$REMOTE_CONTEXT_OWNER_NODE"
+    owner_host="$REMOTE_CONTEXT_OWNER_HOST"
+    port="$REMOTE_CONTEXT_PORT"
     refresh_state=$(state_value "$file" status_refresh 2>/dev/null || printf '')
     if [[ -n "$target_filter" && "$refresh_state" == pending && "$file" != "$newest_pending_file" ]]; then
       # A scoped status read may see stale pending references for the same
@@ -2296,24 +2543,41 @@ list_jobs() {
       continue
     fi
     if [[ "$refresh_state" == "done" ]]; then
-      # A completed handback is already authoritative. Do not reconnect to
-      # the worker merely to rediscover a terminal state; the cached line is
-      # sufficient for normal status/job polling and avoids stale historical
-      # references turning into new SSH work.
+      # Use the controller reference's logical target, not the worker-local
+      # label. A temporary host worker records target=host while the
+      # controller reference is node-nodeX.
       cached_file=$(remote_cache_file "$unit")
       if remote_state=$(remote_cached_state_line "$unit" "$cached_file"); then
-        printf '%s\n' "$remote_state"
+        IFS=$'\t' read -r _ cached_target remote_status remote_started remote_finished remote_exit _ <<< "$remote_state"
+        if [[ "$target" == node-* && "$cached_target" != host && "$cached_target" != "$target" ||
+              "$target" != node-* && "$cached_target" != "$target" ]]; then
+          remote_state=$(printf '%s\t%s\tremote_unavailable\t%s\t\t\t%s' \
+            "$unit" "$target" "$(state_value "$file" registered_at)" "$owner_node")
+          remote_status=remote_unavailable
+        else
+          remote_state=$(awk -F '\t' -v wanted="$target" 'BEGIN { OFS="\t" } {$2=wanted; print}' <<< "$remote_state")
+        fi
       else
-        printf '%s\t%s\tremote_unavailable\t%s\t\t\t%s\n' \
-          "$unit" "$target" "$(state_value "$file" registered_at)" "$owner_node"
+        remote_state=$(printf '%s\t%s\tremote_unavailable\t%s\t\t\t%s' \
+          "$unit" "$target" "$(state_value "$file" registered_at)" "$owner_node")
+        remote_status=remote_unavailable
       fi
+      if [[ "$remote_status" == completed || "$remote_status" == completed_with_warnings ||
+            "$remote_status" == skipped || "$remote_status" == failed || "$remote_status" == interrupted ]]; then
+        refresh_remote_target_status "$unit" "$owner_node" "$target" "$remote_status" "$remote_started"
+        refresh_ref=$(remote_ref_file "$unit")
+        if [[ "$(state_value "$refresh_ref" status_refresh)" == "done" ]]; then
+          sync_remote_last_update "$target" "$remote_status" "$remote_finished" "$remote_exit" || true
+        fi
+      fi
+      printf '%s\n' "$remote_state"
       continue
     fi
     remote_state=$(remote_state_line "$unit" "$target" "$owner_node" "$owner_host" "$port")
     printf '%s\n' "$remote_state"
-    IFS=$'\t' read -r _ remote_target remote_status _ remote_finished remote_exit _ <<< "$remote_state"
+    IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ <<< "$remote_state"
     if [[ "$remote_status" == completed || "$remote_status" == completed_with_warnings || "$remote_status" == skipped || "$remote_status" == failed || "$remote_status" == interrupted ]]; then
-      refresh_remote_target_status "$unit" "$owner_node" "$remote_target"
+      refresh_remote_target_status "$unit" "$owner_node" "$remote_target" "$remote_status" "$remote_started"
     fi
     # Never project the controller's old last_update merely because the
     # remote job reached a terminal process state.  The current worker status
@@ -2394,11 +2658,11 @@ reconcile_remote_job() {
   [[ "$refresh_state" == "done" ]] && return 0
   remote_state=$(remote_state_line "$unit" "$target" "$owner_node" "$owner_host" "$port") || return 1
   printf '%s\n' "$remote_state"
-  local remote_target remote_status remote_finished remote_exit
-  IFS=$'\t' read -r _ remote_target remote_status _ remote_finished remote_exit _ <<< "$remote_state"
+  local remote_target remote_status remote_started remote_finished remote_exit
+  IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ <<< "$remote_state"
   if [[ "$remote_status" == completed || "$remote_status" == completed_with_warnings || "$remote_status" == skipped ||
     "$remote_status" == failed || "$remote_status" == interrupted ]]; then
-    refresh_remote_target_status "$unit" "$owner_node" "$remote_target"
+    refresh_remote_target_status "$unit" "$owner_node" "$remote_target" "$remote_status" "$remote_started"
     refresh_ref=$(remote_ref_file "$unit")
     if [[ "$(state_value "$refresh_ref" status_refresh)" == "done" ]]; then
       sync_remote_last_update "$remote_target" "$remote_status" "$remote_finished" "$remote_exit" || true
@@ -2553,8 +2817,8 @@ case "${1:-}" in
     reconcile_remote_all
     ;;
   record-remote)
-    [[ $# -eq 6 || $# -eq 7 ]] || { usage >&2; exit 2; }
-    write_remote_ref "$2" "$3" "$4" "$5" "$6" "${7:-}"
+    [[ $# -eq 6 || $# -eq 7 || $# -eq 8 ]] || { usage >&2; exit 2; }
+    write_remote_ref "$2" "$3" "$4" "$5" "$6" "${7:-}" "${8:-}"
     record_rc=$?
     [[ "$record_rc" -ne 0 ]] || cleanup_remote_refs || true
     exit "$record_rc"

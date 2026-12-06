@@ -835,6 +835,10 @@ with open(record_file, encoding="utf-8") as records:
             valid_timestamp(existing_record.get("package_data_invalidated_at"))
             if isinstance(existing_record, dict) else None
         )
+        existing_invalidated_at_present = (
+            isinstance(existing_record, dict) and
+            "package_data_invalidated_at" in existing_record
+        )
         existing_generation_present = (
             isinstance(existing_record, dict) and
             "package_mutation_generation" in existing_record
@@ -928,29 +932,62 @@ with open(record_file, encoding="utf-8") as records:
             imported_package_data_invalidated_present and
             imported_package_data_invalidated is False
         )
-        # Controller and remote workers maintain independent generations.  A
-        # matching number is therefore only meaningful for a local check.  A
-        # remote result may clear an existing controller invalidation only
-        # through the exact, validated operation-completion path above.
-        # An invalidation caused by a failed APT count is not a mutation
-        # reservation: the record lost its package observation (no
-        # package_checked_at, see the error handling below) and holds no
-        # operation ID or active mutation, so no worker will ever complete it.
-        # A later valid, inactive result with full provenance may therefore
-        # replace the missing observation. Without this a remotely observed
-        # target stays invalidated until a check runs on its own node.
-        error_invalidation_clear = (
+        fresh_after_invalidation = True
+        if existing_invalidated_at:
+            try:
+                checked_stamp = datetime.fromisoformat(str(package_timestamp).replace("Z", "+00:00"))
+                invalidated_stamp = datetime.fromisoformat(existing_invalidated_at.replace("Z", "+00:00"))
+                fresh_after_invalidation = (
+                    checked_stamp.tzinfo is not None and invalidated_stamp.tzinfo is not None and
+                    checked_stamp.astimezone(timezone.utc) > invalidated_stamp.astimezone(timezone.utc)
+                )
+            except (TypeError, ValueError):
+                fresh_after_invalidation = False
+        elif existing_invalidated_at_present:
+            # A present but malformed invalidation timestamp cannot be used
+            # to establish that this observation came after the invalidation.
+            fresh_after_invalidation = False
+        else:
+            # Older status records may predate package_data_invalidated_at.
+            # In that case the prior package observation is the only safe
+            # freshness floor; without one, an orphan marker stays fail-closed.
+            try:
+                checked_stamp = datetime.fromisoformat(str(package_timestamp).replace("Z", "+00:00"))
+                prior_checked_stamp = datetime.fromisoformat(
+                    str(existing_package_checked_at).replace("Z", "+00:00")
+                )
+                fresh_after_invalidation = (
+                    isinstance(existing_package_checked_at, str) and
+                    checked_stamp.tzinfo is not None and prior_checked_stamp.tzinfo is not None and
+                    checked_stamp.astimezone(timezone.utc) > prior_checked_stamp.astimezone(timezone.utc)
+                )
+            except (TypeError, ValueError):
+                fresh_after_invalidation = False
+        # Controller and remote workers maintain independent generations. A
+        # matching number is therefore only meaningful for a local check.
+        # Remote operation completion is authorized by the exact operation ID
+        # and target identity above. An inactive orphan marker can instead be
+        # repaired by a fresh, fully-provenanced observation after the known
+        # invalidation time (or prior check time for legacy records).
+        # A fresh, fully-provenanced observation may repair an orphaned
+        # invalidation once the controller already knows that no mutation is
+        # active.  Old timestamps and a retained operation ID are historical
+        # metadata; neither means that a mutation is still running.  An active
+        # active or malformed reservation remains fail-closed unless the
+        # exact remote-operation handback above completes it.
+        inactive_invalidation_clear = (
             existing_invalidated and imported_status_metadata and
-            not existing_mutation_active and not existing_operation_id and
-            not (isinstance(existing_package_checked_at, str) and existing_package_checked_at) and
+            existing_mutation_active_present and existing_mutation_active_valid and
+            not existing_mutation_active and
             incoming_started_during_mutation is False and
             imported_package_data_invalidated_present and
-            imported_package_data_invalidated is False
+            imported_package_data_invalidated is False and
+            imported_provenance_valid and package_result_ok and fresh_after_invalidation
         )
         if existing_invalidated:
             invalidation_clear_allowed = (
                 remote_operation_completion if imported_status_metadata else generation_matches
-            ) or error_invalidation_clear
+            ) or inactive_invalidation_clear
         else:
             invalidation_clear_allowed = True
         package_result_safe = (
@@ -976,13 +1013,20 @@ with open(record_file, encoding="utf-8") as records:
             incoming_available = int(updates) if re.fullmatch(r"[0-9]+", updates or "") else None
             record["package_checked_at"] = package_timestamp
             record["package_mutation_generation"] = (
-                existing_generation if remote_operation_completion or error_invalidation_clear else (
+                existing_generation if remote_operation_completion or inactive_invalidation_clear else (
                     incoming_generation if valid_generation(incoming_generation) else existing_generation
                 )
             )
             record["package_mutation_in_progress"] = False
             record["package_data_invalidated"] = False
             record.pop("package_data_invalidated_at", None)
+            if inactive_invalidation_clear:
+                # This operation marker belongs to an orphaned reservation:
+                # the controller explicitly records no active mutation and
+                # the fresh remote observation independently confirms that
+                # the worker is inactive. Do not retain a stale operation ID
+                # that could make the repaired target look reserved again.
+                record.pop("package_mutation_operation_id", None)
             normalized_packages = normalize_packages(
                 imported_packages, incoming_available
             ) if imported_packages_present else None

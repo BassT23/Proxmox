@@ -182,7 +182,12 @@ HOST_NODE='node-b'
 UPDATE_HOST 127.0.0.1
 grep -Fq 'uu-op-fixture' "$WORK_DIR/events"
 grep -Fq 'invalidate|host:node-b|node-b|uu-op-fixture' "$WORK_DIR/events"
-grep -Fq 'complete|host:node-b|node-b|uu-op-fixture' "$WORK_DIR/events"
+# The controller must keep this reservation until the worker's validated
+# status artifact is imported by remote reconciliation.
+if grep -Fq 'complete|host:node-b|node-b|uu-op-fixture' "$WORK_DIR/events"; then
+  echo 'remote host reservation was released before status handback' >&2
+  exit 1
+fi
 
 # Optional host probes also use the canonical node identity while retaining
 # the supplied transport endpoint for remote execution.

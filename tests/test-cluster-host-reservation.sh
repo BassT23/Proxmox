@@ -126,8 +126,9 @@ record = next(item for item in json.load(open(sys.argv[1], encoding="utf-8"))["t
 assert "package_mutation_operation_id" not in record, record
 PY
 
-# Remote node: reserved before the dispatch under the operation handed to the
-# worker, completed afterwards (in_progress false) with the same operation.
+# Remote node: reserve before dispatch under the operation handed to the
+# worker. The controller keeps it active until the validated status artifact
+# is imported by reconciliation.
 run_case remote remote
 python3 - "$WORK_DIR/case-remote" <<'PY'
 import json
@@ -139,7 +140,7 @@ payload = json.load(open(f"{case}/status.json", encoding="utf-8"))
 record = next(item for item in payload["targets"] if item["id"] == "host:other")
 operation = record["package_mutation_operation_id"]
 assert operation.startswith("uu-op-"), record
-assert record["package_mutation_in_progress"] is False, record
+assert record["package_mutation_in_progress"] is True, record
 assert record["package_data_invalidated"] is True, record
 ssh_log = open(f"{case}/ssh.log", encoding="utf-8").read()
 assert re.search(r"UU_PACKAGE_MUTATION_OPERATION_ID=" + re.escape(operation) + r"\b", ssh_log), ssh_log

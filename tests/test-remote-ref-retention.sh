@@ -88,7 +88,13 @@ runner() {
 
 present() { [[ -f "$REFS/$1.ref" ]]; }
 # "! present" never trips set -e, so assert absence through a function.
-absent() { ! present "$1"; }
+absent() {
+  if present "$1"; then
+    printf 'Expected remote reference to be pruned: %s\n' "$1" >&2
+    sed -n '1,12p' "$REFS/$1.ref" >&2
+    return 1
+  fi
+}
 
 make_ref old_done "done" 10 none; old_done=$REF_UNIT
 make_ref new_done "done" 2 none; new_done=$REF_UNIT

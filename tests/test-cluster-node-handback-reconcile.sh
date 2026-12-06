@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC1091,SC2034,SC2317
 # A cluster controller registers the remote node's result (record-remote) and
-# must import it itself, after the node reservation is completed: the import is
-# otherwise started only by the web UI, so a CLI cluster run left the node's
-# record invalidated on the controller.  The import is skipped for the local
-# node and when the hand-off could not be registered.
+# must import it itself while the controller reservation is still active: only
+# the imported result can prove matching operation provenance and finish that
+# reservation. The import is skipped for the local node and when the hand-off
+# could not be registered.
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -109,8 +109,8 @@ run_case() {
     }
 }
 
-# Remote node, hand-off registered: the unit is registered, then imported once,
-# and the node reservation was already completed when the import started.
+# Remote node, hand-off registered: the unit is registered, then imported once
+# while its controller reservation remains active.
 run_case remote remote
 case_dir="$WORK_DIR/case-remote"
 unit=$(awk '$1 == "record-remote" {print $2}' "$case_dir/job-runner.log")
@@ -118,7 +118,7 @@ test -n "$unit"
 test "$(grep -c '^reconcile-remote ' "$case_dir/job-runner.log")" -eq 1
 grep -Fxq "reconcile-remote $unit" "$case_dir/job-runner.log"
 test "$(awk '{print $1}' "$case_dir/job-runner.log" | sed -n '1p;2p' | tr '\n' ' ')" = 'record-remote reconcile-remote '
-grep -Fxq False "$case_dir/reconcile-state"
+grep -Fxq True "$case_dir/reconcile-state"
 grep -Fq 'rc=0 failure=false' "$case_dir/result"
 
 # Local node: nothing is registered or imported.

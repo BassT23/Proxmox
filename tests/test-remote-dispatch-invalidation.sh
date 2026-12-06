@@ -153,7 +153,9 @@ item.update({
     "reachable": True,
     "package_data_invalidated": True,
     "package_mutation_generation": int(generation),
-    "package_mutation_in_progress": False,
+    # These cases exercise an active reservation. A negative/absent operation
+    # result must not release it, even when the imported check looks fresh.
+    "package_mutation_in_progress": True,
     "package_mutation_operation_id": operation_id,
 })
 json.dump(payload, open(path, "w", encoding="utf-8"))
@@ -216,10 +218,109 @@ assert_controller_still_invalidated() {
 import json
 import sys
 item = next(x for x in json.load(open(sys.argv[1], encoding="utf-8"))["targets"] if x["id"] == "200")
-assert item["package_data_invalidated"] is True
-assert item["package_checked_at"] == "2026-10-17T12:00:00Z"
+assert item["package_data_invalidated"] is True, item
+assert item["package_checked_at"] == "2026-10-17T12:00:00Z", item
 PY
 }
+
+# An orphaned marker is recoverable only when the controller explicitly knows
+# no mutation is active and a complete source check is newer than invalidation.
+python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/orphan-fresh.json" <<'PY'
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+
+status_path, result_path = sys.argv[1:]
+payload = json.load(open(status_path, encoding="utf-8"))
+item = next(x for x in payload["targets"] if x["id"] == "200")
+now = datetime.now(timezone.utc)
+item.update({
+    "package_checked_at": (now - timedelta(days=2)).isoformat().replace("+00:00", "Z"),
+    "package_data_invalidated": True,
+    "package_data_invalidated_at": (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+    "package_mutation_in_progress": False,
+    "package_mutation_operation_id": "uu-op-orphaned-20261017T120000",
+})
+json.dump(payload, open(status_path, "w", encoding="utf-8"))
+checked = (now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+json.dump({"targets": [{
+    "id": "200", "type": "vm", "node": "node2", "reachable": True,
+    "updater": "apt", "updates": {"available": 0}, "check_status": "ok",
+    "package_checked_at": checked, "package_data_invalidated": False,
+    "package_mutation_generation": 8, "package_mutation_in_progress": False,
+}]}, open(result_path, "w", encoding="utf-8"))
+PY
+import_remote_fixture "$WORK_DIR/orphan-fresh.json" "$WORK_DIR/orphan-fresh.records"
+python3 - "$STATUS_MODEL_FILE" <<'PY'
+import json
+import sys
+item = next(x for x in json.load(open(sys.argv[1], encoding="utf-8"))["targets"] if x["id"] == "200")
+assert item["package_data_invalidated"] is False, item
+assert item["package_mutation_in_progress"] is False, item
+assert item["package_checked_at"] != "2026-10-17T12:00:00Z", item
+assert item["package_mutation_generation"] == 1
+PY
+
+# Older status schemas may not carry an invalidation timestamp. An explicitly
+# inactive marker can then be cleared only by a complete check newer than the
+# previous package observation.
+python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/orphan-legacy.json" <<'PY'
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+
+status_path, result_path = sys.argv[1:]
+payload = json.load(open(status_path, encoding="utf-8"))
+item = next(x for x in payload["targets"] if x["id"] == "200")
+now = datetime.now(timezone.utc)
+prior = (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+checked = (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+item.update({"package_checked_at": prior, "package_data_invalidated": True,
+             "package_mutation_in_progress": False})
+item.pop("package_data_invalidated_at", None)
+json.dump(payload, open(status_path, "w", encoding="utf-8"))
+json.dump({"targets": [{
+    "id": "200", "type": "vm", "node": "node2", "reachable": True,
+    "updater": "apt", "updates": {"available": 0}, "check_status": "ok",
+    "package_checked_at": checked, "package_data_invalidated": False,
+    "package_mutation_generation": 12, "package_mutation_in_progress": False,
+}]}, open(result_path, "w", encoding="utf-8"))
+PY
+import_remote_fixture "$WORK_DIR/orphan-legacy.json" "$WORK_DIR/orphan-legacy.records"
+python3 - "$STATUS_MODEL_FILE" <<'PY'
+import json
+import sys
+item = next(x for x in json.load(open(sys.argv[1], encoding="utf-8"))["targets"] if x["id"] == "200")
+assert item["package_data_invalidated"] is False, item
+assert item["package_mutation_in_progress"] is False, item
+assert item["package_mutation_generation"] == 1
+PY
+
+# The same inactive marker cannot be cleared by a check that does not strictly
+# follow it (equal timestamps cannot establish ordering).
+python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/orphan-stale.json" <<'PY'
+import json
+import sys
+
+status_path, result_path = sys.argv[1:]
+payload = json.load(open(status_path, encoding="utf-8"))
+item = next(x for x in payload["targets"] if x["id"] == "200")
+item.update({
+    "package_checked_at": "2026-10-17T12:00:00Z",
+    "package_data_invalidated": True,
+    "package_data_invalidated_at": "2026-12-06T12:00:00Z",
+    "package_mutation_in_progress": False,
+})
+json.dump(payload, open(status_path, "w", encoding="utf-8"))
+json.dump({"targets": [{
+    "id": "200", "type": "vm", "node": "node2", "reachable": True,
+    "updater": "apt", "updates": {"available": 0}, "check_status": "ok",
+    "package_checked_at": "2026-12-06T12:00:00Z", "package_data_invalidated": False,
+    "package_mutation_generation": 8, "package_mutation_in_progress": False,
+}]}, open(result_path, "w", encoding="utf-8"))
+PY
+import_remote_fixture "$WORK_DIR/orphan-stale.json" "$WORK_DIR/orphan-stale.records"
+assert_controller_still_invalidated
 
 reset_controller_reservation uu-op-controller-20261017T123000 1
 cat > "$WORK_DIR/remote-missing-operation.json" <<'JSON'

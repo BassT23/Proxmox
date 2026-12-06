@@ -6,7 +6,7 @@ WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 # shellcheck disable=SC2016 # literal shell fragments are assertion targets.
-grep -Fq 'refresh_remote_target_status "$unit" "$owner_node" "$remote_target"' "$ROOT_DIR/job-runner.sh"
+grep -Fq 'refresh_remote_target_status "$unit" "$owner_node" "$remote_target" "$remote_status" "$remote_started"' "$ROOT_DIR/job-runner.sh"
 # shellcheck disable=SC2016 # literal shell fragments are assertion targets.
 grep -Fq '"$CHECK_CLI" check-node "$owner_node"' "$ROOT_DIR/job-runner.sh"
 grep -Fq 'status_refresh=pending' "$ROOT_DIR/job-runner.sh"

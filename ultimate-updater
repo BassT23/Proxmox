@@ -1178,7 +1178,7 @@ remote_update_job() {
   printf '%s\n' "$output"
   job_unit=$(printf '%s\n' "$output" | sed -n 's/^Job:[[:space:]]*//p' | head -n 1)
   if [[ ! "$job_unit" =~ ^ultimate-updater-update-[A-Za-z0-9_.-]+$ ]] ||
-    ! "$JOB_RUNNER" record-remote "$job_unit" "$target" "$node" "$host" "$port" "$remote_update_dir"; then
+    ! "$JOB_RUNNER" record-remote "$job_unit" "$target" "$node" "$host" "$port" "$remote_update_dir" "$operation_id"; then
     printf 'Remote job started but could not be referenced locally.\n' >&2
     return 7
   fi

@@ -54,19 +54,22 @@ test "$(field clears package_mutation_generation)" = 0
 test "$(field clears normal_updates)" = 0
 test "$(field clears package_data_invalidated_at)" = null
 
-# 2. A flag that is not an error flag keeps the strict rules. A reservation
-#    leaves package_checked_at in place and a result from another generation
-#    must not clear it.
+# 2. An active reservation leaves package_checked_at in place, and a result
+#    from another generation must not clear it.
 RESERVED=${ERROR_FLAGGED/\"normal_updates\":null/\"normal_updates\":3}
+RESERVED=${RESERVED/\"package_mutation_in_progress\":false/\"package_mutation_in_progress\":true}
 RESERVED=${RESERVED/\"package_data_invalidated\":true/\"package_checked_at\":\"2026-11-30T10:00:00.000000Z\",\"package_data_invalidated\":true}
 import_case reserved "$RESERVED" "$(remote ',"package_data_invalidated":false')"
 test "$(field reserved package_data_invalidated)" = true
 test "$(field reserved normal_updates)" = 3
 
-# 3. An operation ID on the flagged record means a reservation is pending.
+# 3. A retained operation ID does not make an explicitly inactive marker
+#    active again. A fresh validated observation may repair this orphan.
 OPERATION=${ERROR_FLAGGED/\"package_mutation_in_progress\":false/\"package_mutation_in_progress\":false,\"package_mutation_operation_id\":\"uu-op-20261130T000000000000000-1-1\"}
 import_case operation "$OPERATION" "$(remote ',"package_data_invalidated":false')"
-test "$(field operation package_data_invalidated)" = true
+test "$(field operation package_data_invalidated)" = false
+test "$(field operation package_mutation_in_progress)" = false
+test "$(field operation package_mutation_operation_id)" = null
 
 # 4. An active mutation on the flagged record keeps it.
 ACTIVE=${ERROR_FLAGGED/\"package_mutation_in_progress\":false/\"package_mutation_in_progress\":true}

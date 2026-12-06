@@ -11,7 +11,7 @@ totem {
   version: 2
 }
 node {
-  name: test-node3
+  name: node3
   ring0_addr: 127.0.0.3
 }
 EOF
@@ -100,7 +100,7 @@ make_remote_job() {
 schema_version=1
 unit=$unit
 target=node-node3
-owner_node=test-node3
+owner_node=node3
 owner_host=127.0.0.3
 port=22
 registered_at=2026-12-05T15:40:55Z
@@ -124,7 +124,7 @@ EOF
 
 stopped_unit=ultimate-updater-update-host-20261205-154055-034389016-3727462
 make_remote_job "$stopped_unit" running
-printf '%s\t%s\trunning\t2026-12-05T15:40:55Z\t\t\tupdate\ttest-node3\twebui\tfalse\tfalse\n' \
+printf '%s\t%s\trunning\t2026-12-05T15:40:55Z\t\t\tupdate\tnode3\twebui\tfalse\tfalse\n' \
   "$stopped_unit" node-node3 > "$UU_JOB_STATE_DIR/remote/$stopped_unit.cache"
 "$ROOT_DIR/job-runner.sh" list --cached > "$WORK_DIR/before-reconcile"
 grep -Fq "$stopped_unit"$'\tnode-node3\trunning\t' "$WORK_DIR/before-reconcile"
@@ -154,7 +154,7 @@ make_remote_job "$active_unit" running
 make_remote_job "$failed_pid_unit" running
 make_remote_job "$query_error_unit" running
 make_remote_job "$query_error_cached_unit" running
-printf '%s\t%s\tinterrupted\t2026-12-05T15:40:55Z\t2026-12-05T15:41:00Z\t143\tupdate\ttest-node3\twebui\tfalse\tfalse\n' \
+printf '%s\t%s\tinterrupted\t2026-12-05T15:40:55Z\t2026-12-05T15:41:00Z\t143\tupdate\tnode3\twebui\tfalse\tfalse\n' \
   "$query_error_cached_unit" node-node3 > "$UU_JOB_STATE_DIR/remote/$query_error_cached_unit.cache"
 "$ROOT_DIR/job-runner.sh" show "$active_unit" > "$WORK_DIR/active-show"
 grep -Fq "$active_unit"$'\tnode-node3\trunning\t' "$WORK_DIR/active-show"

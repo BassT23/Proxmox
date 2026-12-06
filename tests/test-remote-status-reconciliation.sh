@@ -89,7 +89,7 @@ EOF
     printf 'started_at=2026-10-11T09:11:52Z\nfinished_at=2026-10-11T09:13:44Z\n'
     printf 'exit_code=%s\ntype=update\nmessage=test\nsource=\nguest_job_id=\ninteractive=false\n' "$exit_code"
   } > "$WORK_DIR/jobs/remote/$unit.state"
-  printf '{"schema_version":1,"targets":[{"id":"986","last_update":{"status":"%s","timestamp":"2026-10-11T09:13:44Z","exit_code":%s},"reachable":true,"updates":{"available":0},"reboot_required":false}]}\n' "$status" "${exit_code:-0}" > "$workspace/status.json"
+  printf '{"schema_version":1,"targets":[{"id":"986","last_update":{"status":"%s","timestamp":"2026-10-11T09:13:44Z","exit_code":%s},"reachable":true,"updates":{"available":0},"reboot_required":false,"package_checked_at":"2026-10-11T09:13:44Z","package_data_invalidated":false,"package_mutation_in_progress":false}]}\n' "$status" "${exit_code:-0}" > "$workspace/status.json"
 }
 
 make_remote_job ultimate-updater-update-986-reconcile completed 0 success

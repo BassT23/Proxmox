@@ -4,6 +4,9 @@ Changelog:
 **Unreleased**
 
 Added:
+- Cluster host-update handback now imports the completed member's validated
+  package status, finishes its matching mutation reservation, and records the
+  remote host job result against the canonical node identity.
 - `WEB_UI_ENABLED=false` in `web-ui.conf` (default `true`, no change for
   existing installs) keeps the installer from enabling, starting or restarting
   the Web UI service, and the initial system inventory is skipped without
