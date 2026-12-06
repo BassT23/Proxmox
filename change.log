@@ -9,6 +9,10 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Individual remote node checks now validate the returned host identity and
+  carry the controller snapshot into package-status reconciliation. Remote
+  check and finalization failures remain visible to the caller instead of
+  being hidden when a status artifact exists.
 - Deferred remote status finalization now derives host-check and completed
   operation context from persisted child-process records, so validated
   quiescence proofs are not skipped across the Bash process boundary.

@@ -410,6 +410,8 @@ status_import() {
   # shellcheck disable=SC2034 # consumed by sourced status-model functions.
   STATUS_MODEL_RECORD_FILE="${UU_STATUS_IMPORT_RECORD_FILE:-$LOCAL_FILES/.status-import.$$}"
   STATUS_MODEL_INIT || return 1
+  # This is an administrative artifact import, not a contemporaneous
+  # cluster-check observation; it must not receive a controller check snapshot.
   STATUS_MODEL_IMPORT_FILE "$1" || { STATUS_MODEL_CLEANUP 2>/dev/null || true; return 1; }
   STATUS_MODEL_PARTIAL=true STATUS_MODEL_FINISH
   local result=$?
@@ -681,6 +683,7 @@ PY
 remote_node_check_via_cluster_transport() {
   local node="$1" host="${REMOTE_NODE_HOST:-$2}" port="${REMOTE_NODE_PORT:-$(configured_ssh_port)}"
   local user="${REMOTE_NODE_USER:-root}" local_file remote_check_dir remote_command
+  local remote_rc=0 finish_rc=0
   local remote_api_action="${UU_API_ACTION:-}" remote_expected_kind="${UU_API_EXPECTED_TARGET_KIND:-}"
   local remote_expected_node="${UU_API_EXPECTED_TARGET_NODE:-}"
   local remote_config remote_tag_filter remote_cluster_target remote_runtime remote_status_model
@@ -872,42 +875,63 @@ remote_node_check_via_cluster_transport() {
         return 1
       }
   fi
-  printf -v remote_command 'LOCAL_FILES=%q CONFIG_FILE=%q TAG_FILTER_FILE=%q CLUSTER_TARGET_FILE=%q TARGET_RUNTIME_FILE=%q STATUS_MODEL_NODE=%q STATUS_MODEL_SCRIPT=%q STATUS_MODEL_FILE=%q STATUS_MODEL_RECORD_FILE=%q UU_TARGET_SELECTION_FILE=%q UU_API_ACTION=%q UU_API_EXPECTED_TARGET_KIND=%q UU_API_EXPECTED_TARGET_NODE=%q INTERNAL_SSH_FILE=%q INTERNAL_SSH_CONFIG_FILE=%q UU_DEFER_NOTIFICATION=true UU_REMOTE_DEFER_STATUS_FINISH=true UU_CHECK_SCOPE=host STATUS_MODEL_PARTIAL=true bash -s -- node-host >/dev/null 2>&1; remote_rc=$?; finish_rc=0; if [[ -f %q ]]; then STATUS_MODEL_NODE=%q; STATUS_MODEL_FILE=%q; STATUS_MODEL_RECORD_FILE=%q; . %q; STATUS_MODEL_FINISH >/dev/null 2>&1 || finish_rc=$?; fi; if [[ ! -s %q ]]; then printf "Remote node status was not produced for %%s.\n" %q >&2; rm -rf -- %q; exit 86; fi; cat %q; rm -rf -- %q; exit 0' \
+  printf -v remote_command 'LOCAL_FILES=%q CONFIG_FILE=%q TAG_FILTER_FILE=%q CLUSTER_TARGET_FILE=%q TARGET_RUNTIME_FILE=%q STATUS_MODEL_NODE=%q STATUS_MODEL_SCRIPT=%q STATUS_MODEL_FILE=%q STATUS_MODEL_RECORD_FILE=%q UU_TARGET_SELECTION_FILE=%q UU_API_ACTION=%q UU_API_EXPECTED_TARGET_KIND=%q UU_API_EXPECTED_TARGET_NODE=%q INTERNAL_SSH_FILE=%q INTERNAL_SSH_CONFIG_FILE=%q UU_DEFER_NOTIFICATION=true UU_REMOTE_DEFER_STATUS_FINISH=true UU_CHECK_SCOPE=host STATUS_MODEL_PARTIAL=true bash -s -- node-host >/dev/null 2>&1; remote_rc=$?; finish_rc=0; if [[ -f %q ]]; then STATUS_MODEL_NODE=%q; STATUS_MODEL_FILE=%q; STATUS_MODEL_RECORD_FILE=%q; . %q; STATUS_MODEL_FINISH >/dev/null 2>&1 || finish_rc=$?; else finish_rc=88; fi; if [[ ! -s %q ]]; then printf "REMOTE_NODE_CHECK_RESULT child_rc=%%s finish_rc=%%s artifact=missing\\n" "$remote_rc" "$finish_rc" >&2; printf "Remote node status was not produced for %%s.\\n" %q >&2; rm -rf -- %q; exit 86; fi; printf "REMOTE_NODE_CHECK_RESULT child_rc=%%s finish_rc=%%s artifact=present\\n" "$remote_rc" "$finish_rc" >&2; cat %q; rm -rf -- %q; if [[ "$finish_rc" -ne 0 ]]; then exit "$finish_rc"; fi; exit "$remote_rc"' \
     "$remote_check_dir" "$remote_config" "$remote_tag_filter" "$remote_cluster_target" \
     "$remote_runtime" "$node" "$remote_status_model" "$remote_status_file" "$remote_status_file.records" \
     "$remote_check_dir/target-selection.json" "$remote_api_action" "$remote_expected_kind" "$remote_expected_node" "$remote_internal_ssh" "$remote_internal_conf" "$remote_status_model" "$node" "$remote_status_file" \
     "$remote_status_file.records" "$remote_status_model" "$remote_status_file" "$node" \
     "$remote_check_dir" "$remote_status_file" "$remote_check_dir"
-  if ! timeout "${UU_CHECK_REMOTE_NODE_TIMEOUT:-300}" ssh "${ssh_args[@]}" -p "$port" "$user@$host" \
+  if timeout "${UU_CHECK_REMOTE_NODE_TIMEOUT:-300}" ssh "${ssh_args[@]}" -p "$port" "$user@$host" \
     "$remote_command" < "$CHECK_SCRIPT" > "$local_file"; then
+    remote_rc=0
+  else
+    remote_rc=$?
+  fi
+  if [[ ! -s "$local_file" ]]; then
     timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh "${ssh_args[@]}" -p "$port" "$user@$host" \
       "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
     STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_CHECK_FAILED "Remote check failed for $node" "$node" "$node"
     STATUS_MODEL_FINISH >/dev/null 2>&1 || true
     rm -f -- "$local_file"
-    printf 'Remote check failed for %s.\n' "$node" >&2
-    return 1
-  fi
-  if [[ ! -s "$local_file" ]]; then
+    if [[ "$remote_rc" -ne 0 ]]; then
+      printf 'Remote check failed for %s (exit %s) without a status artifact.\n' "$node" "$remote_rc" >&2
+      return "$remote_rc"
+    fi
     STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_STATUS_MISSING "Remote node status was not produced for $node" "$node" "$node"
     STATUS_MODEL_FINISH >/dev/null 2>&1 || true
-    rm -f -- "$local_file"
     printf 'Remote node status was not produced for %s.\n' "$node" >&2
+    return 86
+  fi
+  if ! STATUS_MODEL_VALIDATE_HOST_STATUS_FILE "$local_file" "$node"; then
+    STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_STATUS_IDENTITY_REJECTED \
+      "Remote status identity did not match node $node" "$node" "$node"
+    STATUS_MODEL_FINISH >/dev/null 2>&1 || true
+    rm -f -- "$local_file"
     return 1
   fi
-  if ! STATUS_MODEL_IMPORT_FILE "$local_file" 2>/dev/null; then
+  # This is a contemporaneous, identity-validated cluster host check. Passing
+  # the context attaches the controller snapshot captured by STATUS_MODEL_INIT
+  # so orphaned reservations can only be cleared if that snapshot is unchanged.
+  if ! STATUS_MODEL_IMPORT_FILE "$local_file" cluster-check 2>/dev/null; then
     STATUS_MODEL_RECORD "host:$node" host ssh true "" "" "null" "null" error REMOTE_STATUS_IMPORT_FAILED "Could not import status from node $node" "$node" "$node"
     STATUS_MODEL_FINISH >/dev/null 2>&1 || true
     rm -f -- "$local_file"
     printf 'Could not import status from node %s.\n' "$node" >&2
     return 1
   fi
-  if ! STATUS_MODEL_FINISH; then
+  if STATUS_MODEL_FINISH; then
+    finish_rc=0
+  else
+    finish_rc=$?
     rm -f -- "$local_file"
-    printf 'Could not finalize status for node %s.\n' "$node" >&2
-    return 1
+    printf 'Could not finalize status for node %s (exit %s).\n' "$node" "$finish_rc" >&2
+    return "$finish_rc"
   fi
   rm -f -- "$local_file"
+  if [[ "$remote_rc" -ne 0 ]]; then
+    printf 'Remote node check for %s returned exit %s after its status artifact was imported.\n' "$node" "$remote_rc" >&2
+    return "$remote_rc"
+  fi
 }
 
 remote_node_check() {
@@ -1422,6 +1446,8 @@ PY
     record_remote_target_error "$target" "$kind" "$node" REMOTE_STATUS_IMPORT_FAILED "Remote guest status did not contain target $target" 1
     return 1
   fi
+  # A filtered single-guest handback is not a host cluster check and does not
+  # participate in host mutation-marker reconciliation.
   if ! STATUS_MODEL_IMPORT_FILE "${local_file}.filtered" 2>/dev/null; then
     rm -f -- "$local_file" "${local_file}.filtered"
     record_remote_target_error "$target" "$kind" "$node" REMOTE_STATUS_IMPORT_FAILED "Could not import remote guest status for $target" 1

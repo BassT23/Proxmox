@@ -748,6 +748,58 @@ PY
   return 0
 }
 
+# A cluster node check is expected to return exactly one host record for the
+# canonical node requested by the controller.  Validate that identity before
+# the imported record can participate in reconciliation or status merging.
+STATUS_MODEL_VALIDATE_HOST_STATUS_FILE() {
+  local status_file="$1" expected_node="$2" reason="" safe_node
+  safe_node="$expected_node"
+  if [[ ! "$expected_node" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    safe_node=invalid
+    reason=invalid_expected_node
+  fi
+  if [[ -z "${reason:-}" ]]; then
+    reason=$(python3 - "$status_file" "$expected_node" <<'PY'
+import json
+import sys
+
+path, expected_node = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        payload = json.load(source)
+except FileNotFoundError:
+    print("status_missing")
+    raise SystemExit(0)
+except (OSError, UnicodeError, ValueError, TypeError):
+    print("status_invalid")
+    raise SystemExit(0)
+
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list):
+    print("targets_missing")
+    raise SystemExit(0)
+if len(targets) != 1 or not isinstance(targets[0], dict):
+    print("unexpected_target_count")
+    raise SystemExit(0)
+record = targets[0]
+if record.get("id") != f"host:{expected_node}":
+    print("target_id_mismatch")
+elif record.get("type") != "host":
+    print("target_type_mismatch")
+elif record.get("node") != expected_node:
+    print("target_node_mismatch")
+else:
+    print("none")
+PY
+    ) || reason=validation_failed
+  fi
+  if [[ "$reason" != none ]]; then
+    printf 'REMOTE_STATUS_IDENTITY_REJECTED target=host:%s reason=%s\n' \
+      "$safe_node" "${reason:-validation_failed}" >&2
+    return 1
+  fi
+}
+
 # Read finish-time facts from the persisted record file. Remote checks run in
 # a child Bash and the streamed wrapper calls STATUS_MODEL_FINISH only after
 # that child exits, so shell variables set by STATUS_MODEL_RECORD or
@@ -1009,33 +1061,37 @@ def normalize_packages(value, expected_count=None):
         result.append(normalized)
     return result
 
-def controller_snapshot_matches(snapshot, existing_record, checked_at):
+def controller_snapshot_validation_reason(snapshot, existing_record, checked_at):
     required = {
         "captured_at", "generation", "generation_present", "active", "active_present",
         "operation_id", "operation_present", "invalidated", "invalidated_present",
         "invalidated_at", "invalidated_at_present", "target_id", "target_type", "node",
     }
-    if not isinstance(snapshot, dict) or not required.issubset(snapshot):
-        return False
+    if not isinstance(snapshot, dict):
+        return "missing"
+    if not required.issubset(snapshot):
+        return "incomplete"
     if not isinstance(existing_record, dict):
-        return False
+        return "target_missing"
     target_id = existing_record.get("id")
     node = existing_record.get("node")
     if (snapshot.get("target_id") != target_id or snapshot.get("target_type") != "host"
             or existing_record.get("type") != "host" or not isinstance(node, str) or not node
             or snapshot.get("node") != node or target_id != f"host:{node}"):
-        return False
+        return "identity_mismatch"
     captured_at = valid_timestamp(snapshot.get("captured_at"))
     checked_stamp = valid_timestamp(checked_at)
-    if captured_at is None or checked_stamp is None:
-        return False
+    if captured_at is None:
+        return "capture_timestamp_invalid"
+    if checked_stamp is None:
+        return "check_timestamp_invalid"
     try:
         captured_dt = datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
         checked_dt = datetime.fromisoformat(checked_stamp.replace("Z", "+00:00"))
     except (TypeError, ValueError):
-        return False
+        return "timestamp_invalid"
     if checked_dt.astimezone(timezone.utc) <= captured_dt.astimezone(timezone.utc):
-        return False
+        return "check_not_after_snapshot"
 
     # A reservation is written before the worker/unit is dispatched. Give
     # that start path a bounded grace period, even when systemd has not yet
@@ -1046,12 +1102,12 @@ def controller_snapshot_matches(snapshot, existing_record, checked_at):
     if snapshot.get("invalidated_at_present") is True:
         reservation_stamp = valid_timestamp(reservation_value)
         if reservation_stamp is None:
-            return False
+            return "invalidation_timestamp_invalid"
     else:
         operation = snapshot.get("operation_id")
         match = re.fullmatch(r"uu-op-(\d{8}T\d{15})-[0-9]+-[0-9]+", operation or "")
         if not match:
-            return False
+            return "reservation_identity_invalid"
         try:
             second = datetime.strptime(match.group(1)[:15], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
             reservation_stamp = (
@@ -1059,14 +1115,14 @@ def controller_snapshot_matches(snapshot, existing_record, checked_at):
                 .isoformat(timespec="microseconds").replace("+00:00", "Z")
             )
         except (TypeError, ValueError):
-            return False
+            return "reservation_identity_invalid"
     try:
         reservation_dt = datetime.fromisoformat(reservation_stamp.replace("Z", "+00:00"))
     except (AttributeError, TypeError, ValueError):
-        return False
+        return "reservation_timestamp_invalid"
     if (reservation_dt.tzinfo is None or
             (captured_dt.astimezone(timezone.utc) - reservation_dt.astimezone(timezone.utc)).total_seconds() < 60):
-        return False
+        return "reservation_grace_active"
 
     comparisons = (
         ("generation", "generation_present", "package_mutation_generation", 0),
@@ -1078,22 +1134,22 @@ def controller_snapshot_matches(snapshot, existing_record, checked_at):
     for snapshot_value, snapshot_presence, record_key, default in comparisons:
         present = snapshot.get(snapshot_presence)
         if type(present) is not bool:
-            return False
+            return "snapshot_presence_invalid"
         record_present = record_key in existing_record
         if present != record_present:
-            return False
+            return "snapshot_state_changed"
         value = existing_record.get(record_key, default)
         if present and value != snapshot.get(snapshot_value):
-            return False
+            return "snapshot_state_changed"
     if snapshot["generation_present"] and not valid_generation(snapshot["generation"]):
-        return False
+        return "snapshot_generation_invalid"
     if snapshot["active_present"] and type(snapshot["active"]) is not bool:
-        return False
+        return "snapshot_mutation_state_invalid"
     if snapshot["invalidated_present"] and type(snapshot["invalidated"]) is not bool:
-        return False
+        return "snapshot_invalidation_state_invalid"
     if snapshot["operation_present"] and not valid_operation_id(snapshot["operation_id"]):
-        return False
-    return True
+        return "snapshot_operation_id_invalid"
+    return "none"
 
 with open(record_file, encoding="utf-8") as records:
     for line in records:
@@ -1435,9 +1491,10 @@ with open(record_file, encoding="utf-8") as records:
             controller_check_snapshot if imported_status_metadata else
             controller_check_snapshots.get(target_id)
         )
-        controller_snapshot_unchanged = controller_snapshot_matches(
+        controller_snapshot_reason = controller_snapshot_validation_reason(
             controller_snapshot, existing_record, package_timestamp
         )
+        controller_snapshot_unchanged = controller_snapshot_reason == "none"
         if imported_status_metadata:
             package_quiescence_proven = (
                 imported_package_mutation_quiescent_present and
@@ -1557,6 +1614,59 @@ with open(record_file, encoding="utf-8") as records:
             imported_provenance_valid and
             invalidation_clear_allowed
         )
+        if target_type == "host" and (existing_invalidated or imported_status_metadata and package_result_ok):
+            if not existing_invalidated:
+                reconciliation = "not_required"
+                reconciliation_reason = "none"
+                reconciliation_path = "none"
+            elif package_result_safe:
+                reconciliation = "cleared"
+                reconciliation_reason = "none"
+                if remote_operation_completion:
+                    reconciliation_path = "operation_id_completion"
+                elif inactive_invalidation_clear:
+                    reconciliation_path = "inactive_marker_quiescence"
+                elif quiescent_invalidation_clear:
+                    reconciliation_path = "quiescent_snapshot"
+                elif generation_matches:
+                    reconciliation_path = "local_generation"
+                else:
+                    reconciliation_path = "validated_result"
+            else:
+                reconciliation = "preserved"
+                reconciliation_path = "blocked"
+                if not imported_status_metadata:
+                    reconciliation_reason = "import_context_missing"
+                elif not package_result_ok:
+                    reconciliation_reason = "package_result_invalid"
+                elif not package_quiescence_proven:
+                    reconciliation_reason = "remote_quiescence_unproven"
+                elif incoming_started_during_mutation is not False:
+                    reconciliation_reason = "check_mutation_state_unproven"
+                elif not imported_provenance_valid:
+                    reconciliation_reason = "remote_provenance_invalid"
+                elif not fresh_after_invalidation:
+                    reconciliation_reason = "observation_not_newer_than_invalidation"
+                elif not controller_snapshot_unchanged:
+                    reconciliation_reason = controller_snapshot_reason
+                elif not invalidation_clear_allowed:
+                    reconciliation_reason = "invalidation_not_reconciled"
+                elif existing_mutation_active:
+                    reconciliation_reason = "mutation_still_reserved"
+                else:
+                    reconciliation_reason = "safety_gate_rejected"
+            package_count_for_log = updates if re.fullmatch(r"[0-9]+", updates or "") else "unknown"
+            safe_target_id = target_id if re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", target_id or "") else "invalid"
+            print(
+                "PACKAGE_STATUS_RECONCILIATION "
+                f"target={safe_target_id} "
+                f"controller_snapshot_unchanged={str(controller_snapshot_unchanged).lower()} "
+                f"snapshot_reason={controller_snapshot_reason} "
+                f"remote_quiescence={'proven' if package_quiescence_proven else 'unproven'} "
+                f"fresh_package_count={package_count_for_log} "
+                f"invalidation={reconciliation} path={reconciliation_path} reason={reconciliation_reason}",
+                file=sys.stderr,
+            )
         if package_result_ok and not package_result_safe and isinstance(existing_record, dict):
             # A result from before/during a mutation is an observation, not a
             # new package state. Preserve the previous package provenance.
