@@ -121,9 +121,10 @@ Improved:
   explicitly.
 
 Fixed:
-- The WebUI's cached job list now reconciles local systemd units, so externally
-  stopped jobs become terminal `interrupted` entries with the systemd result
-  and exit status instead of remaining `Running` indefinitely.
+- Pending remote job states are reconciled against the owning node's systemd
+  unit, so externally stopped workers become terminal `interrupted` entries
+  instead of remaining `Running` indefinitely. Cached WebUI polls continue to
+  use controller-side state and do not initiate SSH connections.
 - Remote host-update workers, whether streamed directly or started from a
   staged UI/API systemd job, no longer check for or install the Ultimate
   Updater itself; the host package-update path remains unchanged.

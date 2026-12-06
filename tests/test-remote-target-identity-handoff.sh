@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 REMOTE_STATUS="$WORK_DIR/remote-status.json"
-REMOTE_STATE="$WORK_DIR/remote.state"
+REMOTE_STATE="$WORK_DIR/jobs/remote/ultimate-updater-update-928-identity.state"
 IMPORT_LOG="$WORK_DIR/import.log"
 IMPORT_COPY="$WORK_DIR/imported.json"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
@@ -66,7 +66,7 @@ cat > "$WORK_DIR/bin/ssh" <<'EOF'
 set -euo pipefail
 command=${!#}
 case "$command" in
-  *'.state'*) cat "$REMOTE_STATE" ;;
+  *'.state'*) UU_FAKE_REMOTE=true bash -c "$command" ;;
   *'status.json'*) cat "$REMOTE_STATUS" ;;
   *'post-update-status.rc'*) printf '0\n' ;;
   *'rm -rf'*) : ;;

@@ -64,6 +64,7 @@ shell_tests=(
   tests/test-post-update-refresh.sh
   tests/test-target-scoped-status-refresh.sh
   tests/test-remote-status-reconciliation.sh
+  tests/test-remote-stopped-job.sh
   tests/test-job-list-cache.sh
   tests/test-global-remote-vm-ssh-staging.sh
   tests/test-apt-check-refresh.sh

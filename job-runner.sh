@@ -568,7 +568,10 @@ show_job() {
 remote_state_line() {
   local unit="$1" target="$2" owner_node="$3" owner_host="$4" port="$5" output remote_line
   local remote_state_file="$REMOTE_JOB_STATE_DIR/$unit.state"
-  local ref_file registered_at
+  local ref_file registered_at state_payload systemd_payload systemd_query systemd_details line
+  local remote_target remote_status remote_started remote_type remote_source remote_interactive
+  local active_state load_state main_pid result exec_main_code exec_main_status started_epoch age_seconds
+  local systemd_active systemd_terminal terminal_exit_code cached_file cached_line cached_status
   ref_file=$(remote_ref_file "$unit")
   registered_at=$(state_value "$ref_file" registered_at)
   if ! remote_reconciliation_context_valid "$ref_file"; then
@@ -579,20 +582,120 @@ remote_state_line() {
   owner_node="$REMOTE_CONTEXT_OWNER_NODE"
   owner_host="$REMOTE_CONTEXT_OWNER_HOST"
   port="$REMOTE_CONTEXT_PORT"
-  printf -v remote_command 'if [[ -f %q ]]; then cat %q; else exit 1; fi' \
-    "$remote_state_file" "$remote_state_file"
+  # Read the worker's persisted state and, only while it still says running,
+  # ask systemd for the unit result in the same SSH round-trip. This recovers
+  # workers stopped outside the updater without adding SSH work to cached
+  # WebUI polls. A missing/failed systemd query leaves the worker state intact.
+  printf -v remote_command 'if [[ -f %q ]]; then
+  cat %q || exit $?
+  printf "\\n__UU_SYSTEMD_STATUS__\\n"
+  if grep -Fqx "state=running" %q; then
+    if systemd_details=$(systemctl show %q -p ActiveState -p LoadState -p SubState -p MainPID -p Result -p ExecMainCode -p ExecMainStatus 2>/dev/null); then
+      printf "query=ok\\n%%s\\n" "$systemd_details"
+    else
+      printf "query=failed\\n"
+    fi
+  else
+    printf "query=not-needed\\n"
+  fi
+else
+  exit 1
+fi' \
+    "$remote_state_file" "$remote_state_file" "$remote_state_file" "$unit"
   if output=$(remote_node_ssh "$owner_node" "$owner_host" "$port" \
       "$remote_command" 2>/dev/null); then
-    remote_line=$(awk -F= -v owner="$owner_node" '
+    local delimiter=$'\n__UU_SYSTEMD_STATUS__\n'
+    if [[ "$output" == *"$delimiter"* ]]; then
+      state_payload=${output%%"$delimiter"*}
+      systemd_payload=${output#*"$delimiter"}
+    else
+      state_payload=""
+      systemd_payload=""
+    fi
+    remote_line=$(awk -F= -v owner="$owner_node" -v expected_unit="$unit" '
       { values[$1]=$0; sub(/^[^=]*=/, "", values[$1]) }
       END {
-        if (values["unit"] == "") exit 1
+        if (values["unit"] != expected_unit || values["target"] == "" || values["state"] == "") exit 1
         printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", values["unit"], values["target"],
           values["state"], values["started_at"], values["finished_at"], values["exit_code"],
           values["type"], owner, values["source"], values["interactive"],
           (values["state"] == "running" && values["interactive"] == "true" ? "true" : "false")
-      }' <<< "$output") || remote_line=""
+      }' <<< "$state_payload") || remote_line=""
     if [[ -n "$remote_line" ]]; then
+      IFS=$'\t' read -r _ remote_target remote_status remote_started _ _ _ \
+        remote_type _ remote_source remote_interactive _ <<< "$remote_line"
+      systemd_query=${systemd_payload%%$'\n'*}
+      systemd_details=${systemd_payload#*$'\n'}
+      if [[ "$remote_status" == running && "$systemd_query" == query=ok ]]; then
+        active_state=""
+        load_state=""
+        main_pid=""
+        result=""
+        exec_main_code=""
+        exec_main_status=""
+        while IFS= read -r line; do
+          case "$line" in
+            ActiveState=*) active_state=${line#ActiveState=} ;;
+            LoadState=*) load_state=${line#LoadState=} ;;
+            MainPID=*) main_pid=${line#MainPID=} ;;
+            Result=*) result=${line#Result=} ;;
+            ExecMainCode=*) exec_main_code=${line#ExecMainCode=} ;;
+            ExecMainStatus=*) exec_main_status=${line#ExecMainStatus=} ;;
+          esac
+        done <<< "$systemd_details"
+        systemd_active=false
+        case "$active_state" in
+          active|activating|deactivating) systemd_active=true ;;
+        esac
+        systemd_terminal=false
+        case "$active_state" in
+          failed|inactive|dead) systemd_terminal=true ;;
+          *)
+            [[ -n "$load_state" && "$load_state" != loaded ]] && systemd_terminal=true
+            ;;
+        esac
+        if [[ "$systemd_terminal" == true && "$main_pid" == 0 ]]; then
+          started_epoch=$(date -u -d "$remote_started" +%s 2>/dev/null || true)
+          age_seconds=0
+          [[ "$started_epoch" =~ ^[0-9]+$ ]] && age_seconds=$(( $(date -u +%s) - started_epoch ))
+          if (( age_seconds < 30 )); then
+            systemd_terminal=false
+          fi
+        else
+          systemd_terminal=false
+        fi
+        if [[ "$systemd_terminal" == true ]]; then
+          terminal_exit_code=1
+          if [[ "$result" == signal && "$exec_main_code" =~ ^(killed|dumped)$ &&
+            "$exec_main_status" =~ ^[0-9]{1,3}$ ]] &&
+            (( 10#$exec_main_status >= 1 && 10#$exec_main_status <= 127 )); then
+            terminal_exit_code=$((128 + 10#$exec_main_status))
+          elif [[ "$result" == exit-code && "$exec_main_code" == exited &&
+            "$exec_main_status" =~ ^[0-9]{1,3}$ ]] &&
+            (( 10#$exec_main_status <= 255 )); then
+            terminal_exit_code=$((10#$exec_main_status))
+            (( terminal_exit_code != 0 )) || terminal_exit_code=1
+          fi
+          remote_line=$(printf '%s\t%s\tinterrupted\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tfalse' \
+            "$unit" "$remote_target" "$remote_started" "$(now)" "$terminal_exit_code" \
+            "${remote_type:-update}" "$owner_node" "$remote_source" "$remote_interactive")
+        fi
+      fi
+      # Once systemd has confirmed a terminal state, a later incomplete query
+      # must not resurrect the stale worker-side running marker in the cache.
+      # A positively active unit remains authoritative and can still be shown
+      # as running.
+      if [[ "$remote_status" == running && "${systemd_active:-false}" != true ]]; then
+        cached_file=$(remote_cache_file "$unit")
+        if cached_line=$(remote_cached_state_line "$unit" "$cached_file"); then
+          IFS=$'\t' read -r _ _ cached_status _ <<< "$cached_line"
+          case "$cached_status" in
+            completed|completed_with_warnings|skipped|failed|interrupted|cancelled)
+              remote_line=$cached_line
+              ;;
+          esac
+        fi
+      fi
       cache_remote_state_line "$unit" "$remote_line" || true
       printf '%s\n' "$remote_line"
       return 0

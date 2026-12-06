@@ -43,6 +43,21 @@ printf '%s\n' "${!#}" >> "$SSH_LOG"
 bash -c "${!#}"
 EOF
 chmod 755 "$WORK_DIR/bin/ssh"
+cat > "$WORK_DIR/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${1:-}" == show && "${2:-}" == ultimate-updater-update-986-running ]] || exit 1
+cat <<'DETAILS'
+ActiveState=active
+LoadState=loaded
+SubState=running
+MainPID=321
+Result=success
+ExecMainCode=unknown
+ExecMainStatus=0
+DETAILS
+EOF
+chmod 755 "$WORK_DIR/bin/systemctl"
 export PATH="$WORK_DIR/bin:$PATH"
 export SSH_LOG="$WORK_DIR/ssh.log"
 
