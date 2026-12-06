@@ -890,6 +890,10 @@ target_running() {
 
 running_job_conflict() {
   local requested="$1" file target state
+  # A persisted running marker is only a conflict while its systemd unit is
+  # active or its state cannot be verified. Reuse the normal reconciliation
+  # path so an externally stopped unit can become terminal before dispatch.
+  refresh_running_jobs || true
   shopt -s nullglob
   for file in "$JOB_STATE_DIR"/*.state; do
     target=$(state_value "$file" target)
@@ -2132,6 +2136,7 @@ recover_job() {
 refresh_running_jobs() {
   local file unit target state active_state load_state sub_state result main_pid exec_main_code exec_main_status
   local started age_seconds type source show_rc systemd_details terminal_exit_code terminal_message
+  local systemd_complete
   command -v systemctl >/dev/null 2>&1 || return 0
   shopt -s nullglob
   for file in "$JOB_STATE_DIR"/*.state; do
@@ -2164,10 +2169,17 @@ refresh_running_jobs() {
           ExecMainStatus=*) exec_main_status=${line#ExecMainStatus=} ;;
         esac
       done <<< "$systemd_details"
+      systemd_complete=false
+      if (( show_rc == 0 )) && [[ -n "$active_state" && -n "$load_state" && -n "$sub_state" &&
+        "$main_pid" =~ ^[0-9]+$ && -n "$result" && -n "$exec_main_code" &&
+        "$exec_main_status" =~ ^[0-9]+$ ]]; then
+        systemd_complete=true
+      fi
+      [[ "$systemd_complete" == true ]] || continue
       case "$active_state" in
         active|activating|deactivating) ;;
         failed|inactive|dead)
-          if (( show_rc == 0 )) && [[ -n "$load_state" ]]; then
+          if [[ "$main_pid" == 0 ]]; then
             started=$(state_value "$file" started_at)
             age_seconds=$(( $(date -u +%s) - $(date -u -d "$started" +%s 2>/dev/null || date -u +%s) ))
             if (( age_seconds >= 30 )); then
@@ -2200,7 +2212,7 @@ refresh_running_jobs() {
           fi
           ;;
         *)
-          if (( show_rc == 0 )) && [[ -n "$load_state" && "$load_state" != loaded ]]; then
+          if [[ -n "$load_state" && "$load_state" != loaded && "$main_pid" == 0 ]]; then
             started=$(state_value "$file" started_at)
             age_seconds=$(( $(date -u +%s) - $(date -u -d "$started" +%s 2>/dev/null || date -u +%s) ))
             if (( age_seconds >= 30 )); then

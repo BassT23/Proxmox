@@ -72,6 +72,9 @@ Added:
   scheduled inventory checks through protected file configuration.
 
 Improved:
+- Job-start conflict checks now reconcile persisted running jobs against a
+  complete systemd result, recording confirmed stopped units as interrupted
+  while retaining fail-safe conflicts for active, ambiguous, or recent units.
 - Node cards now reload status after remote update reconciliation completes,
   including when a terminal job is first observed after its status import; node
   actions identify the accepted job and report when it cannot be confirmed in
