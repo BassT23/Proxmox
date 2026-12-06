@@ -72,6 +72,10 @@ Added:
   scheduled inventory checks through protected file configuration.
 
 Improved:
+- Node cards now reload status after remote update reconciliation completes,
+  including when a terminal job is first observed after its status import; node
+  actions identify the accepted job and report when it cannot be confirmed in
+  the job list.
 - Classic theme target-selection controls now retain the graphite palette
   for shared action groups, table headers, borders, backgrounds, and focus states
   instead of inheriting Modern blue styling.

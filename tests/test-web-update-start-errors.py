@@ -36,6 +36,22 @@ class Handler:
         self.responses.append((payload, status))
 
 
+class NodeHandler(Handler):
+    def __init__(self, command_result=None, command_error=None, registered=None):
+        super().__init__(command_result, command_error)
+        self.server.cli = Path("/usr/bin/ultimate-updater")
+        self.registered = registered
+
+    def known_node(self, node):
+        return node in {"node3", "host:node3"}
+
+    def node_action_target(self, node):
+        return "node3"
+
+    def job_record(self, unit):
+        return self.registered if self.registered and self.registered.get("unit") == unit else None
+
+
 assert server.update_start_failure_message(
     result(6, stderr="Interactive job bridge is not available: /tmp/secret/path"), "generic"
 ) == "Interactive job setup failed."
@@ -101,5 +117,31 @@ assert timed_out.responses[0] == (
     {"error": {"code": "UPDATE_START_FAILED", "message": "The full update job could not be started."}},
     HTTPStatus.BAD_GATEWAY,
 )
+
+# The legacy WebUI node-action endpoint only acknowledges a start after the
+# CLI returned a valid unit and that unit is present in the central job list.
+node_unit = "ultimate-updater-update-host-node3-fixture"
+node_start_failed = NodeHandler(result(9, stderr="remote handoff rejected"))
+server.StatusHandler.action_update_node(node_start_failed, "host:node3")
+assert node_start_failed.responses[0][0]["error"]["code"] == "UPDATE_START_FAILED"
+assert node_start_failed.responses[0][1] == HTTPStatus.UNPROCESSABLE_ENTITY
+
+node_not_registered = NodeHandler(result(0, stdout=f"Job: {node_unit}\n"))
+server.StatusHandler.action_update_node(node_not_registered, "host:node3")
+assert node_not_registered.responses[0] == (
+    {"error": {"code": "UPDATE_NOT_REGISTERED",
+                "message": "The node update started remotely but was not registered in the central job list."}},
+    HTTPStatus.BAD_GATEWAY,
+)
+
+node_started = NodeHandler(result(0, stdout=f"Job: {node_unit}\n"),
+                           registered={"unit": node_unit, "state": "running"})
+server.StatusHandler.action_update_node(node_started, "host:node3")
+assert node_started.responses[0] == (
+    {"node": "host:node3", "job": node_unit, "state": "running",
+     "message": "Node update job started."},
+    HTTPStatus.ACCEPTED,
+)
+assert node_started.calls[0][0] == ["/usr/bin/ultimate-updater", "update-node", "node3"]
 
 print("web update-start error tests: PASS")
