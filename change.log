@@ -9,6 +9,12 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- A guest update no longer ends as failed (exit 1) when its welcome-screen check runs
+  before the mutation reservation is completed. The status model rejects that
+  check on purpose (PACKAGE_STATUS_REJECTED, exit 3 since 309d928), and the
+  check inside UPDATE_CHECK turned the rejection into a failed result for every
+  guest of a CLI run. Only that exact rejection is tolerated; other check
+  failures still fail the update.
 - System Overview, node groups, and global update confirmations now sum only
   current, reachable package observations. Known partial totals remain visible
   with completeness details, while categories without a valid observation stay

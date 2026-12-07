@@ -2267,6 +2267,41 @@ DIST_UPGRADE () {
   fi
 }
 
+# A guest check made inside the update's own mutation window is rejected by the
+# status model on purpose; the capture after MARK_PACKAGE_DATA_MUTATION_COMPLETE
+# is the observation that counts. Only that exact rejection (reservation still
+# held by this run, record marked PACKAGE_STATUS_REJECTED) is not an update failure.
+UPDATE_CHECK_DEFERRED_BY_OPEN_MUTATION() {
+  local target="$1" target_type="$2" key operation_id node
+  declare -p PACKAGE_MUTATION_OPERATIONS >/dev/null 2>&1 || return 1
+  declare -f STATUS_MODEL_VALIDATE_PACKAGE_MUTATION_RESERVATION >/dev/null 2>&1 || return 1
+  for key in "${!PACKAGE_MUTATION_OPERATIONS[@]}"; do
+    [[ "$key" == "$target|$target_type|"* ]] || continue
+    operation_id="${PACKAGE_MUTATION_OPERATIONS[$key]}"
+    node="${key#"$target|$target_type|"}"
+    STATUS_MODEL_VALIDATE_PACKAGE_MUTATION_RESERVATION "$target" "$target_type" "$node" "$operation_id" || return 1
+    python3 - "${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" "$target" "$target_type" "$node" <<'PY'
+import json
+import sys
+
+path, target, target_type, node = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        targets = json.load(source).get("targets")
+except (OSError, ValueError, AttributeError):
+    raise SystemExit(1)
+matches = [item for item in targets or [] if isinstance(item, dict) and str(item.get("id")) == target
+           and item.get("type") == target_type and item.get("node") == node]
+if len(matches) != 1:
+    raise SystemExit(1)
+error = matches[0].get("error")
+raise SystemExit(0 if isinstance(error, dict) and error.get("code") == "PACKAGE_STATUS_REJECTED" else 1)
+PY
+    return
+  done
+  return 1
+}
+
 # Check Updates for Welcome-Screen
 UPDATE_CHECK () {
   local status_target="" check_rc=0
@@ -2295,6 +2330,11 @@ UPDATE_CHECK () {
       ssh -q -p "$SSH_PORT" "$HOSTNAME" "STATUS_MODEL_PARTIAL=true \"$LOCAL_FILES/check-updates.sh\" -u cvm \"$VM\"" | tee -a $LOCAL_FILES/check-output
       check_rc=${PIPESTATUS[0]}
     fi
+  fi
+  if [[ "$check_rc" -ne 0 && "$CHOST" != true ]]; then
+    local guest_type=lxc
+    [[ "$CVM" == true ]] && guest_type=vm
+    UPDATE_CHECK_DEFERRED_BY_OPEN_MUTATION "$status_target" "$guest_type" && check_rc=0
   fi
   if [[ "$check_rc" -eq 0 ]]; then
     if declare -f RECORD_UPDATE_RESULT >/dev/null 2>&1; then
