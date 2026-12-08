@@ -69,6 +69,7 @@ RUN_QEMU_COMMAND() {
 }
 WAIT_FOR_BOOTUP_LXC() { printf 'lxc-wait\n' >> "$EVENTS"; return 0; }
 CAPTURE_POST_UPDATE_STATUS() { printf 'capture:%s\n' "$*" >> "$EVENTS"; }
+FINALIZE_GUEST_POST_UPDATE_STATUS() { CAPTURE_POST_UPDATE_STATUS "$1" "$2"; }
 guest_id_matches() { return 1; }
 QGA_CONFIG_ENABLED() { return 0; }
 UPDATE_CONTAINER() { printf 'update-lxc:%s\n' "$1" >> "$EVENTS"; }

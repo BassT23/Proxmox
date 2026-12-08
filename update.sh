@@ -22,6 +22,8 @@ UPDATE_WARNING_REAL=false
 UPDATE_WARNING_RC=10
 UPDATE_RESULT_RECORDED=false
 UPDATE_RESULT_TARGET=""
+UPDATE_POST_CHECK_PENDING_TARGET=""
+POST_UPDATE_STATUS_CAPTURE_RC=0
 SINGLE_TARGET_EXECUTED=false
 TARGET_SELECTION_RUNTIME_ERROR=false
 # Informational commands share the normal EXIT trap so that their cleanup and
@@ -1593,7 +1595,8 @@ GET_BACKUP_STORAGE () {
 
 # Snapshot/Backup
 CAPTURE_POST_UPDATE_STATUS() {
-  local target="$1" kind="$2" refresh_rc=0 artifact_dir
+  local target="$1" kind="$2" refresh_rc=0 artifact_dir output_file="${3:-}" output_capture=""
+  POST_UPDATE_STATUS_CAPTURE_RC=0
   [[ "${UU_POST_UPDATE_STATUS_CAPTURE:-true}" == false ]] && return 0
   artifact_dir="${UU_REMOTE_WORK_DIR:-$TEMP_STATE_DIR}"
   if ! mkdir -p -- "$artifact_dir" "$TEMP_STATE_DIR"; then
@@ -1602,19 +1605,32 @@ CAPTURE_POST_UPDATE_STATUS() {
     # runner must not turn this into a completed update.
     refresh_rc=87
     printf '%s\n' "$refresh_rc" > "$TEMP_STATE_DIR/post-update-status.rc" 2>/dev/null || true
+    POST_UPDATE_STATUS_CAPTURE_RC="$refresh_rc"
     return 0
   fi
   if [[ -x "$CHECK_SCRIPT" && -f "$LOCAL_FILES/status-model.sh" ]]; then
     # A post-update capture observes one target while the global status model
     # remains authoritative for the whole inventory.  Keep the existing
     # records and merge this fresh target observation into them.
-    STATUS_MODEL_SCRIPT="$LOCAL_FILES/status-model.sh" \
-    STATUS_MODEL_FILE="$LOCAL_FILES/status.json" \
-    STATUS_MODEL_RECORD_FILE="$TEMP_STATE_DIR/post-update-status.records" \
-    STATUS_MODEL_DIAGNOSTICS_FILE="$artifact_dir/post-update-status.diagnostics" \
-    STATUS_MODEL_PARTIAL=true UU_REMOTE_DEFER_STATUS_FINISH=false TAG_OUTPUT=false \
-    UU_DEFER_NOTIFICATION=true UU_EXPLICIT_TARGET_CHECK=true \
-    "$CHECK_SCRIPT" "$kind" "$target" </dev/null || refresh_rc=$?
+    if [[ -n "$output_file" ]] && output_capture=$(mktemp "$artifact_dir/.post-update-status-output.XXXXXX"); then
+      STATUS_MODEL_SCRIPT="$LOCAL_FILES/status-model.sh" \
+      STATUS_MODEL_FILE="$LOCAL_FILES/status.json" \
+      STATUS_MODEL_RECORD_FILE="$TEMP_STATE_DIR/post-update-status.records" \
+      STATUS_MODEL_DIAGNOSTICS_FILE="$artifact_dir/post-update-status.diagnostics" \
+      STATUS_MODEL_PARTIAL=true UU_REMOTE_DEFER_STATUS_FINISH=false TAG_OUTPUT=false \
+      UU_DEFER_NOTIFICATION=true UU_EXPLICIT_TARGET_CHECK=true \
+      "$CHECK_SCRIPT" "$kind" "$target" </dev/null >"$output_capture" || refresh_rc=$?
+      tee -a "$output_file" < "$output_capture" || true
+      rm -f -- "$output_capture"
+    else
+      STATUS_MODEL_SCRIPT="$LOCAL_FILES/status-model.sh" \
+      STATUS_MODEL_FILE="$LOCAL_FILES/status.json" \
+      STATUS_MODEL_RECORD_FILE="$TEMP_STATE_DIR/post-update-status.records" \
+      STATUS_MODEL_DIAGNOSTICS_FILE="$artifact_dir/post-update-status.diagnostics" \
+      STATUS_MODEL_PARTIAL=true UU_REMOTE_DEFER_STATUS_FINISH=false TAG_OUTPUT=false \
+      UU_DEFER_NOTIFICATION=true UU_EXPLICIT_TARGET_CHECK=true \
+      "$CHECK_SCRIPT" "$kind" "$target" </dev/null || refresh_rc=$?
+    fi
     if [[ "$refresh_rc" -eq 0 ]]; then
       if declare -F STATUS_MODEL_VALIDATE_TARGET_FILE >/dev/null 2>&1; then
         STATUS_MODEL_VALIDATE_TARGET_FILE "$LOCAL_FILES/status.json" "$target" || refresh_rc=$?
@@ -1631,7 +1647,70 @@ CAPTURE_POST_UPDATE_STATUS() {
     printf 'POST_UPDATE_CAPTURE_STATUS_HELPER_MISSING: %s/status-model.sh\n' "$LOCAL_FILES" >&2
   fi
   printf '%s\n' "$refresh_rc" > "$artifact_dir/post-update-status.rc"
+  POST_UPDATE_STATUS_CAPTURE_RC="$refresh_rc"
   return 0
+}
+
+# Guest package checks are deferred until the outer lifecycle has completed
+# the matching package-mutation reservation.  The post-update capture is the
+# single authoritative check and also writes the handoff artifact consumed by
+# job-runner; running UPDATE_CHECK from inside UPDATE_CONTAINER/UPDATE_VM would
+# start a second check while the mutation is still reserved.
+QUEUE_GUEST_POST_UPDATE_CHECK() {
+  [[ -n "$1" ]] || return 2
+  UPDATE_POST_CHECK_PENDING_TARGET="$1"
+}
+
+FINALIZE_GUEST_POST_UPDATE_STATUS() {
+  local target="$1" kind="$2" mutation_completed="${3:-true}"
+  local refresh_rc=0 queued=false output_file=""
+  [[ "$UPDATE_POST_CHECK_PENDING_TARGET" == "$target" ]] && queued=true
+  if [[ "$mutation_completed" != true ]]; then
+    UPDATE_FAILURE=true
+    printf 'Post-update result for %s was not finalized because its package mutation reservation could not be completed.\n' \
+      "$target" >&2
+    return 1
+  fi
+  if [[ "${UU_POST_UPDATE_STATUS_CAPTURE:-true}" == false ]]; then
+    # Preserve the explicit capture opt-out.  The legacy check still runs,
+    # but now only after the reservation has been completed.
+    if [[ "$queued" == true ]]; then
+      if [[ "$kind" == ccontainer ]]; then
+        CCONTAINER=true
+        CVM=""
+      else
+        CVM=true
+        CCONTAINER=""
+      fi
+      UPDATE_CHECK
+      local check_rc=$?
+      CCONTAINER=""
+      CVM=""
+      return "$check_rc"
+    fi
+    return 0
+  fi
+
+  if [[ "$queued" == true && "$WELCOME_SCREEN" == true ]]; then
+    echo -e "${OR:-}--- Check Status for Welcome-Screen ---${CL:-}"
+    output_file="$LOCAL_FILES/check-output"
+  fi
+  CAPTURE_POST_UPDATE_STATUS "$target" "$kind" "$output_file"
+  refresh_rc="$POST_UPDATE_STATUS_CAPTURE_RC"
+  if [[ "$queued" == true && "$WELCOME_SCREEN" == true ]]; then
+    echo -e "${GN:-}---          Finished check         ---${CL:-}\n"
+    [[ "$WILL_STOP" != true ]] && echo
+  fi
+
+  [[ "$queued" == true ]] || return 0
+  if [[ "$refresh_rc" == 0 ]]; then
+    RECORD_UPDATE_RESULT "$target" success 0 || return 1
+    return 0
+  fi
+
+  printf 'POST_UPDATE_STATUS_REFRESH_FAILED target=%s exit_code=%s; package update is retained as completed with warnings.\n' \
+    "$target" "$refresh_rc" >&2
+  RECORD_UPDATE_RESULT "$target" completed_with_warnings 0 || return 1
 }
 
 CONTAINER_BACKUP () {
@@ -2867,6 +2946,7 @@ UPDATE_HOST_ITSELF () {
 
 # Container Update Start
 CONTAINER_UPDATE_START () {
+  local mutation_completed
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
   # Get the list of containers
   CONTAINERS=$(pct list | tail -n +2 | cut -f1 -d' ')
@@ -2876,6 +2956,7 @@ CONTAINER_UPDATE_START () {
   # Loop through the containers
   for CONTAINER in $CONTAINERS; do
     ERROR_CODE=""
+    UPDATE_POST_CHECK_PENDING_TARGET=""
     if [[ "$SINGLE_UPDATE" == true && "$CONTAINER" != "$ONLY" ]]; then
       continue
     elif [[ "$SINGLE_UPDATE" != true && "$USE_INTERNAL_TARGET_SELECTION" == true ]] && ! TARGET_SELECTION_ALLOWS update "$CONTAINER" "$CONTAINERS"; then
@@ -2939,8 +3020,12 @@ CONTAINER_UPDATE_START () {
           else
             UPDATE_CONTAINER "$CONTAINER"
           fi
-          MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc || UPDATE_FAILURE=true
-          CAPTURE_POST_UPDATE_STATUS "$CONTAINER" ccontainer
+          mutation_completed=true
+          if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc; then
+            UPDATE_FAILURE=true
+            mutation_completed=false
+          fi
+          FINALIZE_GUEST_POST_UPDATE_STATUS "$CONTAINER" ccontainer "$mutation_completed" || UPDATE_FAILURE=true
           CCONTAINER=""
         else
           ERROR_CODE=$?
@@ -2980,8 +3065,12 @@ CONTAINER_UPDATE_START () {
         fi
         SINGLE_TARGET_EXECUTED=true
         UPDATE_CONTAINER "$CONTAINER"
-        MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc || UPDATE_FAILURE=true
-        CAPTURE_POST_UPDATE_STATUS "$CONTAINER" ccontainer
+        mutation_completed=true
+        if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc; then
+          UPDATE_FAILURE=true
+          mutation_completed=false
+        fi
+        FINALIZE_GUEST_POST_UPDATE_STATUS "$CONTAINER" ccontainer "$mutation_completed" || UPDATE_FAILURE=true
         AUTO_REBOOT_GUEST lxc "$CONTAINER" false || UPDATE_FAILURE=true
         CCONTAINER=""
       elif [[ "$STATUS" == "status: running" && "$RUNNING_CONTAINER" != true ]]; then
@@ -3000,6 +3089,7 @@ CONTAINER_UPDATE_START () {
 # Container Update
 UPDATE_CONTAINER () {
   CONTAINER=$1
+  UPDATE_POST_CHECK_PENDING_TARGET=""
   CCONTAINER="true"
   echo 'CONTAINER="'"$CONTAINER"'"' > "$TEMP_STATE_DIR/var"
   OS=$(pct config "$CONTAINER" | awk '/^ostype/' - | cut -d' ' -f2)
@@ -3153,7 +3243,7 @@ UPDATE_CONTAINER () {
       if [[ $ERROR_CODE != "" ]]; then return; fi
       EXTRAS || return $?
       TRIM_FILESYSTEM
-      UPDATE_CHECK
+      QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ fedora ]]; then
     echo -e "\n${OR:-}--- DNF UPGRATE ---${CL:-}"
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "dnf -y upgrade" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
@@ -3163,14 +3253,14 @@ UPDATE_CONTAINER () {
     if [[ $ERROR_CODE != "" ]]; then return; fi
     EXTRAS || return $?
     TRIM_FILESYSTEM
-    UPDATE_CHECK
+    QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ archlinux ]]; then
     echo -e "${OR:-}--- PACMAN UPDATE ---${CL:-}"
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$PACMAN_ENVIRONMENT pacman -Su --noconfirm" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
     EXTRAS || return $?
     TRIM_FILESYSTEM
-    UPDATE_CHECK
+    QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ alpine ]]; then
     echo -e "${OR:-}--- APK UPDATE ---${CL:-}"
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- ash -c "apk -U upgrade" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
@@ -3183,12 +3273,13 @@ UPDATE_CONTAINER () {
     if [[ $ERROR_CODE != "" ]]; then return; fi
     EXTRAS || return $?
     TRIM_FILESYSTEM
-    UPDATE_CHECK
+    QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   else
     echo -e "${OR:-}The system could not be idetified.${CL:-}"
     RECORD_UPDATE_RESULT "$CONTAINER" unsupported 21 || return 1
   fi
-  if [[ "${UPDATE_RESULT_TARGET:-}" != "$CONTAINER" ]]; then
+  if [[ "${UPDATE_RESULT_TARGET:-}" != "$CONTAINER" &&
+    "$UPDATE_POST_CHECK_PENDING_TARGET" != "$CONTAINER" ]]; then
     RECORD_UPDATE_RESULT "$CONTAINER" success 0 || return 1
   fi
   CCONTAINER=""
@@ -3200,6 +3291,7 @@ UPDATE_CONTAINER () {
 
 # VM Update Start
 VM_UPDATE_START () {
+  local mutation_completed
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
   local vm_internal_ssh_state
   # Get the list of VMs
@@ -3209,6 +3301,7 @@ VM_UPDATE_START () {
   fi
   # Loop through the VMs
   for VM in $VMS; do
+    UPDATE_POST_CHECK_PENDING_TARGET=""
     vm_internal_ssh_state=3
     if declare -f INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
       if INTERNAL_SSH_TARGET_STATE vm "$VM"; then
@@ -3294,8 +3387,12 @@ VM_UPDATE_START () {
           else
             UPDATE_VM "$VM"
           fi
-          MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm || UPDATE_FAILURE=true
-          CAPTURE_POST_UPDATE_STATUS "$VM" cvm
+          mutation_completed=true
+          if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm; then
+            UPDATE_FAILURE=true
+            mutation_completed=false
+          fi
+          FINALIZE_GUEST_POST_UPDATE_STATUS "$VM" cvm "$mutation_completed" || UPDATE_FAILURE=true
           CVM=""
           # Stop the VM
           echo -e "⏹ ${GN:-} Shutting down VM${BL:-} $VM ${CL:-}\n\n"
@@ -3332,8 +3429,12 @@ VM_UPDATE_START () {
         fi
         SINGLE_TARGET_EXECUTED=true
         UPDATE_VM "$VM"
-        MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm || UPDATE_FAILURE=true
-        CAPTURE_POST_UPDATE_STATUS "$VM" cvm
+        mutation_completed=true
+        if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm; then
+          UPDATE_FAILURE=true
+          mutation_completed=false
+        fi
+        FINALIZE_GUEST_POST_UPDATE_STATUS "$VM" cvm "$mutation_completed" || UPDATE_FAILURE=true
         AUTO_REBOOT_GUEST vm "$VM" false || UPDATE_FAILURE=true
         CVM=""
       elif [[ "$STATUS" == "status: running" && "$RUNNING_VM" != true ]]; then
@@ -3398,6 +3499,7 @@ VM_REFRESH_PENDING_BEFORE() {
 UPDATE_VM () {
   local ssh_profile_configured=false internal_ssh_state=3 api_os_hint=""
   VM=$1
+  UPDATE_POST_CHECK_PENDING_TARGET=""
   NAME=$(qm config "$VM" | grep 'name:' | sed 's/name:\s*//')
   CVM="true"
   echo 'VM="'"$VM"'"' > "$TEMP_STATE_DIR/var"
@@ -3589,7 +3691,7 @@ UPDATE_VM () {
         RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get autoclean -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         EXTRAS || return $?
-        UPDATE_CHECK
+        QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       # Fedora
       elif [[ "$OS" =~ Fedora ]]; then
         echo -e "\n${OR:-}--- DNF UPGRADE ---${CL:-}"
@@ -3599,14 +3701,14 @@ UPDATE_VM () {
         RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" "$USER"@"$IP" dnf -y --purge autoremove || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         EXTRAS || return $?
-        UPDATE_CHECK
+        QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       # Arch
       elif [[ "$OS" =~ Arch ]]; then
         echo -e "${OR:-}--- PACMAN UPDATE ---${CL:-}"
         RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" pacman -Su --noconfirm || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         EXTRAS || return $?
-        UPDATE_CHECK
+        QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       # Alpine
       elif [[ "$OS" =~ Alpine ]]; then
         echo -e "${OR:-}--- APK UPDATE ---${CL:-}"
@@ -3618,7 +3720,7 @@ UPDATE_VM () {
         RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" yum -y update || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         EXTRAS || return $?
-        UPDATE_CHECK
+        QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       # Windows ( WindowsUpdate need admin rights, ...)
 #      elif [[ $OS_BASE == "win10" || $OS_BASE == "win11" ]]; then
 #        # check updates
@@ -3682,7 +3784,7 @@ UPDATE_VM_QEMU () {
       RUN_QEMU_COMMAND "$VM" -- tcsh -c "pkg autoremove -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo
-      UPDATE_CHECK
+      QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       return
     elif [[ "$KERNEL" =~ FreeBSD ]]; then
       echo -e "${OR:-} Free BSD skipped by user${CL:-}\n"
@@ -3721,7 +3823,7 @@ UPDATE_VM_QEMU () {
       RUN_QEMU_COMMAND "$VM" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get autoclean -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo
-      UPDATE_CHECK
+      QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
     elif [[ "$OS" =~ Fedora ]]; then
       echo -e "\n${OR:-}--- DNF UPGRADE ---${CL:-}"
       RUN_QEMU_COMMAND "$VM" -- bash -c "dnf -y upgrade" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
@@ -3730,13 +3832,13 @@ UPDATE_VM_QEMU () {
       RUN_QEMU_COMMAND "$VM" -- bash -c "dnf -y --purge autoremove" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo
-      UPDATE_CHECK
+      QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
     elif [[ "$OS" =~ Arch ]]; then
       echo -e "${OR:-}--- PACMAN UPDATE ---${CL:-}"
       RUN_QEMU_COMMAND "$VM" -- bash -c "pacman -Su --noconfirm" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo
-      UPDATE_CHECK
+      QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
     elif [[ "$OS" =~ Alpine ]]; then
       echo -e "${OR:-}--- APK UPDATE ---${CL:-}"
       RUN_QEMU_COMMAND "$VM" -- ash -c "apk -U upgrade" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
@@ -3747,7 +3849,7 @@ UPDATE_VM_QEMU () {
       RUN_QEMU_COMMAND "$VM" -- bash -c "yum -y update" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo
-      UPDATE_CHECK
+      QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
     elif [[ "${OS,,}" =~ windows ]]; then
       UPDATE_VM_QEMU_WINDOWS
     else

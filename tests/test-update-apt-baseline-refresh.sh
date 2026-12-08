@@ -69,6 +69,7 @@ UPDATE_FAILURE=false
 UPDATE_WARNING=false
 UPDATE_RESULT_RECORDED=false
 SAFETY_FAILURE=false
+RESULT_STATUS=""
 ERROR_CODE=""
 CCONTAINER=""
 CONTAINER=928
@@ -110,10 +111,8 @@ RECORD_UPDATE_RESULT() {
   RESULT_PENDING=${UPDATE_PENDING_BEFORE[$target]-}
   return 0
 }
-UPDATE_CHECK() {
-  printf 'post-check\n' >> "$EVENTS"
-  RECORD_UPDATE_RESULT "$CONTAINER" success 0
-}
+QUEUE_GUEST_POST_UPDATE_CHECK() { UPDATE_POST_CHECK_PENDING_TARGET=$1; }
+UPDATE_POST_CHECK_PENDING_TARGET=""
 RUN_PCT_COMMAND() {
   local target=$1
   shift
@@ -155,11 +154,13 @@ source "$SOURCE_DIR/update-container.sh"
 
 UPDATE_CONTAINER 928
 
-[[ "$RESULT_STATUS" == success ]]
-[[ "$RESULT_PENDING" == 6 ]]
+[[ "${UPDATE_PENDING_BEFORE[928]-}" == 6 ]]
 [[ "$UPDATE_WARNING" == false ]]
 [[ "$UPDATE_FAILURE" == false ]]
+[[ "$UPDATE_POST_CHECK_PENDING_TARGET" == 928 ]]
 [[ "$(grep -c '^fresh-check ccontainer 928$' "$CHECK_LOG")" == 1 ]]
+! grep -Fq 'post-check' "$EVENTS"
+[[ -z "$RESULT_STATUS" ]]
 
 apt_line=$(grep -n 'apt-get update' "$EVENTS" | head -n1 | cut -d: -f1)
 repair_line=$(grep -n '^repair$' "$EVENTS" | head -n1 | cut -d: -f1)

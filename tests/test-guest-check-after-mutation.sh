@@ -1,0 +1,446 @@
+#!/usr/bin/env bash
+# Reproduce the mutation-window rejection and exercise the real guest update
+# lifecycle ordering with local Proxmox/package/check fixtures only.
+set -euo pipefail
+
+ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+mkdir -p "$WORK_DIR/local" "$WORK_DIR/temp"
+
+extract_function() {
+  local function_name=$1 source_file=$2 destination=$3
+  awk -v name="$function_name" '
+    $0 ~ ("^" name "[[:space:]]*\\(\\) \\{") { copy=1 }
+    copy { print }
+    copy && /^}/ { exit }
+  ' "$source_file" >> "$destination"
+}
+
+extract_range() {
+  local start=$1 end=$2 source_file=$3 destination=$4
+  awk -v first="$start" -v last="$end" '
+    index($0, first) == 1 { copy=1 }
+    copy && index($0, last) == 1 { exit }
+    copy { print }
+  ' "$source_file" >> "$destination"
+}
+
+FUNCTIONS="$WORK_DIR/production-functions.sh"
+: > "$FUNCTIONS"
+extract_function MARK_PACKAGE_DATA_INVALIDATED "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function REQUIRE_PACKAGE_DATA_INVALIDATION "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function MARK_PACKAGE_DATA_MUTATION_COMPLETE "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function RECORD_UPDATE_RESULT "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_range 'CAPTURE_POST_UPDATE_STATUS() {' 'CONTAINER_BACKUP () {' "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function UPDATE_CHECK "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_range 'CONTAINER_UPDATE_START () {' '# Container Update' "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_range 'UPDATE_CONTAINER () {' '############################' "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_range 'VM_UPDATE_START () {' '# Detect the Proxmox guest OS' "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_range 'UPDATE_VM () {' '# Reuse the same Windows PowerShell/WUA lifecycle' "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_range 'UPDATE_VM_QEMU () {' 'UPDATE_VM_QEMU_WINDOWS () {' "$ROOT_DIR/update.sh" "$FUNCTIONS"
+
+cat > "$WORK_DIR/check-updates.sh" <<'CHECK'
+#!/usr/bin/env bash
+set -euo pipefail
+kind=${1##*-}
+target=${2:-${1##*-}}
+case "$1" in
+  -u) kind=$2; target=$3 ;;
+esac
+case "$kind" in ccontainer) target_type=lxc ;; cvm) target_type=vm ;; *) exit 64 ;; esac
+active=$(python3 - "$STATUS_MODEL_FILE" "$target" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    records = json.load(source)["targets"]
+matches = [row for row in records if str(row.get("id")) == sys.argv[2]]
+print(str(matches[0].get("package_mutation_in_progress", False)).lower() if len(matches) == 1 else "missing")
+PY
+)
+printf 'check target=%s kind=%s mutation_active=%s\n' "$target" "$kind" "$active" >> "$CHECK_LOG"
+if [[ "${CHECK_RC:-0}" -ne 0 ]]; then exit "$CHECK_RC"; fi
+. "$STATUS_MODEL_SCRIPT"
+STATUS_MODEL_INIT
+STATUS_MODEL_CAPTURE_TARGET_GENERATION "$target"
+STATUS_MODEL_RECORD "$target" "$target_type" local true Debian apt 1 false updates_available \
+  "" "" "$STATUS_MODEL_NODE" fixture 0 1 "" now false \
+  "$STATUS_MODEL_CHECK_GENERATION" "$STATUS_MODEL_CHECK_STARTED_DURING_MUTATION" \
+  "$STATUS_MODEL_CHECK_OPERATION_ID"
+STATUS_MODEL_FINISH
+printf 'Available Updates: 1\n'
+CHECK
+chmod 750 "$WORK_DIR/check-updates.sh"
+
+cat > "$WORK_DIR/harness.sh" <<'HARNESS'
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR=$1
+WORK_DIR=$2
+TARGET_KIND=$3
+LIFECYCLE=$4
+CHECK_RC=${5:-0}
+VM_TRANSPORT=${6:-qga}
+API_ACTION=${7:-update}
+SINGLE_MODE=${8:-true}
+LOCAL_FILES="$WORK_DIR/local"
+TEMP_STATE_DIR="$WORK_DIR/temp"
+CHECK_SCRIPT="$LOCAL_FILES/check-updates.sh"
+STATUS_MODEL_SCRIPT="$ROOT_DIR/status-model.sh"
+STATUS_MODEL_FILE="$LOCAL_FILES/status.json"
+STATUS_MODEL_RECORD_FILE="$WORK_DIR/check.records"
+STATUS_MODEL_GENERATION_FILE="$WORK_DIR/generations.json"
+STATUS_MODEL_DIAGNOSTICS_FILE="$WORK_DIR/diagnostics"
+STATUS_MODEL_NODE=node1
+CHECK_LOG="$WORK_DIR/check.log"
+EVENTS="$WORK_DIR/events"
+UU_CLUSTER_RESOURCES_JSON='{}'
+UU_API_ACTION=$API_ACTION
+UU_API_EXPECTED_TARGET_ID=guest:110
+UU_API_EXPECTED_TARGET_KIND="$TARGET_KIND"
+UU_API_EXPECTED_TARGET_NODE=node1
+UU_API_EXPECTED_TARGET_LOCAL=true
+UPDATE_FAILURE=false UPDATE_WARNING=false UPDATE_WARNING_REAL=false
+UPDATE_RESULT_RECORDED=false UPDATE_RESULT_TARGET=""
+UPDATE_POST_CHECK_PENDING_TARGET="" POST_UPDATE_STATUS_CAPTURE_RC=0
+SAFETY_FAILURE=false ERROR_CODE="" ERROR_MSG=""
+SINGLE_UPDATE=$SINGLE_MODE ONLY=110 EXCLUDED=""
+[[ "$SINGLE_UPDATE" == true ]] || ONLY=""
+STOPPED_CONTAINER=true RUNNING_CONTAINER=true STOPPED_VM=true RUNNING_VM=true
+USE_INTERNAL_TARGET_SELECTION=false
+WELCOME_SCREEN=${WELCOME_SCREEN:-true}
+WILL_STOP=false START_WAITING=false CHECK_DIST=false
+SNAPSHOT=false BACKUP=false BACKUP_LXC_MP=false
+INCLUDE_PHASED_UPDATES=false DPKG_OPTIONS_STRING="" UNIFI=""
+FREEBSD_UPDATES=false WINDOWS_UPDATE_ENABLED=false
+EXTRA_GLOBAL=false EXTRA_IN_HEADLESS=false
+PIHOLE=false IOBROKER=false PTERODACTYL=false OCTOPRINT=false DOCKER_COMPOSE=false
+INCLUDE_HELPER_SCRIPTS=false PACMAN_ENVIRONMENT=""
+IP=fixture.invalid USER=root SSH_VM_PORT=22 UPDATE_USER=""
+VM_DIST_UPGRADE=false
+export LOCAL_FILES TEMP_STATE_DIR STATUS_MODEL_SCRIPT STATUS_MODEL_FILE
+export STATUS_MODEL_RECORD_FILE STATUS_MODEL_GENERATION_FILE STATUS_MODEL_DIAGNOSTICS_FILE
+export STATUS_MODEL_NODE CHECK_LOG EVENTS CHECK_SCRIPT CHECK_RC
+
+mkdir -p "$LOCAL_FILES" "$TEMP_STATE_DIR/temp"
+cp "$ROOT_DIR/status-model.sh" "$LOCAL_FILES/status-model.sh"
+cp "$WORK_DIR/check-updates.sh" "$LOCAL_FILES/check-updates.sh"
+cat > "$STATUS_MODEL_FILE" <<'JSON'
+{"schema_version":1,"generated_at":"2026-12-08T00:00:00Z","targets":[
+ {"id":"110","type":"lxc","node":"node1","name":"git-repo","os":"Debian","transport":"pct","reachable":true,"check_status":"updates_available","updates":{"available":76},"normal_updates":70,"security_updates":6,"reboot_required":false,"last_check":"2026-12-07T10:00:00Z","package_checked_at":"2026-12-07T10:00:00Z","package_mutation_generation":0,"package_mutation_in_progress":false,"package_data_invalidated":false,"last_update":{"status":"unknown","timestamp":null}}
+]}
+JSON
+if [[ "$TARGET_KIND" == vm ]]; then
+  sed -i 's/"type":"lxc"/"type":"vm"/' "$STATUS_MODEL_FILE"
+fi
+: > "$CHECK_LOG"
+: > "$EVENTS"
+: > "$LOCAL_FILES/check-output"
+declare -A UPDATE_PENDING_BEFORE=([110]=76)
+declare -a PACKAGE_MUTATION_TARGETS=()
+declare -A PACKAGE_MUTATION_KEYS=()
+declare -A PACKAGE_MUTATION_OPERATIONS=()
+
+source "$STATUS_MODEL_SCRIPT"
+source "$ROOT_DIR/cluster-target.sh"
+source "$WORK_DIR/production-functions.sh"
+
+cluster_target_resolve() {
+  CLUSTER_TARGET_KIND=container
+  [[ "$TARGET_KIND" == vm ]] && CLUSTER_TARGET_KIND=vm
+  CLUSTER_TARGET_NODE=node1
+  CLUSTER_TARGET_LOCAL=true
+  return 0
+}
+CAPTURE_UPDATE_PENDING_BEFORE() { :; }
+CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE() { UU_UPDATE_PENDING_BEFORE_TARGET=110; UU_UPDATE_PENDING_BEFORE=76; return 0; }
+UPDATE_TARGET_CAPABILITY_GUARD() { return 0; }
+API_UPDATE_TARGET_IDENTITY_GUARD() { printf 'api-identity-guard %s %s\n' "$*" >> "$EVENTS"; return 0; }
+API_UPDATE_REJECT_UNSAFE_SCRIPT_PATH() { printf 'api-script-guard %s\n' "$*" >> "$EVENTS"; return 0; }
+guest_id_matches() { [[ " $1 " == *" $2 "* ]]; }
+ERROR() {
+  UPDATE_FAILURE=true
+  printf 'error code=%s message=%s\n' "$ERROR_CODE" "$ERROR_MSG" >> "$EVENTS"
+  [[ -n "${ID:-}" ]] && RECORD_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" || true
+  return 0
+}
+UPDATE_GUEST_INTERNET_RETRY() { return 0; }
+CONTAINER_BACKUP() { printf 'lxc-backup-gate\n' >> "$EVENTS"; return 0; }
+VM_BACKUP() { printf 'vm-backup-gate\n' >> "$EVENTS"; return 0; }
+SCRIPT_ONLY_ENABLED() { return 1; }
+EFFECTIVE_HEADLESS() { return 0; }
+APT_FRONTEND_PREFIX() { :; }
+DPKG_REPAIR_PREPARE() { printf 'dpkg-preflight %s\n' "$*" >> "$EVENTS"; return 0; }
+EXTRAS() { printf 'extras\n' >> "$EVENTS"; return 0; }
+TRIM_FILESYSTEM() { printf 'trim\n' >> "$EVENTS"; return 0; }
+UPDATE_STEP_OUTPUT=""
+RUN_UPDATE_COMMAND() {
+  printf 'package-command %s\n' "$*" >> "$EVENTS"
+  if [[ "${FAIL_PACKAGE_COMMAND:-false}" == true && "$*" == *dist-upgrade* ]]; then
+    UPDATE_STEP_OUTPUT='fixture package failure'
+    return 28
+  fi
+  return 0
+}
+RUN_QEMU_COMMAND() { printf 'qga-command %s\n' "$*" >> "$EVENTS"; QEMU_EXEC_OUTPUT=""; return 0; }
+RUN_QEMU_DURABLE() { printf 'qga-durable %s\n' "$*" >> "$EVENTS"; QEMU_EXEC_OUTPUT=""; return 0; }
+VM_REFRESH_PENDING_BEFORE() { UU_UPDATE_PENDING_BEFORE_TARGET=110; UU_UPDATE_PENDING_BEFORE=76; UPDATE_PENDING_BEFORE[110]=76; return 0; }
+VM_APT_UPGRADE_VERB() { printf upgrade; }
+WAIT_FOR_QGA() { return 0; }
+CHECK_QGA_EXEC() { return 0; }
+QGA_CONFIG_ENABLED() { [[ "$VM_TRANSPORT" == qga ]]; }
+VM_IS_WINDOWS() { return 1; }
+INTERNAL_SSH_TARGET_STATE() { [[ "$VM_TRANSPORT" == ssh ]]; }
+INTERNAL_SSH_RESOLVE_VM() {
+  INTERNAL_SSH_ENABLED=true
+  INTERNAL_SSH_HOST=fixture.invalid
+  INTERNAL_SSH_USER=root
+  INTERNAL_SSH_PORT=22
+  return 0
+}
+INTERNAL_SSH_USE_IDENTITY() { :; }
+RUN_SSH_COMMAND() { return 0; }
+AUTO_REBOOT_GUEST() { printf 'auto-reboot %s\n' "$*" >> "$EVENTS"; return 0; }
+WAIT_FOR_BOOTUP_LXC() { return 0; }
+RESTORE_STOPPED_LXC() { LXC_STATE='status: stopped'; printf 'lxc-restored-stopped\n' >> "$EVENTS"; return 0; }
+RESTORE_STOPPED_VM() { VM_STATE='status: stopped'; printf 'vm-restored-stopped\n' >> "$EVENTS"; return 0; }
+RUN_PROXMOX_COMMAND() {
+  printf 'proxmox %s\n' "$*" >> "$EVENTS"
+  if [[ "$1 $2" == 'pct start' ]]; then LXC_STATE='status: running'; fi
+  if [[ "$1 $2" == 'qm start' ]]; then VM_STATE='status: running'; fi
+  return 0
+}
+RUNNING_CONTAINER=true
+RUNNING_VM=true
+STOPPED_CONTAINER=true
+STOPPED_VM=true
+LXC_STATE='status: running'
+VM_STATE='status: running'
+pct() {
+  case "$1" in
+    list) printf 'VMID Status\n110 %s\n' "${LXC_STATE#status: }" ;;
+    status) printf '%s\n' "$LXC_STATE" ;;
+    config) printf 'ostype: debian\n' ;;
+    exec)
+      target=$2; shift 2
+      case "$*" in
+        *'grep -rnw /etc/apt -e unifi'*) return 1 ;;
+        *hostname*) printf 'git-repo\n' ;;
+      esac
+      return 0
+      ;;
+  esac
+}
+qm() {
+  case "$1" in
+    list) printf 'VMID NAME STATUS\n110 fixture %s\n' "${VM_STATE#status: }" ;;
+    status) printf '%s\n' "$VM_STATE" ;;
+    config) printf 'ostype: l26\nname: fixture\n' ;;
+    guest)
+      printf 'kernel-version: Linux\nname: Debian GNU/Linux\n'
+      ;;
+  esac
+}
+ssh() {
+  case "$*" in
+    *'uname -s'*) printf 'Linux\n' ;;
+    *'uname -v'*) printf 'fixture-kernel\n' ;;
+    *hostnamectl*) printf ' System: Debian GNU/Linux\n' ;;
+    *) return 0 ;;
+  esac
+}
+
+case "$TARGET_KIND" in
+  lxc)
+    if [[ "$LIFECYCLE" == stopped ]]; then
+      LXC_STATE='status: stopped'; RUNNING_CONTAINER=false
+    fi
+    if [[ "$LIFECYCLE" == running ]]; then LXC_STATE='status: running'; fi
+    if [[ "$LIFECYCLE" == stopped ]]; then
+      # Start/stop are mocked; a guest update itself still exercises the real
+      # production UPDATE_CONTAINER body and outer reservation/finalization.
+      :
+    fi
+    CONTAINER_UPDATE_START
+    ;;
+  vm)
+    if [[ "$LIFECYCLE" == stopped ]]; then
+      VM_STATE='status: stopped'; RUNNING_VM=false
+    fi
+    if [[ "$LIFECYCLE" == stopped ]]; then :; fi
+    VM_UPDATE_START
+    ;;
+esac
+printf 'update-failure=%s\n' "$UPDATE_FAILURE" >> "$EVENTS"
+
+if [[ "$CHECK_RC" -eq 0 ]]; then
+  [[ "$(grep -c '^check target=110 ' "$CHECK_LOG")" -eq 1 ]]
+  grep -Fxq 'check target=110 kind=ccontainer mutation_active=false' "$CHECK_LOG" 2>/dev/null ||
+    grep -Fxq 'check target=110 kind=cvm mutation_active=false' "$CHECK_LOG"
+  python3 - "$STATUS_MODEL_FILE" "$TARGET_KIND" <<'PY'
+import json
+import sys
+kind = sys.argv[2]
+target_type = "lxc" if kind == "lxc" else "vm"
+with open(sys.argv[1], encoding="utf-8") as source:
+    rows = json.load(source)["targets"]
+record = next(row for row in rows if row.get("id") == "110")
+assert record["type"] == target_type
+assert record["package_mutation_in_progress"] is False
+assert record["package_data_invalidated"] is False
+assert record["updates"]["available"] == 1
+assert record["normal_updates"] == 0
+assert record["security_updates"] == 1
+assert record["last_update"]["status"] == "success"
+assert record["last_update"]["exit_code"] == 0
+assert record["package_checked_at"]
+PY
+  [[ "$UPDATE_FAILURE" == false ]]
+  [[ "$UPDATE_RESULT_RECORDED" == true ]]
+  if [[ -n "$API_ACTION" ]]; then
+    grep -Fq 'api-identity-guard 110' "$EVENTS"
+  else
+    ! grep -Fq 'api-identity-guard 110' "$EVENTS"
+  fi
+  grep -Fq 'package-command' "$EVENTS" || grep -Fq 'qga-command' "$EVENTS"
+  grep -Fq 'mutation_active=false' "$CHECK_LOG"
+  if [[ "$WELCOME_SCREEN" == true ]]; then
+    grep -Fxq 'Available Updates: 1' "$LOCAL_FILES/check-output"
+  else
+    ! grep -Fq 'Available Updates: 1' "$LOCAL_FILES/check-output"
+  fi
+else
+  [[ "$(grep -c '^check target=110 ' "$CHECK_LOG")" -eq 1 ]]
+  [[ "$UPDATE_FAILURE" != true ]]
+  grep -Fq 'POST_UPDATE_STATUS_REFRESH_FAILED target=110 exit_code=17' "$WORK_DIR/harness-output" || true
+fi
+HARNESS
+chmod 750 "$WORK_DIR/harness.sh"
+
+cat > "$WORK_DIR/legacy-repro.sh" <<'LEGACY'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT_DIR=$1 WORK_DIR=$2
+LOCAL_FILES="$WORK_DIR/local" TEMP_STATE_DIR="$WORK_DIR/temp"
+STATUS_MODEL_SCRIPT="$ROOT_DIR/status-model.sh" STATUS_MODEL_FILE="$WORK_DIR/status.json"
+STATUS_MODEL_RECORD_FILE="$WORK_DIR/legacy.records" STATUS_MODEL_GENERATION_FILE="$WORK_DIR/legacy-generation.json"
+STATUS_MODEL_DIAGNOSTICS_FILE="$WORK_DIR/legacy-diagnostics" STATUS_MODEL_NODE=node1
+CHECK_LOG="$WORK_DIR/legacy-check.log" CHECK_SCRIPT="$LOCAL_FILES/check-updates.sh"
+WELCOME_SCREEN=true CHOST=false CCONTAINER=true CVM=false CONTAINER=110 VM=""
+UU_CLUSTER_RESOURCES_JSON='{}'
+UPDATE_FAILURE=false UPDATE_WARNING=false UPDATE_RESULT_RECORDED=false
+declare -A UPDATE_PENDING_BEFORE=([110]=76) PACKAGE_MUTATION_OPERATIONS=()
+declare -a PACKAGE_MUTATION_TARGETS=()
+declare -A PACKAGE_MUTATION_KEYS=()
+export LOCAL_FILES TEMP_STATE_DIR STATUS_MODEL_SCRIPT STATUS_MODEL_FILE STATUS_MODEL_RECORD_FILE
+export STATUS_MODEL_GENERATION_FILE STATUS_MODEL_DIAGNOSTICS_FILE STATUS_MODEL_NODE CHECK_LOG
+cat > "$STATUS_MODEL_FILE" <<'JSON'
+{"schema_version":1,"generated_at":"2026-12-08T00:00:00Z","targets":[
+ {"id":"110","type":"lxc","node":"node1","name":"git-repo","os":"Debian","transport":"pct","reachable":true,"check_status":"updates_available","updates":{"available":76},"normal_updates":70,"security_updates":6,"reboot_required":false,"last_check":"2026-12-07T10:00:00Z","package_checked_at":"2026-12-07T10:00:00Z","package_mutation_generation":0,"package_mutation_in_progress":false,"package_data_invalidated":false,"last_update":{"status":"unknown","timestamp":null}}
+]}
+JSON
+source "$STATUS_MODEL_SCRIPT"
+source "$ROOT_DIR/cluster-target.sh"
+source "$WORK_DIR/production-functions.sh"
+cluster_target_resolve() { CLUSTER_TARGET_KIND=container; CLUSTER_TARGET_NODE=node1; CLUSTER_TARGET_LOCAL=true; }
+CAPTURE_UPDATE_PENDING_BEFORE() { :; }
+MARK_PACKAGE_DATA_INVALIDATED 110 lxc
+set +e
+UPDATE_CHECK >"$WORK_DIR/legacy-output" 2>&1
+check_rc=$?
+set -e
+[[ "$check_rc" -eq 3 ]]
+[[ "$UPDATE_FAILURE" == true ]]
+grep -Fq 'PACKAGE_STATUS_REJECTED target=110 reason=' "$WORK_DIR/legacy-output"
+grep -Fxq 'check target=110 kind=ccontainer mutation_active=true' "$CHECK_LOG"
+LEGACY
+chmod 750 "$WORK_DIR/legacy-repro.sh"
+cp "$WORK_DIR/check-updates.sh" "$WORK_DIR/local/check-updates.sh"
+
+# The old production UPDATE_CHECK is reproduced against the real status model:
+# while the actual mutation reservation is active, its package observation is
+# rejected and propagates into UPDATE_FAILURE.
+if [[ "${DEBUG_TEST:-false}" == true ]]; then
+  bash -x "$WORK_DIR/legacy-repro.sh" "$ROOT_DIR" "$WORK_DIR"
+else
+  "$WORK_DIR/legacy-repro.sh" "$ROOT_DIR" "$WORK_DIR"
+fi
+
+run_case() {
+  local kind=$1 lifecycle=$2 welcome=$3 check_rc=${4:-0} fail_package=${5:-false}
+  local transport=${6:-qga} api_action=${7:-update} single_mode=${8:-true}
+  local case_dir="$WORK_DIR/${kind}-${lifecycle}-${welcome}-${check_rc}-${fail_package}-${transport}-${api_action:-cli}-${single_mode}"
+  mkdir -p "$case_dir/local" "$case_dir/temp"
+  cp "$WORK_DIR/check-updates.sh" "$case_dir/check-updates.sh"
+  cp "$FUNCTIONS" "$case_dir/production-functions.sh"
+  # The runner sources production functions by path; keep all fixture outputs
+  # scoped to this case while sharing only immutable source extracts.
+  sed "s|WORK_DIR=\$2|WORK_DIR=$case_dir|" "$WORK_DIR/harness.sh" > "$case_dir/harness.sh"
+  chmod 750 "$case_dir/harness.sh"
+  set +e
+    WELCOME_SCREEN="$welcome" FAIL_PACKAGE_COMMAND="$fail_package" \
+    bash "$case_dir/harness.sh" "$ROOT_DIR" "$case_dir" "$kind" "$lifecycle" "$check_rc" \
+      "$transport" "$api_action" "$single_mode" \
+    >"$case_dir/harness-output" 2>&1
+  rc=$?
+  set -e
+  if [[ "$check_rc" -eq 0 && "$fail_package" == false ]]; then
+    [[ "$rc" -eq 0 ]] || { cat "$case_dir/harness-output" >&2; return 1; }
+  fi
+  if [[ "$check_rc" -ne 0 ]]; then
+    grep -Fq "POST_UPDATE_STATUS_REFRESH_FAILED target=110 exit_code=$check_rc" "$case_dir/harness-output"
+    python3 - "$case_dir/local/status.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    record = next(row for row in json.load(source)["targets"] if row["id"] == "110")
+assert record["last_update"]["status"] == "completed_with_warnings"
+assert record["last_update"]["exit_code"] == 0
+PY
+  fi
+  if [[ "$fail_package" == true ]]; then
+    python3 - "$case_dir/local/status.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    record = next(row for row in json.load(source)["targets"] if row["id"] == "110")
+assert record["last_update"]["status"] == "failed"
+assert record["package_data_invalidated"] is False
+PY
+    grep -Fxq 'update-failure=true' "$case_dir/events"
+    [[ "$(grep -c '^check target=110 ' "$case_dir/check.log")" -eq 1 ]]
+    grep -Fxq 'check target=110 kind=ccontainer mutation_active=false' "$case_dir/check.log"
+  fi
+  if [[ "$welcome" == false ]]; then
+    ! grep -Fq 'Check Status for Welcome-Screen' "$case_dir/harness-output"
+  fi
+}
+
+run_case lxc running true
+run_case lxc running false
+run_case lxc stopped true
+run_case vm running true
+run_case vm stopped false
+run_case vm running true 0 false ssh
+run_case lxc running false 0 false qga "" true
+run_case lxc running false 0 false qga update false
+run_case lxc running true 17 false
+run_case lxc running true 0 true
+
+# A reservation-completion failure must not trigger the post-check. This is a
+# local safety fixture around the production finalizer; it never touches a
+# guest, package manager, or status file outside this temporary directory.
+cat > "$WORK_DIR/finalizer-guard.sh" <<'GUARD'
+set -euo pipefail
+source "$1"
+UPDATE_POST_CHECK_PENDING_TARGET=110
+UPDATE_FAILURE=false
+CAPTURE_POST_UPDATE_STATUS() { printf called > "$2"; }
+POST_UPDATE_STATUS_CAPTURE_RC=0
+if FINALIZE_GUEST_POST_UPDATE_STATUS 110 ccontainer false 2>"$3"; then exit 1; fi
+[[ "$UPDATE_FAILURE" == true ]]
+[[ ! -e "$2" ]]
+grep -Fq 'reservation could not be completed' "$3"
+GUARD
+bash "$WORK_DIR/finalizer-guard.sh" "$FUNCTIONS" "$WORK_DIR/should-not-check" "$WORK_DIR/guard-error"
+
+echo 'guest post-update check ordering and mutation-window regression: PASS'

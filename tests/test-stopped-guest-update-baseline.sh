@@ -88,6 +88,7 @@ RECORD_UPDATE_RESULT() { printf 'result %s\n' "$*" >> "$EVENTS"; return 0; }
 guest_id_matches() { return 1; }
 WAIT_FOR_BOOTUP_LXC() { printf 'wait-lxc\n' >> "$EVENTS"; return 0; }
 CAPTURE_POST_UPDATE_STATUS() { printf 'capture %s\n' "$*" >> "$EVENTS"; return 0; }
+FINALIZE_GUEST_POST_UPDATE_STATUS() { CAPTURE_POST_UPDATE_STATUS "$1" "$2"; }
 RUN_PROXMOX_COMMAND() {
   printf 'prox %s\n' "$*" >> "$EVENTS"
   case "$1" in

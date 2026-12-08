@@ -23,7 +23,10 @@ TARGET_SELECTION_ALLOWS() { return 0; }
 UPDATE_VM() { printf 'update:%s\n' "$1" | tee -a "$LOG"; }
 RECORD_INTENTIONAL_SKIP() { :; }
 RUN_PROXMOX_COMMAND() { :; }
+MARK_PACKAGE_DATA_MUTATION_COMPLETE() { :; }
+AUTO_REBOOT_GUEST() { :; }
 CAPTURE_POST_UPDATE_STATUS() { :; }
+FINALIZE_GUEST_POST_UPDATE_STATUS() { CAPTURE_POST_UPDATE_STATUS "$1" "$2"; }
 qm() {
   case "$1" in
     list) printf 'VMID NAME STATUS\n200 linux running\n' ;;
@@ -93,6 +96,7 @@ MARK_PACKAGE_DATA_INVALIDATED() { return 0; }
 MARK_PACKAGE_DATA_MUTATION_COMPLETE() { return 0; }
 AUTO_REBOOT_GUEST() { return 0; }
 DPKG_REPAIR_PREPARE() { return 0; }
+UPDATE_GUEST_INTERNET_RETRY() { return 0; }
 EFFECTIVE_HEADLESS() { return 1; }
 RUN_UPDATE_COMMAND() {
   printf 'update-command:%s\n' "$*" >> "$LOG"

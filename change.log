@@ -9,6 +9,9 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Guest update-result checks now run once after the matching package-mutation
+  reservation is completed, so the active mutation window cannot turn a
+  successful LXC or VM package update into a rejected check and failed update.
 - System Overview, node groups, and global update confirmations now sum only
   current, reachable package observations. Known partial totals remain visible
   with completeness details, while categories without a valid observation stay
