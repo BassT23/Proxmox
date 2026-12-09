@@ -18,6 +18,12 @@ PACKAGE_DETAILS_JSON=""
 # by central remote checks; the legacy path consumers below are kept intact.
 LOCAL_FILES="${LOCAL_FILES:-/etc/ultimate-updater}"
 CONFIG_FILE="${CONFIG_FILE:-$LOCAL_FILES/update.conf}"
+TEMP_STATE_DIR="${UU_TEMP_STATE_DIR:-$LOCAL_FILES/temp}"
+JOB_RUNTIME_WORK_DIR="${UU_JOB_WORK_DIR:-}"
+CHECK_RUNTIME_OWNED=false
+CHECK_OUTPUT_FILE="${UU_CHECK_OUTPUT_FILE:-$LOCAL_FILES/check-output}"
+MAIL_OUTPUT_FILE="${UU_MAIL_OUTPUT_FILE:-$LOCAL_FILES/mail-output}"
+CHECK_TEMP_DIR="${UU_CHECK_TEMP_DIR:-$TEMP_STATE_DIR/check}"
 
 TARGET_RUNTIME_FILE="${TARGET_RUNTIME_FILE:-$LOCAL_FILES/target-runtime.sh}"
 if [[ -f "$TARGET_RUNTIME_FILE" ]]; then
@@ -245,20 +251,9 @@ else
   STATUS_MODEL_FINISH() { :; }
 fi
 
-# The aggregate runner uses this sidecar to distinguish a central lifecycle
-# failure from a completed collection containing target-level errors. It is
-# deliberately outside status.json so the structured target records remain
-# unchanged and older consumers continue to work.
-CHECK_HARD_FAILURE_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}.hard-failure"
-rm -f -- "$CHECK_HARD_FAILURE_FILE"
-CHECK_ZERO_TARGET_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}.zero-target"
-rm -f -- "$CHECK_ZERO_TARGET_FILE"
-CHECK_RUN_META_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}.run-meta"
-rm -f -- "$CHECK_RUN_META_FILE"
-if [[ ! -f "$STATUS_MODEL_SCRIPT" ]]; then
-  : > "$CHECK_HARD_FAILURE_FILE"
-  CHECK_FAILURE=1
-fi
+# The aggregate runner uses run-scoped sidecars to distinguish a central
+# lifecycle failure from a completed collection containing target-level
+# errors. The authoritative status.json remains shared and lock-protected.
 mark_check_hard_failure() {
   : > "$CHECK_HARD_FAILURE_FILE" 2>/dev/null || true
 }
@@ -566,6 +561,69 @@ READ_WRITE_CONFIG () {
     export UU_FILTER_SCOPE=check
     apply_only_exclude_tags ONLY EXCLUDED
   fi
+}
+
+INITIALIZE_CHECK_RUNTIME_PATHS() {
+  local runtime_base
+  if [[ -z "$JOB_RUNTIME_WORK_DIR" && -z "${UU_TEMP_STATE_DIR+x}" &&
+    "${UU_JOB_RUNTIME_ACTIVE:-false}" != true ]]; then
+    runtime_base="$LOCAL_FILES/temp"
+    mkdir -p -- "$runtime_base" || return 1
+    JOB_RUNTIME_WORK_DIR=$(mktemp -d -- "$runtime_base/check.XXXXXX") || return 1
+    CHECK_RUNTIME_OWNED=true
+  fi
+  if [[ -n "$JOB_RUNTIME_WORK_DIR" ]]; then
+    TEMP_STATE_DIR="${UU_TEMP_STATE_DIR:-$JOB_RUNTIME_WORK_DIR/temp}"
+    CHECK_TEMP_DIR="${UU_CHECK_TEMP_DIR:-$TEMP_STATE_DIR/check}"
+    CHECK_OUTPUT_FILE="${UU_CHECK_OUTPUT_FILE:-$JOB_RUNTIME_WORK_DIR/check-output}"
+    MAIL_OUTPUT_FILE="${UU_MAIL_OUTPUT_FILE:-$JOB_RUNTIME_WORK_DIR/mail-output}"
+    UU_JOB_WORK_DIR="$JOB_RUNTIME_WORK_DIR"
+    export UU_JOB_WORK_DIR
+  else
+    TEMP_STATE_DIR="${UU_TEMP_STATE_DIR:-$TEMP_STATE_DIR}"
+    CHECK_TEMP_DIR="${UU_CHECK_TEMP_DIR:-$TEMP_STATE_DIR/check}"
+    CHECK_OUTPUT_FILE="${UU_CHECK_OUTPUT_FILE:-$TEMP_STATE_DIR/check-output}"
+    MAIL_OUTPUT_FILE="${UU_MAIL_OUTPUT_FILE:-$TEMP_STATE_DIR/mail-output}"
+  fi
+  if ! mkdir -p -- "$TEMP_STATE_DIR" "$CHECK_TEMP_DIR"; then
+    if [[ "$CHECK_RUNTIME_OWNED" == true && -n "$JOB_RUNTIME_WORK_DIR" &&
+      "$JOB_RUNTIME_WORK_DIR" == "$LOCAL_FILES"/temp/check.* && ! -L "$JOB_RUNTIME_WORK_DIR" ]]; then
+      rm -rf -- "$JOB_RUNTIME_WORK_DIR" || true
+    fi
+    return 1
+  fi
+  UU_TEMP_STATE_DIR="$TEMP_STATE_DIR"
+  UU_CHECK_TEMP_DIR="$CHECK_TEMP_DIR"
+  UU_CHECK_OUTPUT_FILE="$CHECK_OUTPUT_FILE"
+  UU_MAIL_OUTPUT_FILE="$MAIL_OUTPUT_FILE"
+  export UU_TEMP_STATE_DIR UU_CHECK_TEMP_DIR UU_CHECK_OUTPUT_FILE UU_MAIL_OUTPUT_FILE
+  export UU_JOB_RUNTIME_ACTIVE=true
+}
+
+PUBLISH_CHECK_OUTPUT() {
+  local destination="$LOCAL_FILES/check-output" destination_dir temp_file metadata uid gid mode
+  [[ -f "$CHECK_OUTPUT_FILE" ]] || return 0
+  if [[ -L "$destination" ]]; then
+    destination=$(readlink -e -- "$destination") || return 1
+  fi
+  destination_dir=$(dirname -- "$destination")
+  [[ -d "$destination_dir" ]] || return 1
+  temp_file=$(mktemp -- "$destination_dir/.check-output.uu.XXXXXX") || return 1
+  if ! cp -- "$CHECK_OUTPUT_FILE" "$temp_file"; then
+    rm -f -- "$temp_file"
+    return 1
+  fi
+  if [[ -e "$destination" ]]; then
+    metadata=$(stat -c '%u %g %a' -- "$destination") || { rm -f -- "$temp_file"; return 1; }
+    read -r uid gid mode <<< "$metadata"
+    if ! chown "$uid:$gid" "$temp_file" || ! chmod "$mode" "$temp_file"; then
+      rm -f -- "$temp_file"
+      return 1
+    fi
+  else
+    chmod 0644 "$temp_file" || { rm -f -- "$temp_file"; return 1; }
+  fi
+  mv -f -- "$temp_file" "$destination" || { rm -f -- "$temp_file"; return 1; }
 }
 
 # Initial inventory must avoid invoking a package manager in a guest that has
@@ -980,6 +1038,7 @@ CHECK_HOST () {
   local remote_apt_count remote_apt_count_shell remote_rpm_count remote_cluster_target
   local remote_done_value remote_status_attempt HOST_NODE HOST_ID remote_done_error_file remote_status_error_file remote_diagnostics_error_file
   local remote_diagnostics_file remote_diagnostics_local_file remote_diagnostics_attempt
+  local remote_check_setup
   local remote_done_found=false remote_done_transport_rc=0 remote_status_transport_rc=0
   local remote_diagnostics_found=false remote_diagnostics_size=0 remote_diagnostics_transport_rc=0
   local remote_status_found=false remote_status_size=0 remote_json_result=not-checked
@@ -1014,14 +1073,19 @@ CHECK_HOST () {
   remote_status_env=""
   [[ "${UU_INTERNAL_SKIP_HOST_TARGET:-false}" == true ]] && remote_status_env=" UU_INTERNAL_SKIP_HOST_TARGET=true"
   remote_status_validation=""
-  remote_status_file="/tmp/ultimate-updater-remote-status-$$-$RANDOM.json"
+  remote_status_file="$TEMP_STATE_DIR/remote-status-${BASHPID:-$$}-${RANDOM}.json"
   remote_diagnostics_file="$remote_check_dir/status-diagnostics"
-  remote_diagnostics_local_file="/tmp/ultimate-updater-remote-diagnostics-$$-$RANDOM.log"
+  remote_diagnostics_local_file="$TEMP_STATE_DIR/remote-diagnostics-${BASHPID:-$$}-${RANDOM}.log"
   remote_done_error_file="${remote_status_file}.completion.err"
   remote_status_error_file="${remote_status_file}.status.err"
   remote_diagnostics_error_file="${remote_status_file}.diagnostics.err"
-  if ! CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "mkdir -p '$remote_check_dir'" ||
-    ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$LOCAL_FILES/update.conf" "$HOST:$remote_check_dir/update.conf" >/dev/null 2>&1 ||
+  printf -v remote_check_setup 'umask 077; mkdir -- %q' "$remote_check_dir"
+  if ! CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "$remote_check_setup"; then
+    echo -e "${RD}Could not create a private check workspace on remote host $HOST${CL}"
+    CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_END node=$HOST_NODE rc=1 phase=prepare-workspace"
+    return 1
+  fi
+  if ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$LOCAL_FILES/update.conf" "$HOST:$remote_check_dir/update.conf" >/dev/null 2>&1 ||
     ! CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" "$TAG_FILTER_FILE" "$HOST:$remote_check_dir/tag-filter.sh" >/dev/null 2>&1; then
     CHECK_REMOTE_SSH -q -o BatchMode=yes -o ConnectTimeout=5 "$HOST" -p "$SSH_PORT" "rm -rf -- '$remote_check_dir'" >/dev/null 2>&1 || true
     echo -e "${RD}Could not prepare matching check helper on remote host $HOST${CL}"
@@ -1433,7 +1497,7 @@ CONTAINER_CHECK_START () {
     UU_FILTER_SCOPE=check UU_FILTER_ELIGIBLE_IDS="$CONTAINERS" export UU_FILTER_SCOPE UU_FILTER_ELIGIBLE_IDS
   fi
   # Loop through the containers
-  if ! [[ -d $LOCAL_FILES/temp/ ]]; then mkdir $LOCAL_FILES/temp/; fi
+  if ! [[ -d $CHECK_TEMP_DIR/ ]]; then mkdir -p -- "$CHECK_TEMP_DIR"; fi
   for CONTAINER in $CONTAINERS; do
     if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && ! TARGET_SELECTION_ALLOWS check "$CONTAINER" "$CONTAINERS"; then
       continue
@@ -1511,7 +1575,7 @@ CONTAINER_CHECK_START () {
       fi
     fi
   done
-  rm -rf $LOCAL_FILES/temp/temp
+  rm -f -- "$CHECK_TEMP_DIR/temp" "$CHECK_TEMP_DIR/pct-config.error" "$CHECK_TEMP_DIR/hostname.error"
 }
 
 # Container Check
@@ -1540,10 +1604,10 @@ GUEST_CONNECTIVITY_FAILURE() {
 }
 
 CHECK_CONTAINER () {
-  if [[ "$RDU" != true ]]; then
+  if [[ "$RDU" != true || -n "${1:-}" ]]; then
     CONTAINER=$1
   else
-    CONTAINER=$(awk -F'"' '/^CONTAINER=/ {print $2}' $LOCAL_FILES/temp/var)
+    CONTAINER=$(awk -F'"' '/^CONTAINER=/ {print $2}' "$TEMP_STATE_DIR/var")
   fi
   if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
     STATUS_MODEL_CAPTURE_TARGET_GENERATION "$CONTAINER" || true
@@ -1556,23 +1620,23 @@ CHECK_CONTAINER () {
     resolved_guest_name=$(cluster_target_guest_name "$CONTAINER" 2>/dev/null || true)
     [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
   fi
-  if ! mkdir -p -- "$LOCAL_FILES/temp"; then
+  if ! mkdir -p -- "$CHECK_TEMP_DIR"; then
     CHECK_CONTAINER_FAILURE "Could not initialize temporary LXC check directory for $CONTAINER"
     return
   fi
-  if ! pct config "$CONTAINER" > "$LOCAL_FILES/temp/temp" 2>"$LOCAL_FILES/temp/pct-config.error"; then
-    pct_config_error=$(tr '\n' ' ' < "$LOCAL_FILES/temp/pct-config.error" 2>/dev/null | sed 's/[[:space:]]\+/ /g' | cut -c1-300)
+  if ! pct config "$CONTAINER" > "$CHECK_TEMP_DIR/temp" 2>"$CHECK_TEMP_DIR/pct-config.error"; then
+    pct_config_error=$(tr '\n' ' ' < "$CHECK_TEMP_DIR/pct-config.error" 2>/dev/null | sed 's/[[:space:]]\+/ /g' | cut -c1-300)
     CHECK_CONTAINER_FAILURE "Could not read configuration for LXC $CONTAINER${pct_config_error:+: $pct_config_error}"
     return
   fi
-  OS=$(awk '/^ostype/' $LOCAL_FILES/temp/temp | cut -d' ' -f2)
+  OS=$(awk '/^ostype/' "$CHECK_TEMP_DIR/temp" | cut -d' ' -f2)
   OS_DISPLAY="$OS"
-  if ! NAME=$(RUN_PCT_COMMAND "$CONTAINER" hostname 2>"$LOCAL_FILES/temp/hostname.error"); then
+  if ! NAME=$(RUN_PCT_COMMAND "$CONTAINER" hostname 2>"$CHECK_TEMP_DIR/hostname.error"); then
     # The guest hostname is display metadata, not a prerequisite for the
     # package check.  A broken/missing hostname command must not turn an
     # otherwise checkable container into CHECK_COMMAND_FAILED.  Prefer the
     # Proxmox config, then the inventory name, and finally the target ID.
-    NAME=$(awk -F': ' '$1 == "hostname" {print $2; exit}' "$LOCAL_FILES/temp/temp" 2>/dev/null || true)
+    NAME=$(awk -F': ' '$1 == "hostname" {print $2; exit}' "$CHECK_TEMP_DIR/temp" 2>/dev/null || true)
     NAME="${NAME:-$STATUS_MODEL_GUEST_NAME}"
     NAME="${NAME:-$CONTAINER}"
     echo -e "${YL}Could not read hostname for LXC $CONTAINER; using ${NAME} as display name and continuing${CL}"
@@ -2001,10 +2065,10 @@ CHECK_VM () {
   local resolved_guest_name
   REBOOT_REQUIRED=false
   CHECK_SSH_FALLBACK_ERROR=""
-  if [[ "$RDU" != true ]]; then
+  if [[ "$RDU" != true || -n "${1:-}" ]]; then
     VM=$1
   else
-    VM=$(awk -F'"' '/^VM=/ {print $2}' $LOCAL_FILES/temp/var)
+    VM=$(awk -F'"' '/^VM=/ {print $2}' "$TEMP_STATE_DIR/var")
   fi
   if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
     STATUS_MODEL_CAPTURE_TARGET_GENERATION "$VM" || true
@@ -2811,22 +2875,25 @@ PY
 
 # Output to file
 OUTPUT_TO_FILE () {
-  if [[ "$RDU" != true && "$RICM" != true ]]; then
-    touch $LOCAL_FILES/check-output
-    exec > >(tee $LOCAL_FILES/check-output)
-    touch $LOCAL_FILES/mail-output
+  if [[ "$RDU" != true && "$RICM" != true && "${UU_CHECK_OUTPUT_CAPTURE_ONLY:-false}" != true ]]; then
+    touch "$CHECK_OUTPUT_FILE"
+    exec > >(tee "$CHECK_OUTPUT_FILE")
+    touch "$MAIL_OUTPUT_FILE"
   fi
 }
 
 # Exit
 # shellcheck disable=SC2329
 EXIT () {
-  # Create the mail output from the completed check output.
-  if [[ "$RDU" != true && "$RICM" != true && "${UU_DEFER_NOTIFICATION:-false}" != true ]]; then
-    # Close the tee input before waiting for its final writes.
+  if [[ "$RDU" != true && "$RICM" != true ]]; then
+    # Close and drain the run-local tee before publishing or removing its
+    # private output directory, including notification-deferred workers.
     exec 1>/dev/null
     wait
-    if [[ -f "$LOCAL_FILES/check-output" ]]; then
+  fi
+  # Create the mail output from the completed check output.
+  if [[ "$RDU" != true && "$RICM" != true && "${UU_DEFER_NOTIFICATION:-false}" != true ]]; then
+    if [[ -f "$CHECK_OUTPUT_FILE" ]]; then
       local status_notification_sent=false
       # Apply the scheduled-check policy before any legacy renderer can run.
       # This keeps older fallback installations from bypassing the central
@@ -2851,39 +2918,39 @@ EXIT () {
           echo -e "Available Updates:"
           echo -e "S = Security / N = Normal\n"
           if declare -f STATUS_MODEL_STRIP_ANSI >/dev/null 2>&1; then
-            STATUS_MODEL_STRIP_ANSI < "$LOCAL_FILES/check-output"
+            STATUS_MODEL_STRIP_ANSI < "$CHECK_OUTPUT_FILE"
           else
             sed -r \
               -e "s/\x1B\[[0-?]*[ -/]*[@-~]//g" \
               -e "s/\x1B\][^\x07]*(\x07|\x1B\\\\)//g" \
               -e "s/\[[0-9]{1,3}(;[0-9]{1,3})*m//g" |
-              "$LOCAL_FILES/check-output"
+              "$CHECK_OUTPUT_FILE"
           fi
-        } > "$LOCAL_FILES/mail-output"
-        chmod 640 "$LOCAL_FILES/mail-output"
-        if [[ $(stat -c%s "$LOCAL_FILES/mail-output") -gt 46 ]]; then
+        } > "$MAIL_OUTPUT_FILE"
+        chmod 640 "$MAIL_OUTPUT_FILE"
+        if [[ $(stat -c%s "$MAIL_OUTPUT_FILE") -gt 46 ]]; then
           if declare -f STATUS_MODEL_SEND_MULTIPART_MAIL >/dev/null 2>&1; then
             STATUS_MODEL_SEND_MULTIPART_MAIL \
               "Ultimate Updater summary - $HOSTNAME" \
               "$EMAIL_SENDER" \
-              "$EMAIL_USER" < "$LOCAL_FILES/mail-output"
+              "$EMAIL_USER" < "$MAIL_OUTPUT_FILE"
           elif declare -f STATUS_MODEL_SEND_HTML_MAIL >/dev/null 2>&1; then
             STATUS_MODEL_SEND_HTML_MAIL \
               "Ultimate Updater summary - $HOSTNAME" \
               "$EMAIL_SENDER" \
-              "$EMAIL_USER" < "$LOCAL_FILES/mail-output"
+              "$EMAIL_USER" < "$MAIL_OUTPUT_FILE"
           elif declare -f STATUS_MODEL_SEND_TEXT_MAIL >/dev/null 2>&1; then
             STATUS_MODEL_SEND_TEXT_MAIL \
               "Ultimate Updater summary - $HOSTNAME" \
               "$EMAIL_SENDER" \
-              "$EMAIL_USER" < "$LOCAL_FILES/mail-output"
+              "$EMAIL_USER" < "$MAIL_OUTPUT_FILE"
           else
             mail \
               -a 'Content-Type: text/plain; charset=UTF-8' \
               -a 'Content-Transfer-Encoding: 8bit' \
               -r "$EMAIL_SENDER" \
               -s "Ultimate Updater summary - $HOSTNAME" \
-              "$EMAIL_USER" < "$LOCAL_FILES/mail-output"
+              "$EMAIL_USER" < "$MAIL_OUTPUT_FILE"
           fi
         elif [[ "$EMAIL_NO_UPDATES" == true ]]; then
           if declare -f STATUS_MODEL_SEND_MULTIPART_MAIL >/dev/null 2>&1; then
@@ -2915,6 +2982,11 @@ EXIT () {
     declare -f STATUS_MODEL_CLEANUP >/dev/null 2>&1; then
     STATUS_MODEL_CLEANUP
   fi
+  if [[ "$CHECK_RUNTIME_OWNED" == true && -n "$JOB_RUNTIME_WORK_DIR" &&
+    "$JOB_RUNTIME_WORK_DIR" == "$LOCAL_FILES"/temp/check.* && ! -L "$JOB_RUNTIME_WORK_DIR" ]]; then
+    PUBLISH_CHECK_OUTPUT || true
+    rm -rf -- "$JOB_RUNTIME_WORK_DIR" || true
+  fi
 }
 trap EXIT EXIT
 
@@ -2936,8 +3008,20 @@ fi
 
 # Read config
 READ_WRITE_CONFIG
+if ! INITIALIZE_CHECK_RUNTIME_PATHS; then
+  printf 'Could not initialize an isolated check runtime directory.\n' >&2
+  exit 1
+fi
+CHECK_HARD_FAILURE_FILE="$TEMP_STATE_DIR/check.hard-failure"
+CHECK_ZERO_TARGET_FILE="$TEMP_STATE_DIR/check.zero-target"
+CHECK_RUN_META_FILE="$TEMP_STATE_DIR/check.run-meta"
+rm -f -- "$CHECK_HARD_FAILURE_FILE" "$CHECK_ZERO_TARGET_FILE" "$CHECK_RUN_META_FILE"
 STATUS_MODEL_ENABLED=false
 status_model_init_rc=0
+if [[ ! -f "$STATUS_MODEL_SCRIPT" ]]; then
+  CHECK_FAILURE=1
+  mark_check_hard_failure
+fi
 if STATUS_MODEL_INIT; then
   STATUS_MODEL_ENABLED=true
 else

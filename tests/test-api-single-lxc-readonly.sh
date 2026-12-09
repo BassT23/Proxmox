@@ -35,7 +35,9 @@ STATUS_MODEL_RECORD() { CALLS+="record $*"$'\n'; }
 cluster_target_guest_name() { printf 'fixture-lxc\n'; }
 
 LOCAL_FILES=$(dirname -- "$1")
-mkdir -p "$LOCAL_FILES/temp"
+TEMP_STATE_DIR="$LOCAL_FILES/temp"
+CHECK_TEMP_DIR="$TEMP_STATE_DIR/check"
+mkdir -p "$CHECK_TEMP_DIR"
 STOPPED=true
 RUNNING=true
 RDU=false

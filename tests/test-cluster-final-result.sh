@@ -28,6 +28,7 @@ WORK_DIR=$1
 HOSTS_VALUE=$2
 RCS=$3             # space separated exit codes of the per-node runs, in order
 LOCAL_FILES="$WORK_DIR/local"
+CHECK_OUTPUT_FILE="$LOCAL_FILES/check-output"
 mkdir -p "$LOCAL_FILES"
 
 HOSTS=$HOSTS_VALUE

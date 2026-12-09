@@ -3422,10 +3422,12 @@ STATUS_MODEL_SCHEDULED_HEARTBEAT_ELIGIBLE() {
   local check_result="${1:-1}" external_result="${2:-1}"
   local status_file="${3:-${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}}"
   local notification_result="${4:-1}" run_started_at="${5:-}"
+  local zero_target_file="${6:-${UU_TEMP_STATE_DIR:+$UU_TEMP_STATE_DIR/check.zero-target}}"
+  zero_target_file="${zero_target_file:-${status_file}.zero-target}"
 
   STATUS_MODEL_SCHEDULED_HEARTBEAT_CONTEXT || return 1
   [[ "$check_result" == 0 && "$external_result" == 0 && "$notification_result" == 0 ]] || return 1
-  [[ ! -e "${status_file}.zero-target" ]] || return 1
+  [[ ! -e "$zero_target_file" ]] || return 1
   [[ -n "$run_started_at" && -f "$status_file" && ! -L "$status_file" ]] || return 1
 
   python3 - "$status_file" "$run_started_at" <<'PY'

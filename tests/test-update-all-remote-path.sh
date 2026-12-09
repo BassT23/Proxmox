@@ -10,7 +10,7 @@ cp "$ROOT_DIR/job-runner.sh" "$WORK_DIR/local/job-runner.sh"
 cp "$ROOT_DIR/status-model.sh" "$WORK_DIR/local/status-model.sh"
 cp "$ROOT_DIR/ultimate-updater" "$WORK_DIR/local/ultimate-updater"
 chmod 755 "$WORK_DIR/local/job-runner.sh" "$WORK_DIR/local/ultimate-updater"
-for helper in check-updates.sh apt-count.py rpm-count.py package-count.sh; do
+for helper in check-updates.sh apt-count.py rpm-count.py package-count.sh cluster-target.sh; do
   cp "$ROOT_DIR/$helper" "$WORK_DIR/local/$helper"
 done
 touch "$WORK_DIR/local/update-extras.sh" "$WORK_DIR/local/update.conf"
@@ -23,6 +23,17 @@ cat > "$WORK_DIR/local/status.json" <<'JSON'
   {"id":"external-linux","type":"external","name":"external-linux","check_status":"ok","reachable":true,"updates":{"available":0}}
 ]}
 JSON
+cat > "$WORK_DIR/corosync.conf" <<'CONF'
+totem {
+  version: 2
+}
+nodelist {
+  node {
+    name: node2
+    ring0_addr: 10.0.0.2
+  }
+}
+CONF
 cp "$WORK_DIR/local/status.json" "$WORK_DIR/update-snapshot.json"
 python3 - "$WORK_DIR/update-snapshot.json" <<'PY'
 import json
@@ -53,12 +64,12 @@ JSON
 cat > "$WORK_DIR/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
 set -euo pipefail
-command=$(printf '%s\n' "$@" | tail -n 1)
+command="${!#}"
 ref=$(find "$UU_JOB_STATE_DIR/remote" -name '*.ref' -print -quit)
 unit=$(awk -F= '$1 == "unit" {print $2; exit}' "$ref")
 case "$command" in
   *".state"*)
-    printf 'schema_version=1\nunit=%s\ntarget=node-node2\nstate=completed\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=2026-09-22T10:00:09Z\nexit_code=0\ntype=update\nsource=remote\ninteractive=false\n' "$unit"
+    printf 'schema_version=1\nunit=%s\ntarget=node-node2\nstate=completed\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=2026-09-22T10:00:09Z\nexit_code=0\ntype=update\nsource=remote\ninteractive=false\n\n__UU_SYSTEMD_STATUS__\nquery=not-needed\n' "$unit"
     ;;
   *"status.json"*) cat "$REMOTE_STATUS" ;;
   *"post-update-status.rc"*) printf '0\n' ;;
@@ -69,6 +80,7 @@ SSH
 chmod 755 "$WORK_DIR/bin/ssh"
 
 : > "$WORK_DIR/scp.log"
+: > "$WORK_DIR/ssh.log"
 scp() {
   local source
   source=$(printf '%s\n' "$@" | tail -n 2 | head -n 1)
@@ -77,6 +89,7 @@ scp() {
 ssh() {
   local command
   command=$(printf '%s\n' "$@" | tail -n 1)
+  printf '%s\n' "$command" >> "$WORK_DIR/ssh.log"
   [[ "$command" == *"bash -s"* ]] && cat >/dev/null
   return 0
 }
@@ -105,6 +118,10 @@ source "$ROOT_DIR/status-model.sh"
 declare -a PACKAGE_MUTATION_TARGETS=()
 declare -A PACKAGE_MUTATION_KEYS=()
 UPDATE_HOST 10.0.0.2
+
+grep -Fq 'umask 077; mkdir -- /tmp/ultimate-updater-update-node-' "$WORK_DIR/ssh.log"
+grep -Fq 'chmod 0700 -- /tmp/ultimate-updater-update-node-' "$WORK_DIR/ssh.log"
+grep -Fq 'rm -rf -- /tmp/ultimate-updater-update-node-' "$WORK_DIR/ssh.log"
 
 # The remote completion guard requires the exact controller operation ID in
 # every successful imported package result.  Read the ID reserved by the
@@ -142,8 +159,9 @@ ref=$(find "$WORK_DIR/jobs/remote" -name '*.ref' -print -quit)
 
 UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_LOCAL_FILES="$WORK_DIR/local" UU_STATUS_MODEL_FILE="$WORK_DIR/local/status.json" \
   UU_STATUS_MODEL_SCRIPT="$WORK_DIR/local/status-model.sh" \
+  UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf" \
   UU_CHECK_CLI="$WORK_DIR/local/ultimate-updater" \
-  "$WORK_DIR/local/job-runner.sh" list >/dev/null
+  "$WORK_DIR/local/job-runner.sh" list
 
 python3 - "$WORK_DIR/local/status.json" <<'PY'
 import json

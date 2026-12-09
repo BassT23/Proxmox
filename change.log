@@ -9,6 +9,10 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Concurrent update and check workers now keep target markers, temporary
+  command output, post-update artifacts, and in-progress logs in unit-scoped
+  runtime directories; only each worker's own directory is cleaned, while the
+  configured latest log and Welcome Screen output are published atomically.
 - Guest update-result checks now run once after the matching package-mutation
   reservation is completed, so the active mutation window cannot turn a
   successful LXC or VM package update into a rejected check and failed update.

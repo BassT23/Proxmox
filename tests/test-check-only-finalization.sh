@@ -9,6 +9,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 make_fixture() {
   local check_rc=$1
   mkdir -p "$WORK_DIR/local/exit" "$WORK_DIR/local/update" "$WORK_DIR/state"
+  printf 'owned by another runtime path\n' > "$WORK_DIR/local/update/keep"
   printf '#!/usr/bin/env bash\nprintf "CHECK_MARKER\\n"\nexit %s\n' "$check_rc" > "$WORK_DIR/local/check-updates.sh"
   printf '#!/usr/bin/env bash\nprintf "PASSED_MARKER\\n" > "$UU_TEST_WORK/passed.marker"\n' > "$WORK_DIR/local/exit/passed.sh"
   printf '#!/usr/bin/env bash\nprintf "ERROR_MARKER\\n" > "$UU_TEST_WORK/error.marker"\n' > "$WORK_DIR/local/exit/error.sh"
@@ -58,7 +59,7 @@ EOF
   [[ ! -e "$WORK_DIR/passed.marker" ]]
   [[ ! -e "$WORK_DIR/error.marker" ]]
   [[ ! -e "$WORK_DIR/update-mail.marker" ]]
-  [[ ! -d "$WORK_DIR/local/update" ]]
+  grep -Fxq 'owned by another runtime path' "$WORK_DIR/local/update/keep"
 }
 
 run_check_case success 0 0

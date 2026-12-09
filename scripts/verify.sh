@@ -71,6 +71,7 @@ shell_tests=(
   tests/test-remote-stopped-job.sh
   tests/test-remote-update-start-diagnostics.sh
   tests/test-job-conflict-reconcile.sh
+  tests/test-job-runtime-isolation.sh
   tests/test-job-list-cache.sh
   tests/test-global-remote-vm-ssh-staging.sh
   tests/test-apt-check-refresh.sh

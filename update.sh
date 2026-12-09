@@ -51,6 +51,12 @@ BETA_VERSION="${BETA_VERSION:-}"
 VERSION="$PRODUCT_VERSION"
 TEMP_FOLDER="/root/Ultimate-Updater-Temp"
 TEMP_STATE_DIR="${UU_TEMP_STATE_DIR:-$LOCAL_FILES/temp}"
+JOB_RUNTIME_OWNED=false
+JOB_RUNTIME_WORK_DIR="${UU_JOB_WORK_DIR:-}"
+RUNTIME_CANON_LOG_FILE=""
+RUNTIME_CANON_ERROR_LOG_FILE=""
+CHECK_OUTPUT_FILE="${UU_CHECK_OUTPUT_FILE:-$LOCAL_FILES/check-output}"
+MAIL_OUTPUT_FILE="${UU_MAIL_OUTPUT_FILE:-$LOCAL_FILES/mail-output}"
 UPDATE_RUN_STARTED_AT="${UU_UPDATE_RUN_STARTED_AT:-$(date -u '+%Y-%m-%dT%H:%M:%SZ')}"
 CONFIG_FILE="$LOCAL_FILES/update.conf"
 CHECK_SCRIPT="${UU_CHECK_SCRIPT:-$LOCAL_FILES/check-updates.sh}"
@@ -301,7 +307,7 @@ CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE() {
   check_command=ccontainer
   [[ "$kind" == vm ]] && check_command=cvm
 
-  # The check script writes only into LOCAL_FILES/temp and the supplied status
+  # The check script writes only into its run-scoped temp path and supplied status
   # artifacts.  Keep its production helpers read-only and copy only the VM
   # profile needed to resolve the selected guest transport.
   mkdir -p -- "$run_dir/temp" "$run_dir/VMs" || {
@@ -319,7 +325,10 @@ CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE() {
     return 1
   }
 
-  LOCAL_FILES="$run_dir" CONFIG_FILE="$CONFIG_FILE" \
+  LOCAL_FILES="$run_dir" UU_LOCAL_FILES="$run_dir" UU_JOB_WORK_DIR="$run_dir" \
+  UU_TEMP_STATE_DIR="$run_dir/temp" UU_CHECK_OUTPUT_FILE="$run_dir/check-output" \
+  UU_MAIL_OUTPUT_FILE="$run_dir/mail-output" UU_CHECK_OUTPUT_CAPTURE_ONLY=true \
+  UU_JOB_RUNTIME_ACTIVE=true UU_JOB_RUNTIME_MANAGED=true CONFIG_FILE="$CONFIG_FILE" \
   STATUS_MODEL_SCRIPT="$STATUS_MODEL_SCRIPT" STATUS_MODEL_FILE="$status_file" \
   STATUS_MODEL_RECORD_FILE="$record_file" STATUS_MODEL_GENERATION_FILE="$generation_file" \
   STATUS_MODEL_DIAGNOSTICS_FILE="$diagnostics_file" STATUS_MODEL_NODE="$target_node" \
@@ -1566,6 +1575,93 @@ READ_CONFIG () {
   fi
 }
 
+INITIALIZE_JOB_RUNTIME_PATHS() {
+  local runtime_base
+  RUNTIME_CANON_LOG_FILE="$LOG_FILE"
+  RUNTIME_CANON_ERROR_LOG_FILE="$ERROR_LOG_FILE"
+  if [[ -z "$JOB_RUNTIME_WORK_DIR" && -z "${UU_TEMP_STATE_DIR+x}" ]]; then
+    runtime_base="$LOCAL_FILES/temp"
+    mkdir -p -- "$runtime_base" || return 1
+    JOB_RUNTIME_WORK_DIR=$(mktemp -d -- "$runtime_base/update.XXXXXX") || return 1
+    JOB_RUNTIME_OWNED=true
+  fi
+  if [[ -n "$JOB_RUNTIME_WORK_DIR" ]]; then
+    TEMP_STATE_DIR="${UU_TEMP_STATE_DIR:-$JOB_RUNTIME_WORK_DIR/temp}"
+    CHECK_OUTPUT_FILE="${UU_CHECK_OUTPUT_FILE:-$JOB_RUNTIME_WORK_DIR/check-output}"
+    MAIL_OUTPUT_FILE="${UU_MAIL_OUTPUT_FILE:-$JOB_RUNTIME_WORK_DIR/mail-output}"
+    LOG_FILE="${UU_JOB_LOG_FILE:-$JOB_RUNTIME_WORK_DIR/update.log}"
+    ERROR_LOG_FILE="${UU_JOB_ERROR_LOG_FILE:-$JOB_RUNTIME_WORK_DIR/error.log}"
+    UU_JOB_WORK_DIR="$JOB_RUNTIME_WORK_DIR"
+    export UU_JOB_WORK_DIR
+  else
+    TEMP_STATE_DIR="${UU_TEMP_STATE_DIR:-$TEMP_STATE_DIR}"
+    CHECK_OUTPUT_FILE="${UU_CHECK_OUTPUT_FILE:-$TEMP_STATE_DIR/check-output}"
+    MAIL_OUTPUT_FILE="${UU_MAIL_OUTPUT_FILE:-$TEMP_STATE_DIR/mail-output}"
+  fi
+  if ! mkdir -p -- "$TEMP_STATE_DIR"; then
+    if [[ "$JOB_RUNTIME_OWNED" == true && -n "$JOB_RUNTIME_WORK_DIR" &&
+      "$JOB_RUNTIME_WORK_DIR" == "$LOCAL_FILES"/temp/update.* && ! -L "$JOB_RUNTIME_WORK_DIR" ]]; then
+      rm -rf -- "$JOB_RUNTIME_WORK_DIR" || true
+    fi
+    return 1
+  fi
+  UU_TEMP_STATE_DIR="$TEMP_STATE_DIR"
+  UU_CHECK_OUTPUT_FILE="$CHECK_OUTPUT_FILE"
+  UU_MAIL_OUTPUT_FILE="$MAIL_OUTPUT_FILE"
+  export UU_TEMP_STATE_DIR UU_CHECK_OUTPUT_FILE UU_MAIL_OUTPUT_FILE
+  export UU_JOB_RUNTIME_ACTIVE=true
+}
+
+PUBLISH_RUNTIME_FILE() {
+  local source="$1" destination="$2" destination_dir destination_name temp_file metadata uid gid mode
+  [[ -f "$source" && -n "$destination" && "$destination" == /* ]] || return 0
+  if [[ -L "$destination" ]]; then
+    destination=$(readlink -e -- "$destination") || return 1
+  fi
+  destination_dir=$(dirname -- "$destination")
+  destination_name=$(basename -- "$destination")
+  [[ -d "$destination_dir" ]] || return 1
+  temp_file=$(mktemp -- "$destination_dir/.${destination_name}.uu.XXXXXX") || return 1
+  if ! cp -- "$source" "$temp_file"; then
+    rm -f -- "$temp_file"
+    return 1
+  fi
+  if [[ -e "$destination" ]]; then
+    metadata=$(stat -c '%u %g %a' -- "$destination") || {
+      rm -f -- "$temp_file"
+      return 1
+    }
+    read -r uid gid mode <<< "$metadata"
+    if ! chown "$uid:$gid" "$temp_file" || ! chmod "$mode" "$temp_file"; then
+      rm -f -- "$temp_file"
+      return 1
+    fi
+  else
+    chmod 0644 "$temp_file" || { rm -f -- "$temp_file"; return 1; }
+  fi
+  if ! mv -f -- "$temp_file" "$destination"; then
+    rm -f -- "$temp_file"
+    return 1
+  fi
+}
+
+FINALIZE_JOB_RUNTIME() {
+  local rc=0
+  if declare -F STOP_LOGGING >/dev/null 2>&1; then
+    STOP_LOGGING
+  fi
+  if [[ "${UU_JOB_RUNTIME_MANAGED:-false}" != true ]]; then
+    PUBLISH_RUNTIME_FILE "$LOG_FILE" "$RUNTIME_CANON_LOG_FILE" || rc=1
+    PUBLISH_RUNTIME_FILE "$ERROR_LOG_FILE" "$RUNTIME_CANON_ERROR_LOG_FILE" || rc=1
+    PUBLISH_RUNTIME_FILE "$CHECK_OUTPUT_FILE" "$LOCAL_FILES/check-output" || rc=1
+  fi
+  if [[ "$JOB_RUNTIME_OWNED" == true && -n "$JOB_RUNTIME_WORK_DIR" &&
+    "$JOB_RUNTIME_WORK_DIR" == "$LOCAL_FILES"/temp/update.* && ! -L "$JOB_RUNTIME_WORK_DIR" ]]; then
+    rm -rf -- "$JOB_RUNTIME_WORK_DIR" || rc=1
+  fi
+  return "$rc"
+}
+
 GET_BACKUP_STORAGE () {
   local configured_storage storage_status backup_storage
 
@@ -1693,7 +1789,7 @@ FINALIZE_GUEST_POST_UPDATE_STATUS() {
 
   if [[ "$queued" == true && "$WELCOME_SCREEN" == true ]]; then
     echo -e "${OR:-}--- Check Status for Welcome-Screen ---${CL:-}"
-    output_file="$LOCAL_FILES/check-output"
+    output_file="$CHECK_OUTPUT_FILE"
   fi
   CAPTURE_POST_UPDATE_STATUS "$target" "$kind" "$output_file"
   refresh_rc="$POST_UPDATE_STATUS_CAPTURE_RC"
@@ -2364,14 +2460,14 @@ UPDATE_CHECK () {
     echo -e "${OR:-}--- Check Status for Welcome-Screen ---${CL:-}"
     if [[ "$CHOST" == true ]]; then
 #      ssh -q -p "$SSH_PORT" "$HOSTNAME" "\"$LOCAL_FILES/check-updates.sh\" -u chost" | tee -a "$LOCAL_FILES/check-output"
-      STATUS_MODEL_PARTIAL=true "$LOCAL_FILES/check-updates.sh" -u chost | tee -a "$LOCAL_FILES/check-output"
+      STATUS_MODEL_PARTIAL=true "$LOCAL_FILES/check-updates.sh" -u chost | tee -a "$CHECK_OUTPUT_FILE"
       check_rc=${PIPESTATUS[0]}
     elif [[ "$CCONTAINER" == true ]]; then
 #      ssh -q -p "$SSH_PORT" "$HOSTNAME" "\"$LOCAL_FILES/check-updates.sh\" -u ccontainer" | tee -a $LOCAL_FILES/check-output
-      STATUS_MODEL_PARTIAL=true "$LOCAL_FILES/check-updates.sh" -u ccontainer "$CONTAINER" | tee -a "$LOCAL_FILES/check-output"
+      STATUS_MODEL_PARTIAL=true "$LOCAL_FILES/check-updates.sh" -u ccontainer "$CONTAINER" | tee -a "$CHECK_OUTPUT_FILE"
       check_rc=${PIPESTATUS[0]}
     elif [[ "$CVM" == true ]]; then
-      ssh -q -p "$SSH_PORT" "$HOSTNAME" "STATUS_MODEL_PARTIAL=true \"$LOCAL_FILES/check-updates.sh\" -u cvm \"$VM\"" | tee -a $LOCAL_FILES/check-output
+      ssh -q -p "$SSH_PORT" "$HOSTNAME" "STATUS_MODEL_PARTIAL=true \"$LOCAL_FILES/check-updates.sh\" -u cvm \"$VM\"" | tee -a "$CHECK_OUTPUT_FILE"
       check_rc=${PIPESTATUS[0]}
     fi
   fi
@@ -2613,7 +2709,7 @@ HOST_UPDATE_START () {
       printf 'host:%s ' "$host_node"
     done)" export UU_FILTER_SCOPE UU_FILTER_ELIGIBLE_IDS
   fi
-  if [[ "$RICM" != true ]]; then true > $LOCAL_FILES/check-output; fi
+  if [[ "$RICM" != true ]]; then true > "$CHECK_OUTPUT_FILE"; fi
   for HOST in $HOSTS; do
     if declare -f cluster_target_node_for_host >/dev/null 2>&1; then
       HOST_NODE=$(cluster_target_node_for_host "$HOST")
@@ -2677,7 +2773,7 @@ UPDATE_HOST () {
   local remote_update_env="" remote_handoff_env=""
   local remote_operation_id=""
   local remote_workspace="" remote_job_unit="" remote_state_dir=""
-  local remote_started_at="" remote_finished_at="" remote_state=""
+  local remote_started_at="" remote_finished_at="" remote_state="" remote_workspace_setup=""
   local remote_finalize_command="" remote_handoff_rc=0
   local apt_count_file rpm_count_file package_count_file product_metadata_file source
   REQUIRE_PACKAGE_DATA_INVALIDATION || return 1
@@ -2715,7 +2811,10 @@ UPDATE_HOST () {
     remote_state_dir="${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}"
     remote_started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
     printf -v remote_handoff_env \
-      'UU_REMOTE_NODE_HANDOFF=true UU_REMOTE_WORK_DIR=%q UU_REMOTE_STATE_DIR=%q UU_REMOTE_JOB_UNIT=%q WELCOME_SCREEN=true ' \
+      'UU_LOCAL_FILES=%q LOCAL_FILES=%q UU_JOB_WORK_DIR=%q UU_TEMP_STATE_DIR=%q UU_CHECK_OUTPUT_FILE=%q UU_MAIL_OUTPUT_FILE=%q UU_JOB_LOG_FILE=%q UU_JOB_ERROR_LOG_FILE=%q UU_JOB_RUNTIME_ACTIVE=true UU_JOB_RUNTIME_MANAGED=true UU_REMOTE_NODE_HANDOFF=true UU_REMOTE_WORK_DIR=%q UU_REMOTE_STATE_DIR=%q UU_REMOTE_JOB_UNIT=%q WELCOME_SCREEN=true ' \
+      "$remote_workspace" "$remote_workspace" "$remote_workspace" "$remote_workspace/temp" \
+      "$remote_workspace/check-output" "$remote_workspace/mail-output" \
+      "$remote_workspace/update.log" "$remote_workspace/error.log" \
       "$remote_workspace" "$remote_state_dir" "$remote_job_unit"
     if [[ "${UU_API_ACTION:-}" == update ]]; then
       remote_update_env+='UU_API_ACTION=update UU_NONINTERACTIVE=true UU_API_REBOOT_ALLOWED=false '
@@ -2724,14 +2823,20 @@ UPDATE_HOST () {
     fi
     printf -v operation_env 'UU_PACKAGE_MUTATION_OPERATION_ID=%q ' "$remote_operation_id"
     remote_update_env+="$operation_env"
-    ssh -q -p "$SSH_PORT" "$HOST" mkdir -p $LOCAL_FILES/temp
-    ssh -q -p "$SSH_PORT" "$HOST" "mkdir -p $(printf '%q' "$remote_workspace") $(printf '%q' "$remote_state_dir")"
-    ssh -q -p "$SSH_PORT" "$HOST" "if [[ -f $LOCAL_FILES/update.conf ]]; then cp -p $LOCAL_FILES/update.conf $LOCAL_FILES/update.conf.uu-backup; else rm -f $LOCAL_FILES/update.conf.uu-backup; fi"
-    scp "$0" "$HOST":$LOCAL_FILES/update
-    scp $LOCAL_FILES/update-extras.sh "$HOST":$LOCAL_FILES/update-extras.sh
-    scp $LOCAL_FILES/update.conf "$HOST":$LOCAL_FILES/update.conf
+    printf -v remote_workspace_setup \
+      'umask 077; mkdir -- %q || exit $?; if mkdir -p -- %q %q %q && chmod 0700 -- %q %q %q; then exit 0; else rc=$?; rm -rf -- %q; exit "$rc"; fi' \
+      "$remote_workspace" "$remote_workspace/temp" "$remote_workspace/exit" "$remote_state_dir" \
+      "$remote_workspace" "$remote_workspace/temp" "$remote_workspace/exit" "$remote_workspace"
+    if ! ssh -q -p "$SSH_PORT" "$HOST" "$remote_workspace_setup"; then
+      printf 'Could not create a private remote updater workspace for %s; update handoff aborted.\n' "$HOST" >&2
+      UPDATE_FAILURE=true
+      return 6
+    fi
+    scp "$0" "$HOST:$remote_workspace/update.sh"
+    scp "$LOCAL_FILES/update-extras.sh" "$HOST:$remote_workspace/update-extras.sh"
+    scp "$LOCAL_FILES/update.conf" "$HOST:$remote_workspace/update.conf"
     if [[ -f $LOCAL_FILES/update.conf.dist ]]; then
-      scp $LOCAL_FILES/update.conf.dist "$HOST":$LOCAL_FILES/update.conf.dist
+      scp "$LOCAL_FILES/update.conf.dist" "$HOST:$remote_workspace/update.conf.dist"
     fi
     apt_count_file="$LOCAL_FILES/apt-count.py"
     apt_count_shell_file="$LOCAL_FILES/apt-count.sh"
@@ -2752,37 +2857,39 @@ UPDATE_HOST () {
       "$apt_count_file" "$apt_count_shell_file" "$rpm_count_file" "$package_count_file" \
       "$product_metadata_file"; do
       [[ -f "$source" ]] || continue
-      scp "$source" "$HOST:$LOCAL_FILES/$(basename -- "$source")"
+      scp "$source" "$HOST:$remote_workspace/$(basename -- "$source")"
     done
     if [[ -f "$LOCAL_FILES/notification-apprise.py" ]]; then
-      scp "$LOCAL_FILES/notification-apprise.py" "$HOST:$LOCAL_FILES/notification-apprise.py"
+      scp "$LOCAL_FILES/notification-apprise.py" "$HOST:$remote_workspace/notification-apprise.py"
     fi
-    if [[ -f "$LOCAL_FILES/check-output" ]]; then
-      scp "$LOCAL_FILES/check-output" "$HOST:$LOCAL_FILES/check-output"
+    if [[ -d "$LOCAL_FILES/VMs" ]]; then
+      scp -r "$LOCAL_FILES/VMs/" "$HOST:$remote_workspace/"
     fi
-    scp /etc/ultimate-updater/temp/exec_host "$HOST":/etc/ultimate-updater/temp
-    scp -r $LOCAL_FILES/VMs/ "$HOST":$LOCAL_FILES/
     if [[ -f $LOCAL_FILES/tag-filter.sh ]]; then
-      scp $LOCAL_FILES/tag-filter.sh "$HOST":$LOCAL_FILES/tag-filter.sh
+      scp "$LOCAL_FILES/tag-filter.sh" "$HOST:$remote_workspace/tag-filter.sh"
     fi
     if [[ -f "$LOCAL_FILES/target-selection.sh" ]]; then
-      scp "$LOCAL_FILES/target-selection.sh" "$HOST":$LOCAL_FILES/target-selection.sh
+      scp "$LOCAL_FILES/target-selection.sh" "$HOST:$remote_workspace/target-selection.sh"
     fi
     if [[ "$USE_INTERNAL_TARGET_SELECTION" == true && -f "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" ]]; then
-      scp "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" "$HOST":$LOCAL_FILES/target-selection.json
+      scp "${UU_TARGET_SELECTION_FILE:-$LOCAL_FILES/target-selection.json}" "$HOST:$remote_workspace/target-selection.json"
     fi
     if [[ -f "$LOCAL_FILES/target-runtime.sh" ]]; then
-      scp "$LOCAL_FILES/target-runtime.sh" "$HOST":$LOCAL_FILES/target-runtime.sh
+      scp "$LOCAL_FILES/target-runtime.sh" "$HOST:$remote_workspace/target-runtime.sh"
     fi
     if [[ -f "$LOCAL_FILES/internal-ssh.sh" ]]; then
-      scp "$LOCAL_FILES/internal-ssh.sh" "$HOST":$LOCAL_FILES/internal-ssh.sh
+      scp "$LOCAL_FILES/internal-ssh.sh" "$HOST:$remote_workspace/internal-ssh.sh"
     fi
     if [[ -f "$LOCAL_FILES/cluster-target.sh" ]]; then
-      scp "$LOCAL_FILES/cluster-target.sh" "$HOST":$LOCAL_FILES/cluster-target.sh
+      scp "$LOCAL_FILES/cluster-target.sh" "$HOST:$remote_workspace/cluster-target.sh"
     fi
     if [[ -f "$LOCAL_FILES/qga-guest-exec.sh" ]]; then
-      scp "$LOCAL_FILES/qga-guest-exec.sh" "$HOST":$LOCAL_FILES/qga-guest-exec.sh
+      scp "$LOCAL_FILES/qga-guest-exec.sh" "$HOST:$remote_workspace/qga-guest-exec.sh"
     fi
+    for source in "$LOCAL_FILES/exit/error.sh" "$LOCAL_FILES/exit/passed.sh"; do
+      [[ -f "$source" ]] || continue
+      scp "$source" "$HOST:$remote_workspace/exit/$(basename -- "$source")"
+    done
   fi
   if EFFECTIVE_HEADLESS; then
     ssh -q -p "$SSH_PORT" "$HOST" "${remote_update_env}${remote_handoff_env}bash -s" < "$0" -- "-s -c host"
@@ -2805,8 +2912,8 @@ UPDATE_HOST () {
         remote_state=failed
       fi
       printf -v remote_finalize_command \
-        'set -e; [[ -s %q/status.json ]] || exit 86; cp -- %q/status.json %q/status.json; printf %q %q > %q/post-update-status.rc; { printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; } > %q/%q.state' \
-        "$LOCAL_FILES" "$LOCAL_FILES" "$remote_workspace" \
+        'set -e; [[ -s %q/status.json ]] || exit 86; printf %q %q > %q/post-update-status.rc; { printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; printf %q %q; } > %q/%q.state' \
+        "$remote_workspace" \
         '%s\n' "$REMOTE_UPDATE_STATUS" "$remote_workspace" \
         '%s\n' schema_version=1 \
         '%s\n' "unit=$remote_job_unit" \
@@ -2836,11 +2943,10 @@ UPDATE_HOST () {
     # node to initiate a reverse SCP can fail when the controller host key is
     # not present in the remote root user's known_hosts.
     if [[ "$WELCOME_SCREEN" == true ]]; then
-      if ! scp "$HOST:$LOCAL_FILES/check-output" "$LOCAL_FILES/check-output"; then
+      if ! scp "$HOST:$remote_workspace/check-output" "$CHECK_OUTPUT_FILE"; then
         echo -e "${RD:-}⚠ Could not retrieve check-output from remote host $HOST${CL:-}" >&2
       fi
     fi
-    ssh -q -p "$SSH_PORT" "$HOST" "if [[ -f $LOCAL_FILES/update.conf.uu-backup ]]; then mv -f $LOCAL_FILES/update.conf.uu-backup $LOCAL_FILES/update.conf; else rm -f $LOCAL_FILES/update.conf; fi"
   fi
   if [[ "${host_node,,}" != "${local_node,,}" ]]; then
     # Keep the controller reservation intact until the validated remote
@@ -4042,7 +4148,7 @@ UPDATE_VM_QEMU_WINDOWS () {
       # guest job identity for a later read-only recovery and let job-runner
       # publish an unresolved state instead of a false installation failure.
       local unresolved_dir unresolved_file
-      unresolved_dir="${UU_REMOTE_WORK_DIR:-${LOCAL_FILES:-/etc/ultimate-updater}/temp}"
+      unresolved_dir="${UU_TEMP_STATE_DIR:-${UU_REMOTE_WORK_DIR:-${LOCAL_FILES:-/etc/ultimate-updater}/temp}}"
       unresolved_file="$unresolved_dir/windows-update-unresolved"
       mkdir -p -- "$unresolved_dir" 2>/dev/null || true
       {
@@ -4062,6 +4168,10 @@ UPDATE_VM_QEMU_WINDOWS () {
 
 ## General ##
 if ! READ_CONFIG; then
+  exit 1
+fi
+if ! INITIALIZE_JOB_RUNTIME_PATHS; then
+  printf 'Could not initialize an isolated updater runtime directory.\n' >&2
   exit 1
 fi
 
@@ -4085,7 +4195,7 @@ OUTPUT_TO_FILE () {
   if [[ -f "/etc/update-motd.d/01-welcome-screen" && -x "/etc/update-motd.d/01-welcome-screen" ]]; then
     WELCOME_SCREEN=true
     if [[ "$RICM" != true ]]; then
-      touch $LOCAL_FILES/check-output
+      touch "$CHECK_OUTPUT_FILE"
     fi
   fi
 }
@@ -4238,7 +4348,7 @@ fi
 # shellcheck disable=SC2329
 EXIT () {
   EXIT_CODE=$?
-  local warning_rc="${UPDATE_WARNING_RC:-10}"
+  local warning_rc="${UPDATE_WARNING_RC:-10}" remote_output_temp remote_output_move
   if declare -f CLEAR_PACKAGE_MUTATION_RESERVATIONS >/dev/null 2>&1; then
     CLEAR_PACKAGE_MUTATION_RESERVATIONS
   fi
@@ -4247,12 +4357,17 @@ EXIT () {
   fi
   # Avoid copying check-output back to the same host. Remote cluster
   # updates are collected by the initiating node after the remote run.
-  if [[ "$WELCOME_SCREEN" == true && -n "$EXEC_HOST" && "$HOSTNAME" != "$EXEC_HOST" ]]; then
-    scp "$LOCAL_FILES"/check-output "$EXEC_HOST":"$LOCAL_FILES"/check-output
+  if [[ "$WELCOME_SCREEN" == true && -n "$EXEC_HOST" && "$HOSTNAME" != "$EXEC_HOST" &&
+    "${UU_REMOTE_NODE_HANDOFF:-false}" != true ]]; then
+    remote_output_temp="$LOCAL_FILES/.check-output.$$.${RANDOM}"
+    printf -v remote_output_move 'mv -f -- %q %q' "$remote_output_temp" "$LOCAL_FILES/check-output"
+    if scp "$CHECK_OUTPUT_FILE" "$EXEC_HOST:$remote_output_temp"; then
+      ssh -q "$EXEC_HOST" "$remote_output_move" || true
+    fi
   fi
   if [[ "${INITIAL_INVENTORY_CLI:-false}" == true ]]; then
     rm -f -- "${TEMP_STATE_DIR:?}/var"
-    rm -rf "$LOCAL_FILES"/update
+    FINALIZE_JOB_RUNTIME || true
     exit "$EXIT_CODE"
   fi
   # Check-only runs own their notification and final status handling.
@@ -4265,6 +4380,7 @@ EXIT () {
     :
   # Exit without echo
   elif [[ "$EXIT_CODE" == 2 ]]; then
+    FINALIZE_JOB_RUNTIME || true
     exit
   # Update Finish
   elif [[ "$EXIT_CODE" == "$warning_rc" ]]; then
@@ -4290,7 +4406,7 @@ EXIT () {
     if [[ "$RICM" != true ]]; then
       if [[ -f $ERROR_LOG_FILE && -s $ERROR_LOG_FILE ]]; then
         echo -e "${OR:-}❌ Finished, with errors.${CL:-}\n"
-        echo -e "Please checkout $ERROR_LOG_FILE"
+        echo -e "Please checkout ${RUNTIME_CANON_ERROR_LOG_FILE:-$ERROR_LOG_FILE}"
         echo
         CLEAN_LOGFILE
         if [[ "${NON_UPDATE_COMMAND:-false}" != true && "${SELF_UPDATE_RUN:-false}" != true && "${UU_DEFER_UPDATE_MAIL:-false}" != true ]]; then
@@ -4359,8 +4475,7 @@ EXIT () {
   fi
   sleep 3
   rm -f -- "${TEMP_STATE_DIR:?}/var"
-  rm -rf "$LOCAL_FILES"/update
-  if [[ -f "$TEMP_STATE_DIR/exec_host" && "$HOSTNAME" != "$EXEC_HOST" ]]; then rm -rf "$LOCAL_FILES"; fi
+  FINALIZE_JOB_RUNTIME || true
   exit "$EXIT_CODE"
 }
 trap EXIT EXIT
@@ -4375,7 +4490,6 @@ fi
 
 # Run
 export TERM=xterm-256color
-if ! [[ -d "$TEMP_STATE_DIR" ]]; then mkdir -p "$TEMP_STATE_DIR"; fi
 OUTPUT_TO_FILE
 IP=$(hostname -i | cut -d ' ' -f1)
 ARGUMENTS "$@"

@@ -8,7 +8,7 @@ UPDATE_SH="$ROOT_DIR/update.sh"
 # Remote cluster updates must pull check-output from the remote node after the
 # remote run instead of depending on reverse SSH from that node.
 grep -Fq \
-  'scp "$HOST:$LOCAL_FILES/check-output" "$LOCAL_FILES/check-output"' \
+  'scp "$HOST:$remote_workspace/check-output" "$CHECK_OUTPUT_FILE"' \
   "$UPDATE_SH"
 
 # EXIT must never attempt an SCP to the local host itself.

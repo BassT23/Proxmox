@@ -60,5 +60,6 @@ PY
 grep -Fq 'CHECK all systems failed: No targets were checked.' "$ROOT_DIR/ultimate-updater"
 grep -Fq 'STATUS_MODEL_MARK_ZERO_TARGETS' "$ROOT_DIR/check-updates.sh"
 grep -Fq 'targets checked' "$ROOT_DIR/ultimate-updater"
-grep -Fq 'STATUS_FILE}.zero-target' "$ROOT_DIR/ultimate-updater"
+grep -Fq 'check_run_sidecar zero-target' "$ROOT_DIR/ultimate-updater"
+grep -Fq 'UU_TEMP_STATE_DIR/check.zero-target' "$ROOT_DIR/status-model.sh"
 echo 'status model zero-target safety tests: PASS'

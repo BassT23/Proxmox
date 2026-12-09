@@ -308,6 +308,136 @@ valid_unit() {
   [[ "$1" =~ ^ultimate-updater-(update|check|reboot)-[A-Za-z0-9_.-]+$ ]]
 }
 
+job_runtime_dir() {
+  valid_unit "$1" || return 2
+  printf '%s/runtime/%s\n' "$JOB_STATE_DIR" "$1"
+}
+
+JOB_RUNTIME_ACTIVE_DIR=""
+
+job_runtime_cleanup() {
+  local unit="$1" directory marker
+  valid_unit "$unit" || return 2
+  directory=$(job_runtime_dir "$unit") || return 2
+  [[ "$directory" == "$JOB_STATE_DIR/runtime/$unit" && -d "$directory" && ! -L "$directory" ]] || return 0
+  marker=$(cat -- "$directory/.unit" 2>/dev/null || true)
+  [[ "$marker" == "$unit" ]] || return 0
+  rm -rf -- "$directory"
+}
+
+job_runtime_exit_cleanup() {
+  local rc=$? unit marker
+  if [[ -n "$JOB_RUNTIME_ACTIVE_DIR" ]]; then
+    unit=${JOB_RUNTIME_ACTIVE_DIR##*/}
+    marker=$(cat -- "$JOB_RUNTIME_ACTIVE_DIR/.unit" 2>/dev/null || true)
+    if [[ "$marker" == "$unit" && -d "$JOB_RUNTIME_ACTIVE_DIR" && ! -L "$JOB_RUNTIME_ACTIVE_DIR" ]]; then
+      publish_job_runtime_outputs "$JOB_RUNTIME_ACTIVE_DIR" || true
+    fi
+    job_runtime_cleanup "$unit" || true
+    JOB_RUNTIME_ACTIVE_DIR=""
+  fi
+  exit "$rc"
+}
+
+job_runtime_publish_file() {
+  local source="$1" destination="$2" destination_dir destination_name temp_file
+  local uid gid mode current
+  [[ -f "$source" && -n "$destination" && "$destination" == /* ]] || return 0
+  if [[ -L "$destination" ]]; then
+    destination=$(readlink -e -- "$destination") || return 1
+  fi
+  destination_dir=$(dirname -- "$destination")
+  destination_name=$(basename -- "$destination")
+  [[ -d "$destination_dir" ]] || return 1
+  temp_file=$(mktemp -- "$destination_dir/.${destination_name}.uu.XXXXXX") || return 1
+  if ! cp -- "$source" "$temp_file"; then
+    rm -f -- "$temp_file"
+    return 1
+  fi
+  if [[ -e "$destination" ]]; then
+    current=$(stat -c '%u %g %a' -- "$destination") || {
+      rm -f -- "$temp_file"
+      return 1
+    }
+    read -r uid gid mode <<< "$current"
+    if ! chown "$uid:$gid" "$temp_file" || ! chmod "$mode" "$temp_file"; then
+      rm -f -- "$temp_file"
+      return 1
+    fi
+  else
+    chmod 0644 "$temp_file" || { rm -f -- "$temp_file"; return 1; }
+  fi
+  if ! mv -f -- "$temp_file" "$destination"; then
+    rm -f -- "$temp_file"
+    return 1
+  fi
+}
+
+publish_job_runtime_outputs() {
+  local directory="$1" local_files config log_file error_log_file
+  local_files="${UU_LOCAL_FILES:-/etc/ultimate-updater}"
+  config="${UU_UPDATE_CONFIG_FILE:-$local_files/update.conf}"
+  [[ -f "$config" ]] || config="${UPDATE_CONFIG_FILE:-$config}"
+  log_file=$(awk -F'"' '/^LOG_FILE=/ {print $2; exit}' "$config" 2>/dev/null || true)
+  error_log_file=$(awk -F'"' '/^ERROR_LOG_FILE=/ {print $2; exit}' "$config" 2>/dev/null || true)
+  if [[ -f "$directory/check-output" ]]; then
+    job_runtime_publish_file "$directory/check-output" "$local_files/check-output" ||
+      printf 'Could not atomically publish the completed job check output.\n' >&2
+  fi
+  if [[ -n "$log_file" && -f "$directory/update.log" ]]; then
+    job_runtime_publish_file "$directory/update.log" "$log_file" ||
+      printf 'Could not atomically publish the completed job log.\n' >&2
+  fi
+  if [[ -n "$error_log_file" && -f "$directory/error.log" ]]; then
+    job_runtime_publish_file "$directory/error.log" "$error_log_file" ||
+      printf 'Could not atomically publish the completed job error log.\n' >&2
+  fi
+}
+
+run_with_job_runtime() {
+  local unit="$1" handler="$2" directory rc
+  shift 2
+  valid_unit "$unit" || return 2
+  directory=$(job_runtime_dir "$unit") || return 2
+  mkdir -p -- "$JOB_STATE_DIR/runtime" || return 1
+  [[ ! -L "$JOB_STATE_DIR/runtime" ]] || return 1
+  (umask 077; mkdir -- "$directory") || {
+    printf 'Job runtime directory is already present or unavailable: %s\n' "$unit" >&2
+    return 1
+  }
+  printf '%s\n' "$unit" > "$directory/.unit" || {
+    rmdir -- "$directory" 2>/dev/null || true
+    return 1
+  }
+  mkdir -- "$directory/temp" || {
+    job_runtime_cleanup "$unit" || true
+    return 1
+  }
+  chmod 0700 "$directory" "$directory/temp" || {
+    job_runtime_cleanup "$unit" || true
+    return 1
+  }
+  JOB_RUNTIME_ACTIVE_DIR="$directory"
+  trap 'job_runtime_exit_cleanup' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  export UU_JOB_WORK_DIR="$directory"
+  export UU_TEMP_STATE_DIR="$directory/temp"
+  export UU_CHECK_OUTPUT_FILE="$directory/check-output"
+  export UU_MAIL_OUTPUT_FILE="$directory/mail-output"
+  export UU_JOB_LOG_FILE="$directory/update.log"
+  export UU_JOB_ERROR_LOG_FILE="$directory/error.log"
+  export UU_JOB_RUNTIME_ACTIVE=true UU_JOB_RUNTIME_MANAGED=true
+  "$handler" "$unit" "$@"
+  rc=$?
+  publish_job_runtime_outputs "$directory" || true
+  job_runtime_cleanup "$unit" || true
+  JOB_RUNTIME_ACTIVE_DIR=""
+  trap - EXIT HUP INT TERM
+  return "$rc"
+}
+
 valid_remote_value() {
   [[ -n "$1" && "$1" != *[!A-Za-z0-9_.:-]* ]]
 }
@@ -1231,7 +1361,7 @@ running_job_conflict() {
 }
 
 windows_unresolved_file() {
-  printf '%s/windows-update-unresolved' "${UU_REMOTE_WORK_DIR:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/temp}"
+  printf '%s/windows-update-unresolved' "${UU_TEMP_STATE_DIR:-${UU_REMOTE_WORK_DIR:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/temp}}"
 }
 
 acquire_start_lock() {
@@ -1832,7 +1962,7 @@ run_job() {
   fi
   terminal_state="failed"
   if [[ "$exit_code" -eq 0 ]]; then
-    captured_status_file="${UU_REMOTE_WORK_DIR:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/temp}/post-update-status.rc"
+    captured_status_file="${UU_REMOTE_WORK_DIR:-${UU_TEMP_STATE_DIR:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/temp}}/post-update-status.rc"
     if [[ "$target" =~ ^[0-9]+$ && -f "$captured_status_file" ]]; then
       captured_status_rc=$(cat "$captured_status_file" 2>/dev/null || printf '1')
       [[ "$captured_status_rc" =~ ^[0-9]+$ ]] || captured_status_rc=1
@@ -1886,7 +2016,7 @@ run_job() {
     fi
     send_update_notification "$STATUS_MODEL_FILE" "$started"
   elif [[ "$exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
-    captured_status_file="${UU_REMOTE_WORK_DIR:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/temp}/post-update-status.rc"
+    captured_status_file="${UU_REMOTE_WORK_DIR:-${UU_TEMP_STATE_DIR:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/temp}}/post-update-status.rc"
     captured_status_rc=""
     if [[ -f "$captured_status_file" ]]; then
       captured_status_rc=$(cat "$captured_status_file" 2>/dev/null || printf '')
@@ -2835,7 +2965,7 @@ case "${1:-}" in
     ;;
   run)
     [[ $# -eq 4 ]] || { usage >&2; exit 2; }
-    run_job "$2" "$3" "$4"
+    run_with_job_runtime "$2" run_job "$3" "$4"
     ;;
   recover)
     [[ $# -eq 2 ]] || { usage >&2; exit 2; }
@@ -2843,19 +2973,19 @@ case "${1:-}" in
     ;;
   recover-local)
     [[ $# -eq 4 ]] || { usage >&2; exit 2; }
-    recover_local_job "$2" "$3" "$4"
+    run_with_job_runtime "$2" recover_local_job "$3" "$4"
     ;;
   run-global)
     [[ $# -eq 3 ]] || { usage >&2; exit 2; }
-    run_global_job "$2" "$3"
+    run_with_job_runtime "$2" run_global_job "$3"
     ;;
   run-check)
     [[ $# -eq 5 ]] || { usage >&2; exit 2; }
-    run_check_job "$2" "$3" "$4" "$5"
+    run_with_job_runtime "$2" run_check_job "$3" "$4" "$5"
     ;;
   run-selfupdate)
     [[ $# -eq 4 ]] || { usage >&2; exit 2; }
-    run_selfupdate_job "$2" "$3" "$4"
+    run_with_job_runtime "$2" run_selfupdate_job "$3" "$4"
     ;;
   start-reboot)
     [[ $# -eq 8 ]] || { usage >&2; exit 2; }

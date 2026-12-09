@@ -18,6 +18,9 @@ cat > "$WORK_DIR/harness.sh" <<'HARNESS'
 set -euo pipefail
 LOCAL_FILES="$PWD/remote-run"
 mkdir -p "$LOCAL_FILES"
+TEMP_STATE_DIR="$LOCAL_FILES/job-temp"
+CHECK_TEMP_DIR="$TEMP_STATE_DIR/check"
+mkdir -p "$CHECK_TEMP_DIR"
 CONTAINER=200
 RDU=false
 STATUS_MODEL_NODE=node2
@@ -53,7 +56,7 @@ source "$PWD/check-container.sh"
 source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
 CHECK_CONTAINER 200
-test -f "$LOCAL_FILES/temp/temp"
+test -f "$CHECK_TEMP_DIR/temp"
 grep -Fq '200 lxc pct true Debian GNU/Linux 12 (bookworm)' "$STATUS_MODEL_RECORD_FILE"
 HARNESS
 chmod 750 "$WORK_DIR/harness.sh"
@@ -61,7 +64,7 @@ chmod 750 "$WORK_DIR/harness.sh"
 
 # Match the shell parameter syntax literally in the source assertion.
 # shellcheck disable=SC2016
-grep -Fq 'mkdir -p -- "$LOCAL_FILES/temp"' "$ROOT_DIR/check-updates.sh"
+grep -Fq 'mkdir -p -- "$CHECK_TEMP_DIR"' "$ROOT_DIR/check-updates.sh"
 echo 'remote LXC single-check temp-directory regression: PASS'
 
 # A guest hostname is display metadata. If pct exec hostname fails but the
@@ -71,6 +74,9 @@ cat > "$WORK_DIR/hostname-fallback.sh" <<'HARNESS'
 set -euo pipefail
 LOCAL_FILES="$PWD/remote-run"
 mkdir -p "$LOCAL_FILES"
+TEMP_STATE_DIR="$LOCAL_FILES/job-temp"
+CHECK_TEMP_DIR="$TEMP_STATE_DIR/check"
+mkdir -p "$CHECK_TEMP_DIR"
 CONTAINER=230
 RDU=false
 STATUS_MODEL_NODE=node2
@@ -129,6 +135,9 @@ cat > "$WORK_DIR/apt-failure.sh" <<'HARNESS'
 set -euo pipefail
 LOCAL_FILES="$PWD/remote-run"
 mkdir -p "$LOCAL_FILES"
+TEMP_STATE_DIR="$LOCAL_FILES/job-temp"
+CHECK_TEMP_DIR="$TEMP_STATE_DIR/check"
+mkdir -p "$CHECK_TEMP_DIR"
 CONTAINER=211
 RDU=false
 STATUS_MODEL_NODE=node2

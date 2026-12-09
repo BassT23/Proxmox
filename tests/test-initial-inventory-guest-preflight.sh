@@ -19,7 +19,9 @@ set -euo pipefail
 
 LOG_FILE=${LOG_FILE:?}
 LOCAL_FILES="$PWD"
-mkdir -p "$LOCAL_FILES/temp"
+TEMP_STATE_DIR="$LOCAL_FILES/temp"
+CHECK_TEMP_DIR="$TEMP_STATE_DIR/check"
+mkdir -p "$CHECK_TEMP_DIR"
 INITIAL_INVENTORY=true
 RDU=false
 CHECK_URL=example.invalid

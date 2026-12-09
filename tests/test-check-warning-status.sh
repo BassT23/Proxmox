@@ -93,6 +93,7 @@ status_file="$WORK_DIR/status.json"
 cat > "$status_file" <<'EOF'
 {"targets":[{"id":"external-linux","check_status":"offline","error":{"code":"SSH_UNREACHABLE"}}]}
 EOF
+eval "$(sed -n '/^check_run_sidecar()/,/^}/p' "$ROOT_DIR/ultimate-updater")"
 eval "$(sed -n '/^status_has_target_failures()/,/^run_check()/p' "$ROOT_DIR/ultimate-updater" | sed '$d')"
 # shellcheck disable=SC2034 # consumed by the functions loaded from the CLI.
 STATUS_FILE="$status_file"

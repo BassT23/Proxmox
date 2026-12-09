@@ -1583,16 +1583,32 @@ else:
 PY
 }
 
+check_run_sidecar() {
+  local kind="$1" configured="" suffix
+  case "$kind" in
+    hard-failure|zero-target|run-meta) ;;
+    *) return 2 ;;
+  esac
+  suffix="check.$kind"
+  if [[ -n "${UU_TEMP_STATE_DIR:-}" ]]; then
+    configured="$UU_TEMP_STATE_DIR/$suffix"
+  else
+    configured="$STATUS_FILE.$kind"
+  fi
+  printf '%s\n' "$configured"
+}
+
 print_global_check_summary() {
   local check_result="$1" external_result="$2"
-  local zero_target_file="${STATUS_FILE}.zero-target"
+  local zero_target_file run_meta_file
+  zero_target_file=$(check_run_sidecar zero-target)
+  run_meta_file=$(check_run_sidecar run-meta)
   if [[ -e "$zero_target_file" ]]; then
     rm -f -- "$zero_target_file"
-    rm -f -- "${STATUS_FILE}.run-meta"
+    rm -f -- "$run_meta_file"
     printf 'CHECK all systems failed: No targets were checked.\n'
     return 1
   fi
-  local run_meta_file="${STATUS_FILE}.run-meta"
   if [[ -r "$run_meta_file" ]]; then
     python3 - "$run_meta_file" "$check_result" "$external_result" <<'PY'
 import json
@@ -1703,7 +1719,7 @@ PY
 classify_collection_result() {
   local result="$1" status_file hard_marker
   status_file="${2:-$STATUS_FILE}"
-  hard_marker="${status_file}.hard-failure"
+  hard_marker=$(check_run_sidecar hard-failure)
   [[ "$result" -eq 0 ]] && return 0
   # A failed status-model lifecycle or a central offline runner is never a
   # target warning. check-updates.sh leaves this marker for the aggregator.
@@ -1735,20 +1751,22 @@ run_check() {
   fi
   if [[ -z "$target" ]]; then
     require_file "$CHECK_SCRIPT" "check script" || return 1
-    local heartbeat_run_started_at heartbeat_run_id notification_result=0
+    local heartbeat_run_started_at heartbeat_run_id notification_result=0 zero_target_file
     # shellcheck disable=SC2034 # consumed by sourced status-model functions.
     local UU_GLOBAL_CHECK=true
     heartbeat_run_started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || heartbeat_run_started_at=""
     heartbeat_run_id="${heartbeat_run_started_at}-$$-${BASHPID:-$$}"
+    zero_target_file=$(check_run_sidecar zero-target)
     UU_GLOBAL_CHECK=true UU_DEFER_NOTIFICATION=true "$CHECK_SCRIPT"; check_result=$?
     classify_collection_result "$check_result"; check_result=$?
     run_external_checks; external_result=$?
     classify_collection_result "$external_result"; external_result=$?
-    if [[ ! -e "${STATUS_FILE}.zero-target" ]] && declare -f STATUS_MODEL_SEND_NOTIFICATION >/dev/null 2>&1; then
+    if [[ ! -e "$zero_target_file" ]] && declare -f STATUS_MODEL_SEND_NOTIFICATION >/dev/null 2>&1; then
       STATUS_MODEL_SEND_NOTIFICATION "$STATUS_FILE" "$LOCAL_FILES/update.conf" || notification_result=$?
     fi
     if STATUS_MODEL_SCHEDULED_HEARTBEAT_ELIGIBLE \
-      "$check_result" "$external_result" "$STATUS_FILE" "$notification_result" "$heartbeat_run_started_at"; then
+      "$check_result" "$external_result" "$STATUS_FILE" "$notification_result" \
+      "$heartbeat_run_started_at" "$zero_target_file"; then
       STATUS_MODEL_SEND_SUCCESS_HEARTBEAT "$heartbeat_run_id" || true
     fi
     print_global_check_summary "$check_result" "$external_result"
