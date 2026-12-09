@@ -73,6 +73,7 @@ shell_tests=(
   tests/test-job-conflict-reconcile.sh
   tests/test-job-runtime-isolation.sh
   tests/test-snapshot-backup-semantics.sh
+  tests/test-windows-update-policy.sh
   tests/test-job-list-cache.sh
   tests/test-global-remote-vm-ssh-staging.sh
   tests/test-apt-check-refresh.sh
