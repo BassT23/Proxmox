@@ -1,66 +1,52 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016 # Assertions intentionally match literal shell fragments.
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
+FUNCTIONS="$WORK_DIR/functions.sh"
 
-mkdir -p "$WORK_DIR/bin" "$WORK_DIR/jobs-false" "$WORK_DIR/jobs-true"
-cat > "$WORK_DIR/bin/systemd-run" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$@" > "${UU_SYSTEMD_ARGS_FILE:?}"
-exit 0
-EOF
-cat > "$WORK_DIR/bin/systemctl" <<'EOF'
-#!/usr/bin/env bash
-exit 1
-EOF
-cat > "$WORK_DIR/bin/systemd" <<'EOF'
-#!/usr/bin/env bash
-printf 'systemd %s\n' "${UU_TEST_SYSTEMD_VERSION:-253}"
-EOF
-cat > "$WORK_DIR/check.sh" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-chmod 750 "$WORK_DIR/bin/systemd-run" "$WORK_DIR/bin/systemctl" "$WORK_DIR/bin/systemd" "$WORK_DIR/check.sh"
+# Exercise the exact production filter preparation without requiring root or
+# launching systemd-run.  The updater's regular output filter covers systems
+# whose systemd is too old to provide this journal-level fallback.
+awk '/^configured_debug_enabled\(\)/ {copy=1} /^state_file\(\)/ {copy=0} copy' \
+  "$ROOT_DIR/job-runner.sh" > "$FUNCTIONS"
+# shellcheck source=/dev/null
+source "$FUNCTIONS"
 
-if [[ "$EUID" -ne 0 ]]; then
-  echo 'job runner Proxmox journal filter gating: PASS (runtime fixture skipped: root required)'
-  exit 0
-fi
+systemd() { printf 'systemd %s\n' "${UU_TEST_SYSTEMD_VERSION:-253}"; }
+UPDATE_CONFIG_FILE="$WORK_DIR/update.conf"
+printf 'DEBUG="false"\n' > "$UPDATE_CONFIG_FILE"
+unset DEBUG || true
 
-cat > "$WORK_DIR/update.conf" <<'EOF'
-DEBUG="false"
-EOF
-
-run_start() {
-  local state_dir="$1" args_file="$2" systemd_version="$3"
-  UU_SYSTEMD_ARGS_FILE="$args_file" \
-    UU_TEST_SYSTEMD_VERSION="$systemd_version" \
-    UU_JOB_STATE_DIR="$state_dir" UU_UPDATE_CONFIG_FILE="$WORK_DIR/update.conf" \
-    PATH="$WORK_DIR/bin:$PATH" "$ROOT_DIR/job-runner.sh" \
-    start-check 910 "$WORK_DIR/check.sh" target >/dev/null
-}
-
-run_start "$WORK_DIR/jobs-false" "$WORK_DIR/false.args" 253
-grep -Fq -- '--property=LogFilterPatterns=~^<root@pam>' "$WORK_DIR/false.args"
-grep -Fq -- '--property=LogFilterPatterns=~^<root@pam> (snapshot|delete snapshot)' "$WORK_DIR/false.args"
-grep -Fq -- '--property=LogFilterPatterns=~^(starting|shutdown)' "$WORK_DIR/false.args"
-grep -Fq -- '--property=LogFilterPatterns=~^push_file' "$WORK_DIR/false.args"
-
-sed -i 's/DEBUG="false"/DEBUG="true"/' "$WORK_DIR/update.conf"
-run_start "$WORK_DIR/jobs-true" "$WORK_DIR/true.args" 253
-if grep -Fq -- 'LogFilterPatterns' "$WORK_DIR/true.args"; then
-  echo 'DEBUG=true unexpectedly installed journal filters' >&2
+prepare_systemd_log_filters
+[[ ${#SYSTEMD_LOG_FILTER_ARGS[@]} -gt 0 ]]
+[[ "${SYSTEMD_LOG_FILTER_ARGS[*]}" == *'starting task UPID:'* ]]
+[[ "${SYSTEMD_LOG_FILTER_ARGS[*]}" == *'end task UPID:.*: OK$'* ]]
+[[ "${SYSTEMD_LOG_FILTER_ARGS[*]}" != *'end task UPID:).*'* ]]
+[[ "${SYSTEMD_LOG_FILTER_ARGS[*]}" == *'snapshot|delete snapshot'* ]]
+[[ "${SYSTEMD_LOG_FILTER_ARGS[*]}" == *'starting|shutdown'* ]]
+[[ "${SYSTEMD_LOG_FILTER_ARGS[*]}" == *'VM [0-9]+ started with PID'* ]]
+[[ "${SYSTEMD_LOG_FILTER_ARGS[*]}" == *'^push_file([[:space:]]+[^[:space:]:]+)?$'* ]]
+if [[ "${SYSTEMD_LOG_FILTER_ARGS[*]}" == *'push_file([[:space:]]|$).*'* ]]; then
+  echo 'broad push_file filter could hide transfer errors' >&2
   exit 1
 fi
 
-sed -i 's/DEBUG="true"/DEBUG="false"/' "$WORK_DIR/update.conf"
-run_start "$WORK_DIR/jobs-old" "$WORK_DIR/old.args" 252
-if grep -Fq -- 'LogFilterPatterns' "$WORK_DIR/old.args"; then
-  echo 'systemd 252 unexpectedly received LogFilterPatterns' >&2
-  exit 1
-fi
+# shellcheck disable=SC2034 # DEBUG is consumed by the sourced production function.
+DEBUG=true
+prepare_systemd_log_filters
+[[ ${#SYSTEMD_LOG_FILTER_ARGS[@]} -eq 0 ]]
 
-echo 'job runner Proxmox journal filter gating: PASS'
+# shellcheck disable=SC2034 # DEBUG is consumed by the sourced production function.
+DEBUG=false
+UU_TEST_SYSTEMD_VERSION=252
+prepare_systemd_log_filters
+[[ ${#SYSTEMD_LOG_FILTER_ARGS[@]} -eq 0 ]]
+
+# All job-start entrypoints must pass the prepared array, but newer output
+# handling remains independent of this optional systemd property.
+[[ "$(grep -F -c '"${SYSTEMD_LOG_FILTER_ARGS[@]}"' "$ROOT_DIR/job-runner.sh")" -ge 4 ]]
+
+printf 'job runner Proxmox journal filter gating: PASS\n'

@@ -299,15 +299,50 @@ CLASSIFY_SSH_EXIT() {
   esac
 }
 
-# Proxmox commands are noisy because the API prints task/UPID progress. Keep
-# that implementation detail out of normal user logs while retaining the
-# exact command output and return code for DEBUG and caller-side diagnostics.
+# Return success only for the known, non-actionable task metadata emitted by
+# Proxmox clients.  Keep error-like task lines visible even when they share a
+# task-description prefix, so a failed operation still has a useful cause.
+PROXMOX_TASK_OUTPUT_IS_NOISE() {
+  local line="${1:-}" lowered
+  lowered=${line,,}
+  case "$lowered" in
+    *error*|*failed*|*failure*|*cannot*|*"could not"*|*unable*|*denied*|*invalid*|*timeout*|*permission*|*"no such"*|*"not found"*|*refused*|*enoent*|*eacces*|*eio*|*"broken pipe"*|*"not supported"*|*"not available"*)
+      return 1
+      ;;
+  esac
+  case "$line" in
+    '<root@pam> starting task UPID:'*|'<root@pam> end task UPID:'*)
+      return 0
+      ;;
+  esac
+  [[ "$line" =~ ^\<root@pam\>[[:space:]](snapshot|delete[[:space:]]snapshot)[[:space:]](container|VM)[[:space:]][0-9]+:[[:space:]]Update_[A-Za-z0-9_.-]+$ ]] && return 0
+  [[ "$line" =~ ^push_file[[:space:]]+[^[:space:]:]+$ ]] && return 0
+  [[ "$line" =~ ^(starting|shutdown)[[:space:]](CT|VM)[[:space:]][^:]+:[[:space:]]UPID: ]] && return 0
+  [[ "$line" =~ ^(start|stop|resume|suspend)[[:space:]]VM[[:space:]][^:]+:[[:space:]]UPID: ]] && return 0
+  [[ "$line" =~ ^VM[[:space:]][0-9]+[[:space:]]started[[:space:]]with[[:space:]]PID[[:space:]][0-9]+[[:space:]]using[[:space:]] ]] && return 0
+  return 1
+}
+
+# Filter complete lines as they arrive.  This keeps vzdump's useful progress
+# visible without buffering the command or hiding real errors.  The caller
+# still receives the Proxmox command's original exit status, not the filter's.
+PROXMOX_FILTER_TASK_OUTPUT() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    PROXMOX_TASK_OUTPUT_IS_NOISE "$line" && continue
+    printf '%s\n' "$line" || return 1
+  done
+}
+
 RUN_PROXMOX_COMMAND() {
   if [[ "${DEBUG:-false}" == true ]]; then
     "$@"
-  else
-    "$@" >/dev/null 2>&1
+    return $?
   fi
+  local command_rc
+  "$@" 2>&1 | PROXMOX_FILTER_TASK_OUTPUT
+  command_rc=${PIPESTATUS[0]}
+  return "$command_rc"
 }
 
 RUN_PROXMOX_CAPTURE() {

@@ -9,6 +9,8 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Normal update output now hides known Proxmox task metadata while preserving
+  backup progress and actionable errors; debug mode retains the full output.
 - Snapshot and backup terminal output now distinguishes unsupported snapshots,
   backup fallback, and actual protection errors; detailed diagnostics remain
   in the run log.

@@ -26,6 +26,11 @@ PTY_BRIDGE="${UU_PTY_BRIDGE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/job-pty-br
 REMOTE_JOB_STATE_DIR="${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}"
 RUNNER_PATH=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")
 SYSTEMD_LOG_FILTER_ARGS=()
+PROXMOX_OUTPUT_RUNTIME="${UU_TARGET_RUNTIME_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/target-runtime.sh}"
+if [[ -r "$PROXMOX_OUTPUT_RUNTIME" ]]; then
+  # shellcheck disable=SC1090,SC1091 # Runtime file is installed or staged beside the worker.
+  . "$PROXMOX_OUTPUT_RUNTIME"
+fi
 
 append_apprise_runtime_env() {
   local -n options="$1"
@@ -149,17 +154,17 @@ prepare_systemd_log_filters() {
   # before the runner can execute the updater.
   systemd_supports_log_filter_patterns || return 0
 
-  # Proxmox task clients write these messages directly to journald. They do
-  # not travel through pct/qm stdout/stderr, so shell redirection cannot hide
-  # them. Keep the filter narrow and unit-local; DEBUG=true leaves the full
-  # journal untouched.
+  # Keep a narrow unit-local fallback for systemd-associated Proxmox task
+  # metadata. The shared command wrapper also filters client output on older
+  # systemd versions; DEBUG=true leaves the full journal untouched.
   SYSTEMD_LOG_FILTER_ARGS+=(
-    '--property=LogFilterPatterns=~^<root@pam> (starting task UPID:|end task UPID:|.*UPID:).*'
-    '--property=LogFilterPatterns=~^<root@pam> (snapshot|delete snapshot) (container|VM) [^:]+:.*'
+    '--property=LogFilterPatterns=~^<root@pam> starting task UPID:.*'
+    '--property=LogFilterPatterns=~^<root@pam> end task UPID:.*: OK$'
+    '--property=LogFilterPatterns=~^<root@pam> (snapshot|delete snapshot) (container|VM) [0-9]+: Update_[A-Za-z0-9_.-]+$'
     '--property=LogFilterPatterns=~^(starting|shutdown) (CT|VM) [^:]+: UPID:.*'
     '--property=LogFilterPatterns=~^(start|stop|resume|suspend) VM [^:]+: UPID:.*'
     '--property=LogFilterPatterns=~^VM [0-9]+ started with PID [0-9]+ using .*'
-    '--property=LogFilterPatterns=~^push_file([[:space:]]|$).*'
+    '--property=LogFilterPatterns=~^push_file([[:space:]]+[^[:space:]:]+)?$'
   )
 }
 
@@ -2470,7 +2475,15 @@ run_reboot_job() {
   if [[ "$kind" == host ]]; then
     UU_JOB_TYPE=reboot write_state "$unit" "$target" completed "$started" "$(now)" 0 "Reboot initiated" || return 1
   fi
-  "${command[@]}"
+  if declare -F RUN_PROXMOX_COMMAND >/dev/null 2>&1; then
+    if configured_debug_enabled; then
+      DEBUG=true RUN_PROXMOX_COMMAND "${command[@]}"
+    else
+      DEBUG=false RUN_PROXMOX_COMMAND "${command[@]}"
+    fi
+  else
+    "${command[@]}"
+  fi
   exit_code=$?
   if [[ "$exit_code" -eq 0 ]]; then
     [[ "$kind" == host ]] || UU_JOB_TYPE=reboot write_state "$unit" "$target" completed "$started" "$(now)" 0 "Reboot initiated"

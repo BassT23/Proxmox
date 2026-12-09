@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC1090,SC2034 # Runtime-extracted production functions consume the fixture variables.
+# shellcheck disable=SC1090,SC2034,SC2016,SC2251 # Extracted functions consume fixture globals; grep assertions intentionally match literal fragments and assert absence.
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -7,12 +7,23 @@ WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 FUNCTIONS="$WORK_DIR/functions.sh"
 
-awk '/^RECORD_UPDATE_RESULT\(\)/ {copy=1} /^MARK_OPTIONAL_PROTECTION_WARNING\(\)/ {copy=0} copy' \
-  "$ROOT_DIR/update.sh" > "$FUNCTIONS"
-awk '/^MARK_OPTIONAL_PROTECTION_WARNING\(\)/ {copy=1} /^# Record a deliberate, current skip/ {copy=0} copy' \
-  "$ROOT_DIR/update.sh" >> "$FUNCTIONS"
-awk '/^CONTAINER_BACKUP \(\)/ {copy=1} /^# User scripts/ {copy=0} copy' \
-  "$ROOT_DIR/update.sh" >> "$FUNCTIONS"
+# The production snapshot helpers use the same narrow task-line filter as the
+# normal Proxmox command runner. Command execution itself remains mocked.
+# shellcheck source=/dev/null
+source "$ROOT_DIR/target-runtime.sh"
+
+{
+  awk '/^RECORD_UPDATE_RESULT\(\)/ {copy=1} /^MARK_OPTIONAL_PROTECTION_WARNING\(\)/ {copy=0} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^MARK_OPTIONAL_PROTECTION_WARNING\(\)/ {copy=1} /^# Record a deliberate, current skip/ {copy=0} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^PROXMOX_USER_DIAGNOSTIC\(\)/ {copy=1} /^RUN_CONFIGURED_GUEST_BACKUP\(\)/ {copy=0} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^CLEAN_OLD_SNAPSHOTS\(\)/ {copy=1} /^RUN_CONFIGURED_GUEST_BACKUP\(\)/ {copy=0} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^CONTAINER_BACKUP \(\)/ {copy=1} /^# User scripts/ {copy=0} copy' \
+    "$ROOT_DIR/update.sh"
+} > "$FUNCTIONS"
 awk '/^FINALIZE_JOB_RUNTIME\(\)/ {copy=1} copy{print} copy && /^}/{exit}' \
   "$ROOT_DIR/update.sh" >> "$FUNCTIONS"
 source "$FUNCTIONS"
@@ -35,18 +46,33 @@ STATUS_MODEL_UPDATE_RESULT() { RECORDED_STATUS="$2"; }
 pct() {
   case "${1:-}" in
     config) [[ "$MP_LINES" == true ]] && printf 'mp0: /data\n'; return "$CONFIG_RC" ;;
-    listsnapshot|delsnapshot) return 0 ;;
+    listsnapshot) printf '%s\n' "${SNAPSHOT_LISTING:-}"; return "${LIST_RC:-0}" ;;
+    delsnapshot) printf 'pct %s\n' "$*" >> "$CALL_LOG"; return "${DELETE_RC:-0}" ;;
   esac
 }
-qm() { [[ "${1:-}" == listsnapshot || "${1:-}" == delsnapshot ]]; }
+qm() {
+  case "${1:-}" in
+    listsnapshot) printf '%s\n' "${SNAPSHOT_LISTING:-}"; return "${LIST_RC:-0}" ;;
+    delsnapshot) printf 'qm %s\n' "$*" >> "$CALL_LOG"; return "${DELETE_RC:-0}" ;;
+  esac
+  return 1
+}
 RUN_PROXMOX_CAPTURE() {
   printf 'snapshot %s %s\n' "$1" "$3" >> "$CALL_LOG"
   PROXMOX_CAPTURE_OUTPUT="$SNAPSHOT_MESSAGE"
   return "$SNAPSHOT_RC"
 }
 RUN_PROXMOX_COMMAND() {
-  printf 'backup %s\n' "$*" >> "$CALL_LOG"
-  return "$BACKUP_RC"
+  case "${1:-} ${2:-}" in
+    'pct delsnapshot'|'qm delsnapshot')
+      printf 'delete %s\n' "$*" >> "$CALL_LOG"
+      return "$DELETE_RC"
+      ;;
+    *)
+      printf 'backup %s\n' "$*" >> "$CALL_LOG"
+      return "$BACKUP_RC"
+      ;;
+  esac
 }
 GET_BACKUP_STORAGE() {
   [[ "$BACKUP_STORAGE_RC" == 0 ]] || return "$BACKUP_STORAGE_RC"
@@ -58,6 +84,7 @@ reset_case() {
   SNAPSHOT=true; SNAPSHOT_RC=255; SNAPSHOT_MESSAGE='snapshot feature is not available'
   BACKUP=false; BACKUP_LXC_MP=false; EXIT_ON_ERROR=true; MP_LINES=false; CONFIG_RC=0
   BACKUP_RC=0; BACKUP_STORAGE_RC=0; BACKUP_STORAGE=pbs; BACKUP_MODE=stop
+  DELETE_RC=0; LIST_RC=0; SNAPSHOT_LISTING=''
   CONTAINER=230; VM=930; KEEP_SNAPSHOT=3
   UPDATE_TARGET_OPTIONAL_WARNINGS=(); OPTIONAL_PROTECTION_DIAGNOSTICS=()
   UPDATE_WARNING=false; UPDATE_WARNING_REAL=false
@@ -100,8 +127,33 @@ grep -Fq 'SNAPSHOT_UNSUPPORTED target=vm:930' "$LOG_FILE"
 # unless the independent regular-backup option is enabled.
 reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'; BACKUP_LXC_MP=true
 run CONTAINER_BACKUP 0; no_backup; grep -q '^snapshot pct 230$' "$CALL_LOG"
+grep -Fq 'Snapshot created' "$OUTPUT"
+grep -Fq 'Delete old snapshots' "$OUTPUT"
+grep -Fq 'Done' "$OUTPUT"
+! grep -Eq 'Falling back to backup|Continuing without snapshot|without snapshot protection|No configured backup fallback' "$OUTPUT"
 reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'
 run VM_BACKUP 0; no_backup; grep -q '^snapshot qm 930$' "$CALL_LOG"
+grep -Fq 'Snapshot created' "$OUTPUT"
+grep -Fq 'Delete old snapshot(s)' "$OUTPUT"
+grep -Fq 'Done' "$OUTPUT"
+! grep -Eq 'Falling back to backup|Continuing without snapshot|without snapshot protection|No configured backup fallback' "$OUTPUT"
+
+# Successful retention deletes only snapshots older than the configured keep
+# count, while failures remain visible without changing the update result.
+reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'; SNAPSHOT_LISTING=$'Update_a\nUpdate_b\nUpdate_c\nUpdate_d'
+run CONTAINER_BACKUP 0
+grep -Fq 'delete pct delsnapshot 230 Update_a' "$CALL_LOG"
+grep -Fq 'Done' "$OUTPUT"
+reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'; SNAPSHOT_LISTING=$'Update_a\nUpdate_b\nUpdate_c\nUpdate_d'; DELETE_RC=8
+run CONTAINER_BACKUP 0
+grep -Fq 'Could not delete old snapshot Update_a for LXC 230 (exit code 8)' "$OUTPUT"
+! grep -Fq '✅' "$OUTPUT"
+grep -Fq 'SNAPSHOT_DELETE_FAILED target=lxc:230 snapshot=Update_a exit_code=8' <<<"${OPTIONAL_PROTECTION_DIAGNOSTICS[*]}"
+reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'; LIST_RC=9; SNAPSHOT_LISTING='storage listing failed'
+run CONTAINER_BACKUP 0
+grep -Fq 'Could not list old snapshots for LXC 230 (exit code 9): storage listing failed' "$OUTPUT"
+! grep -Fq 'Done' "$OUTPUT"
+grep -Fq 'SNAPSHOT_LIST_FAILED target=lxc:230 exit_code=9' <<<"${OPTIONAL_PROTECTION_DIAGNOSTICS[*]}"
 
 # The explicit LXC mount-point fallback and regular configured backups remain.
 reset_case; BACKUP_LXC_MP=true; MP_LINES=true; run CONTAINER_BACKUP 0; backup_count 1
@@ -118,17 +170,23 @@ grep -Fq 'Falling back to backup' "$OUTPUT"
 
 # Actual snapshot errors are diagnosed, use configured fallbacks, and are
 # warnings when protection cannot be confirmed but continuation is enabled.
-reset_case; SNAPSHOT_MESSAGE='storage task failed'; SNAPSHOT_RC=17; BACKUP=true
+reset_case; SNAPSHOT_RC=17; BACKUP=true
+SNAPSHOT_MESSAGE=$'<root@pam> starting task UPID:fixture\n<root@pam> snapshot container 230: Update_fixture\nstorage task failed\n<root@pam> end task UPID:fixture: FAILED'
 run CONTAINER_BACKUP 0; backup_count 1
 grep -Fq 'Snapshot creation failed for LXC 230 (exit code 17)' "$OUTPUT"
+grep -Fq 'storage task failed' "$OUTPUT"
+! grep -Fq 'UPID:' "$OUTPUT"
 grep -Fq 'Falling back to backup' "$OUTPUT"
 ! grep -Eq 'SNAPSHOT_CREATE_FAILED|OPTIONAL_PROTECTION_FAILED' "$OUTPUT"
 FINALIZE_JOB_RUNTIME
 grep -Fq 'SNAPSHOT_CREATE_FAILED target=lxc:230 exit_code=17' "$LOG_FILE"
 [[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[230]}" == true ]]
-reset_case; SNAPSHOT_MESSAGE='storage task failed'; SNAPSHOT_RC=17; BACKUP=true
+reset_case; SNAPSHOT_RC=17; BACKUP=true
+SNAPSHOT_MESSAGE=$'<root@pam> starting task UPID:fixture\n<root@pam> snapshot VM 930: Update_fixture\nstorage task failed\n<root@pam> end task UPID:fixture: FAILED'
 run VM_BACKUP 0; backup_count 1
 grep -Fq 'Snapshot creation failed for VM 930 (exit code 17)' "$OUTPUT"
+grep -Fq 'storage task failed' "$OUTPUT"
+! grep -Fq 'UPID:' "$OUTPUT"
 grep -Fq 'Falling back to backup' "$OUTPUT"
 ! grep -Eq 'SNAPSHOT_CREATE_FAILED|OPTIONAL_PROTECTION_FAILED' "$OUTPUT"
 FINALIZE_JOB_RUNTIME

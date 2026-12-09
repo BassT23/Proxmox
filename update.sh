@@ -469,6 +469,54 @@ SNAPSHOT_OUTPUT_IS_UNSUPPORTED() {
   grep -Eqi 'snapshot feature is not available|snapshot[^[:alnum:]]*(feature )?(is )?(not available|unsupported|not supported)|not supported[^[:alnum:]]*snapshot' <<< "${1:-}"
 }
 
+PROXMOX_USER_DIAGNOSTIC() {
+  local output="${1:-}"
+  if declare -F PROXMOX_FILTER_TASK_OUTPUT >/dev/null 2>&1; then
+    printf '%s\n' "$output" | PROXMOX_FILTER_TASK_OUTPUT
+  else
+    printf '%s\n' "$output"
+  fi | tr '\r\n' ' ' | cut -c1-300
+}
+
+CLEAN_OLD_SNAPSHOTS() {
+  local kind="$1" target="$2" keep="$3" command listing listing_rc list snapshot delete_rc detail
+  local cleanup_failed=false
+  case "$kind" in
+    lxc) command=pct ;;
+    vm) command=qm ;;
+    *) return 2 ;;
+  esac
+
+  if listing=$("$command" listsnapshot "$target" 2>&1); then
+    list=$(printf '%s\n' "$listing" | sed -n 's/^.*Update\s*\(\S*\).*$/\1/p' | head -n -"$keep")
+    for snapshot in $list; do
+      if RUN_PROXMOX_COMMAND "$command" delsnapshot "$target" "Update$snapshot"; then
+        :
+      else
+        delete_rc=$?
+        LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
+          "SNAPSHOT_DELETE_FAILED target=$kind:$target snapshot=Update$snapshot exit_code=$delete_rc"
+        printf '⚠ Could not delete old snapshot Update%s for %s %s (exit code %s).\n' \
+          "$snapshot" "${kind^^}" "$target" "$delete_rc" >&2
+        cleanup_failed=true
+      fi
+    done
+    if [[ "$cleanup_failed" == true ]]; then
+      echo -e "⚠${OR:-} Old snapshot cleanup completed with errors${CL:-}"
+    else
+      echo -e "✅${GN:-} Done${CL:-}"
+    fi
+  else
+    listing_rc=$?
+    detail=$(PROXMOX_USER_DIAGNOSTIC "$listing")
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
+      "SNAPSHOT_LIST_FAILED target=$kind:$target exit_code=$listing_rc output=${detail:-no diagnostic output}"
+    printf '⚠ Could not list old snapshots for %s %s (exit code %s)%s.\n' \
+      "${kind^^}" "$target" "$listing_rc" "${detail:+: $detail}" >&2
+  fi
+  return 0
+}
+
 RUN_CONFIGURED_GUEST_BACKUP() {
   local kind="$1" target="$2" storage mode backup_rc display_kind="$1"
   case "$kind" in lxc) display_kind=LXC ;; vm) display_kind=VM ;; esac
@@ -1898,15 +1946,11 @@ CONTAINER_BACKUP () {
       snapshot_state=created
       echo -e "✅${GN:-} Snapshot created${CL:-}"
       echo -e "ℹ ${GN:-} Delete old snapshots${CL:-}"
-      LIST=$(pct listsnapshot "$CONTAINER" | sed -n "s/^.*Update\s*\(\S*\).*$/\1/p" | head -n -"$KEEP_SNAPSHOT")
-      for SNAPSHOTS in $LIST; do
-        pct delsnapshot "$CONTAINER" Update"$SNAPSHOTS" >/dev/null 2>&1
-      done
-      echo -e "✅${GN:-} Done${CL:-}"
+      CLEAN_OLD_SNAPSHOTS lxc "$CONTAINER" "$KEEP_SNAPSHOT"
     else
       snapshot_rc=$?
       snapshot_output="${PROXMOX_CAPTURE_OUTPUT:-}"
-      snapshot_detail=$(printf '%s' "$snapshot_output" | tr '\r\n' '  ' | cut -c1-300)
+      snapshot_detail=$(PROXMOX_USER_DIAGNOSTIC "$snapshot_output")
       if SNAPSHOT_OUTPUT_IS_UNSUPPORTED "$snapshot_output"; then
         snapshot_state=unsupported
         LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
@@ -1916,7 +1960,8 @@ CONTAINER_BACKUP () {
         snapshot_state=failed
         LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
           "SNAPSHOT_CREATE_FAILED target=lxc:$CONTAINER exit_code=$snapshot_rc output=${snapshot_detail:-no diagnostic output}"
-        echo -e "❌${RD:-} Snapshot creation failed for LXC $CONTAINER (exit code $snapshot_rc).${CL:-}" >&2
+        printf '❌ Snapshot creation failed for LXC %s (exit code %s)%s.\n' \
+          "$CONTAINER" "$snapshot_rc" "${snapshot_detail:+: $snapshot_detail}" >&2
         MARK_OPTIONAL_PROTECTION_WARNING "$CONTAINER" || return 1
       fi
 
@@ -1968,15 +2013,11 @@ VM_BACKUP () {
       snapshot_state=created
       echo -e "✅${GN:-} Snapshot created${CL:-}"
       echo -e "ℹ ${GN:-} Delete old snapshot(s)${CL:-}"
-      LIST=$(qm listsnapshot "$VM" | sed -n "s/^.*Update\s*\(\S*\).*$/\1/p" | head -n -"$KEEP_SNAPSHOT")
-      for SNAPSHOTS in $LIST; do
-        qm delsnapshot "$VM" Update"$SNAPSHOTS" >/dev/null 2>&1
-      done
-      echo -e "✅${GN:-} Done${CL:-}"
+      CLEAN_OLD_SNAPSHOTS vm "$VM" "$KEEP_SNAPSHOT"
     else
       snapshot_rc=$?
       snapshot_output="${PROXMOX_CAPTURE_OUTPUT:-}"
-      snapshot_detail=$(printf '%s' "$snapshot_output" | tr '\r\n' '  ' | cut -c1-300)
+      snapshot_detail=$(PROXMOX_USER_DIAGNOSTIC "$snapshot_output")
       if SNAPSHOT_OUTPUT_IS_UNSUPPORTED "$snapshot_output"; then
         snapshot_state=unsupported
         LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
@@ -1986,7 +2027,8 @@ VM_BACKUP () {
         snapshot_state=failed
         LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
           "SNAPSHOT_CREATE_FAILED target=vm:$VM exit_code=$snapshot_rc output=${snapshot_detail:-no diagnostic output}"
-        echo -e "❌${RD:-} Snapshot creation failed for VM $VM (exit code $snapshot_rc).${CL:-}" >&2
+        printf '❌ Snapshot creation failed for VM %s (exit code %s)%s.\n' \
+          "$VM" "$snapshot_rc" "${snapshot_detail:+: $snapshot_detail}" >&2
         MARK_OPTIONAL_PROTECTION_WARNING "$VM" || return 1
       fi
       if [[ "$backup_requested" != true ]] && ! SNAPSHOT_OUTPUT_IS_UNSUPPORTED "$snapshot_output"; then
@@ -2020,7 +2062,7 @@ USER_SCRIPTS () {
     USER_SCRIPTS_LS=$(ls $USER_SCRIPTS/"$CONTAINER")
     pct exec "$CONTAINER" -- bash -c "mkdir -p $LOCAL_FILES/user-scripts"
     for SCRIPT in $USER_SCRIPTS_LS; do
-      pct push "$CONTAINER" -- "$USER_SCRIPTS"/"$CONTAINER"/"$SCRIPT" "$LOCAL_FILES"/user-scripts/"$SCRIPT"
+      RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- "$USER_SCRIPTS"/"$CONTAINER"/"$SCRIPT" "$LOCAL_FILES"/user-scripts/"$SCRIPT"
       pct exec "$CONTAINER" -- bash -c "chmod +x $LOCAL_FILES/user-scripts/$SCRIPT && \
                                         $LOCAL_FILES/user-scripts/$SCRIPT"
     done
@@ -2259,7 +2301,7 @@ SCRIPT_ONLY_LXC () {
   SCRIPT_ONLY_STATUS=0
   for SCRIPT_FILE in "${SCRIPT_FILES[@]}"; do
     SCRIPT=$(basename "$SCRIPT_FILE")
-    if pct push "$CONTAINER" -- "$SCRIPT_FILE" "$LOCAL_FILES/user-scripts/$SCRIPT"; then
+    if RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- "$SCRIPT_FILE" "$LOCAL_FILES/user-scripts/$SCRIPT"; then
       :
     else
       SCRIPT_ONLY_STATUS=$?
@@ -2409,8 +2451,8 @@ EXTRAS () {
     echo -e "\n${OR:-}--- Searching for extra updates ---${CL:-}"
     if [[ "$SSH_CONNECTION" != true ]]; then
       pct exec "$CONTAINER" -- bash -c "mkdir -p $LOCAL_FILES/"
-      pct push "$CONTAINER" -- $LOCAL_FILES/update-extras.sh $LOCAL_FILES/update-extras.sh
-      pct push "$CONTAINER" -- $LOCAL_FILES/update.conf $LOCAL_FILES/update.conf
+      RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- $LOCAL_FILES/update-extras.sh $LOCAL_FILES/update-extras.sh
+      RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- $LOCAL_FILES/update.conf $LOCAL_FILES/update.conf
       pct exec "$CONTAINER" -- bash -c "LOCAL_FILES='$LOCAL_FILES' chmod +x '$LOCAL_FILES/update-extras.sh' && \
                                         LOCAL_FILES='$LOCAL_FILES' '$LOCAL_FILES/update-extras.sh'; \
                                         extra_rc=\$?; rm -rf '$LOCAL_FILES'; exit \$extra_rc"
@@ -2450,7 +2492,7 @@ TRIM_FILESYSTEM() {
     if [[ ${#LVS[@]} -gt 0 ]] && [[ "$ROOT_FS" == "ext4" ]]; then
       echo -e "${OR:-}--- Trimming filesystem ---${CL:-}"
       echo -e "${RD:-}Data before trim: ${LVS[*]}%${CL:-}"
-      pct fstrim "$CONTAINER" --ignore-mountpoints "$FSTRIM_WITH_MOUNTPOINT"
+      RUN_PROXMOX_COMMAND pct fstrim "$CONTAINER" --ignore-mountpoints "$FSTRIM_WITH_MOUNTPOINT"
       local LVS_AFTER
       mapfile -t LVS_AFTER < <(lvs | awk -F '[[:space:]]+' 'NR>1 && (/Data%|'"vm-$CONTAINER"'/) {gsub(/%/, "", $7); print $7}')
       echo -e "${GN:-}Data after trim: ${LVS_AFTER[*]}%${CL:-}\n"
