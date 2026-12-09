@@ -31,6 +31,7 @@ TARGET_SELECTION_RUNTIME_ERROR=false
 # never emit an update summary.
 NON_UPDATE_COMMAND=false
 declare -a PACKAGE_MUTATION_TARGETS=()
+declare -a OPTIONAL_PROTECTION_DIAGNOSTICS=()
 declare -A PACKAGE_MUTATION_KEYS=()
 declare -A PACKAGE_MUTATION_OPERATIONS=()
 declare -A UPDATE_TARGET_OPTIONAL_WARNINGS=()
@@ -447,16 +448,20 @@ MARK_OPTIONAL_PROTECTION_WARNING() {
   UPDATE_WARNING_REAL=true
 }
 
+LOG_OPTIONAL_PROTECTION_DIAGNOSTIC() {
+  OPTIONAL_PROTECTION_DIAGNOSTICS+=("$1")
+}
+
 OPTIONAL_PROTECTION_FAILURE() {
-  local target="$1" kind="$2" reason="$3"
-  printf 'OPTIONAL_PROTECTION_FAILED target=%s:%s reason=%s\n' "$kind" "$target" "$reason" >&2
+  local target="$1" kind="$2" reason="$3" display_kind="$2"
+  case "$kind" in lxc) display_kind=LXC ;; vm) display_kind=VM ;; esac
+  LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "OPTIONAL_PROTECTION_FAILED target=$kind:$target reason=$reason"
   if [[ "${EXIT_ON_ERROR:-true}" == false ]]; then
     MARK_OPTIONAL_PROTECTION_WARNING "$target" || return 1
-    printf 'Continue after errors is enabled; continuing without confirmed optional protection for %s:%s.\n' \
-      "$kind" "$target" >&2
+    echo -e "⏩${OR:-} Continue after errors is enabled; continuing after the optional protection error for $display_kind $target.${CL:-}"
     return 0
   fi
-  printf 'Continue after errors is disabled; update aborted for %s:%s.\n' "$kind" "$target" >&2
+  echo -e "❌${RD:-} Continue after errors is disabled; update aborted for $display_kind $target.${CL:-}"
   return 1
 }
 
@@ -465,17 +470,18 @@ SNAPSHOT_OUTPUT_IS_UNSUPPORTED() {
 }
 
 RUN_CONFIGURED_GUEST_BACKUP() {
-  local kind="$1" target="$2" storage mode backup_rc
+  local kind="$1" target="$2" storage mode backup_rc display_kind="$1"
+  case "$kind" in lxc) display_kind=LXC ;; vm) display_kind=VM ;; esac
   if ! storage=$(GET_BACKUP_STORAGE); then
     OPTIONAL_PROTECTION_FAILURE "$target" "$kind" backup_storage_unavailable || return 1
     return 0
   fi
   mode=${BACKUP_MODE:-stop}
-  printf 'Starting configured backup for %s %s.\n' "$kind" "$target"
+  echo -e "💾${OR:-} Creating configured backup for $display_kind $target${CL:-}"
   if [[ "$kind" == lxc ]]; then
     if RUN_PROXMOX_COMMAND vzdump "$target" --mode "$mode" \
       --notes-template "{{guestname}} - Ultimate-Updater" --storage "$storage" --compress zstd; then
-      echo "Backup created for LXC $target."
+      echo -e "✅${GN:-} Backup created for LXC $target.${CL:-}"
       return 0
     else
       backup_rc=$?
@@ -483,13 +489,14 @@ RUN_CONFIGURED_GUEST_BACKUP() {
   else
     if RUN_PROXMOX_COMMAND vzdump "$target" --mode "$mode" \
       --storage "$storage" --compress zstd; then
-      echo "Backup created for VM $target."
+      echo -e "✅${GN:-} Backup created for VM $target.${CL:-}"
       return 0
     else
       backup_rc=$?
     fi
   fi
-  printf 'BACKUP_FAILED target=%s:%s exit_code=%s\n' "$kind" "$target" "$backup_rc" >&2
+  LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "BACKUP_FAILED target=$kind:$target exit_code=$backup_rc"
+  echo -e "❌${RD:-} Backup failed for $display_kind $target (exit code $backup_rc).${CL:-}" >&2
   OPTIONAL_PROTECTION_FAILURE "$target" "$kind" "backup_failed_exit_${backup_rc}" || return 1
   return 0
 }
@@ -1712,6 +1719,17 @@ FINALIZE_JOB_RUNTIME() {
   if declare -F STOP_LOGGING >/dev/null 2>&1; then
     STOP_LOGGING
   fi
+  if ((${#OPTIONAL_PROTECTION_DIAGNOSTICS[@]} > 0)); then
+    if [[ -n "${LOG_FILE:-}" ]]; then
+      {
+        printf '\n--- Snapshot/backup diagnostics ---\n'
+        printf '%s\n' "${OPTIONAL_PROTECTION_DIAGNOSTICS[@]}"
+      } >> "$LOG_FILE" || rc=1
+    else
+      rc=1
+    fi
+    OPTIONAL_PROTECTION_DIAGNOSTICS=()
+  fi
   if [[ "${UU_JOB_RUNTIME_MANAGED:-false}" != true ]]; then
     PUBLISH_RUNTIME_FILE "$LOG_FILE" "$RUNTIME_CANON_LOG_FILE" || rc=1
     PUBLISH_RUNTIME_FILE "$ERROR_LOG_FILE" "$RUNTIME_CANON_ERROR_LOG_FILE" || rc=1
@@ -1873,10 +1891,11 @@ FINALIZE_GUEST_POST_UPDATE_STATUS() {
 
 CONTAINER_BACKUP () {
   local snapshot_requested="$SNAPSHOT" snapshot_output snapshot_rc snapshot_detail
-  local backup_requested="$BACKUP"
+  local backup_requested="$BACKUP" snapshot_state=not_requested
 
   if [[ "$snapshot_requested" == true ]]; then
     if RUN_PROXMOX_CAPTURE pct snapshot "$CONTAINER" "Update_$(date '+%Y%m%d_%H%M%S')"; then
+      snapshot_state=created
       echo -e "✅${GN:-} Snapshot created${CL:-}"
       echo -e "ℹ ${GN:-} Delete old snapshots${CL:-}"
       LIST=$(pct listsnapshot "$CONTAINER" | sed -n "s/^.*Update\s*\(\S*\).*$/\1/p" | head -n -"$KEEP_SNAPSHOT")
@@ -1889,10 +1908,15 @@ CONTAINER_BACKUP () {
       snapshot_output="${PROXMOX_CAPTURE_OUTPUT:-}"
       snapshot_detail=$(printf '%s' "$snapshot_output" | tr '\r\n' '  ' | cut -c1-300)
       if SNAPSHOT_OUTPUT_IS_UNSUPPORTED "$snapshot_output"; then
-        printf 'SNAPSHOT_UNSUPPORTED target=lxc:%s; continuing without snapshot.\n' "$CONTAINER"
+        snapshot_state=unsupported
+        LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
+          "SNAPSHOT_UNSUPPORTED target=lxc:$CONTAINER exit_code=$snapshot_rc output=${snapshot_detail:-no diagnostic output}"
+        echo -e "ℹ ${OR:-} Snapshots are not supported for LXC $CONTAINER${CL:-}"
       else
-        printf 'SNAPSHOT_CREATE_FAILED target=lxc:%s exit_code=%s output=%s\n' \
-          "$CONTAINER" "$snapshot_rc" "${snapshot_detail:-no diagnostic output}" >&2
+        snapshot_state=failed
+        LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
+          "SNAPSHOT_CREATE_FAILED target=lxc:$CONTAINER exit_code=$snapshot_rc output=${snapshot_detail:-no diagnostic output}"
+        echo -e "❌${RD:-} Snapshot creation failed for LXC $CONTAINER (exit code $snapshot_rc).${CL:-}" >&2
         MARK_OPTIONAL_PROTECTION_WARNING "$CONTAINER" || return 1
       fi
 
@@ -1901,12 +1925,12 @@ CONTAINER_BACKUP () {
         if config_output=$(pct config "$CONTAINER" 2>&1); then
           if grep -q '^mp' <<< "$config_output"; then
             backup_requested=true
-            echo 'Configured LXC mount-point backup fallback will be used.'
           fi
         else
           config_rc=$?
-          printf 'LXC_MOUNTPOINT_FALLBACK_CHECK_FAILED target=%s exit_code=%s\n' \
-            "$CONTAINER" "$config_rc" >&2
+          LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
+            "LXC_MOUNTPOINT_FALLBACK_CHECK_FAILED target=$CONTAINER exit_code=$config_rc"
+          echo -e "❌${RD:-} Could not inspect LXC mount points for the configured backup fallback (exit code $config_rc).${CL:-}" >&2
           OPTIONAL_PROTECTION_FAILURE "$CONTAINER" lxc mountpoint_fallback_check_failed || return 1
           return 0
         fi
@@ -1919,20 +1943,29 @@ CONTAINER_BACKUP () {
     fi
   fi
 
+  if [[ "$snapshot_state" == unsupported ]]; then
+    if [[ "$backup_requested" == true ]]; then
+      echo -e "💾${OR:-} Falling back to backup${CL:-}"
+    else
+      echo -e "⏩${OR:-} Continuing without snapshot${CL:-}"
+    fi
+  elif [[ "$snapshot_state" == failed && "$backup_requested" == true ]]; then
+    echo -e "💾${OR:-} Falling back to backup${CL:-}"
+  fi
+
   if [[ "$backup_requested" == true ]]; then
     RUN_CONFIGURED_GUEST_BACKUP lxc "$CONTAINER"
   elif [[ "$snapshot_requested" != true ]]; then
-    echo 'Snapshot and backup are disabled; no backup was started.'
-  else
-    echo 'No configured backup fallback applies; continuing without snapshot protection.'
+    echo -e "⏩${OR:-} Snapshot and backup are disabled; skipping protection.${CL:-}"
   fi
 }
 VM_BACKUP () {
   local snapshot_requested="$SNAPSHOT" snapshot_output snapshot_rc snapshot_detail
-  local backup_requested="$BACKUP"
+  local backup_requested="$BACKUP" snapshot_state=not_requested
 
   if [[ "$snapshot_requested" == true ]]; then
     if RUN_PROXMOX_CAPTURE qm snapshot "$VM" "Update_$(date '+%Y%m%d_%H%M%S')"; then
+      snapshot_state=created
       echo -e "✅${GN:-} Snapshot created${CL:-}"
       echo -e "ℹ ${GN:-} Delete old snapshot(s)${CL:-}"
       LIST=$(qm listsnapshot "$VM" | sed -n "s/^.*Update\s*\(\S*\).*$/\1/p" | head -n -"$KEEP_SNAPSHOT")
@@ -1945,10 +1978,15 @@ VM_BACKUP () {
       snapshot_output="${PROXMOX_CAPTURE_OUTPUT:-}"
       snapshot_detail=$(printf '%s' "$snapshot_output" | tr '\r\n' '  ' | cut -c1-300)
       if SNAPSHOT_OUTPUT_IS_UNSUPPORTED "$snapshot_output"; then
-        printf 'SNAPSHOT_UNSUPPORTED target=vm:%s; continuing without snapshot.\n' "$VM"
+        snapshot_state=unsupported
+        LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
+          "SNAPSHOT_UNSUPPORTED target=vm:$VM exit_code=$snapshot_rc output=${snapshot_detail:-no diagnostic output}"
+        echo -e "ℹ ${OR:-} Snapshots are not supported for VM $VM${CL:-}"
       else
-        printf 'SNAPSHOT_CREATE_FAILED target=vm:%s exit_code=%s output=%s\n' \
-          "$VM" "$snapshot_rc" "${snapshot_detail:-no diagnostic output}" >&2
+        snapshot_state=failed
+        LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
+          "SNAPSHOT_CREATE_FAILED target=vm:$VM exit_code=$snapshot_rc output=${snapshot_detail:-no diagnostic output}"
+        echo -e "❌${RD:-} Snapshot creation failed for VM $VM (exit code $snapshot_rc).${CL:-}" >&2
         MARK_OPTIONAL_PROTECTION_WARNING "$VM" || return 1
       fi
       if [[ "$backup_requested" != true ]] && ! SNAPSHOT_OUTPUT_IS_UNSUPPORTED "$snapshot_output"; then
@@ -1958,12 +1996,20 @@ VM_BACKUP () {
     fi
   fi
 
+  if [[ "$snapshot_state" == unsupported ]]; then
+    if [[ "$backup_requested" == true ]]; then
+      echo -e "💾${OR:-} Falling back to backup${CL:-}"
+    else
+      echo -e "⏩${OR:-} Continuing without snapshot${CL:-}"
+    fi
+  elif [[ "$snapshot_state" == failed && "$backup_requested" == true ]]; then
+    echo -e "💾${OR:-} Falling back to backup${CL:-}"
+  fi
+
   if [[ "$backup_requested" == true ]]; then
     RUN_CONFIGURED_GUEST_BACKUP vm "$VM"
   elif [[ "$snapshot_requested" != true ]]; then
-    echo 'Snapshot and backup are disabled; no backup was started.'
-  else
-    echo 'No configured backup fallback applies; continuing without snapshot protection.'
+    echo -e "⏩${OR:-} Snapshot and backup are disabled; skipping protection.${CL:-}"
   fi
 }
 

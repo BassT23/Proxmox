@@ -9,6 +9,9 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Snapshot and backup terminal output now distinguishes unsupported snapshots,
+  backup fallback, and actual protection errors; detailed diagnostics remain
+  in the run log.
 - Unsupported guest snapshots are informational; actual snapshot and configured
   backup failures now follow the existing Continue after errors setting, and
   successful package updates that continue after a protection error are marked
