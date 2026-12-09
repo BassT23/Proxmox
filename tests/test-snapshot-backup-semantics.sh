@@ -1,113 +1,183 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016 # assertions intentionally match literal shell fragments.
+# shellcheck disable=SC1090,SC2034 # Runtime-extracted production functions consume the fixture variables.
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
+FUNCTIONS="$WORK_DIR/functions.sh"
 
-awk '/^CONTAINER_BACKUP \(\) \{/{copy=1} copy{print} copy && /^}/{exit}' \
-  "$ROOT_DIR/update.sh" > "$WORK_DIR/container-backup.sh"
+awk '/^RECORD_UPDATE_RESULT\(\)/ {copy=1} /^MARK_OPTIONAL_PROTECTION_WARNING\(\)/ {copy=0} copy' \
+  "$ROOT_DIR/update.sh" > "$FUNCTIONS"
+awk '/^MARK_OPTIONAL_PROTECTION_WARNING\(\)/ {copy=1} /^# Record a deliberate, current skip/ {copy=0} copy' \
+  "$ROOT_DIR/update.sh" >> "$FUNCTIONS"
+awk '/^CONTAINER_BACKUP \(\)/ {copy=1} /^# User scripts/ {copy=0} copy' \
+  "$ROOT_DIR/update.sh" >> "$FUNCTIONS"
+source "$FUNCTIONS"
 
-cat > "$WORK_DIR/pct" <<'EOF'
-#!/usr/bin/env bash
-case "${1:-}" in
-  snapshot) printf '%s\n' "${SNAPSHOT_MESSAGE:-snapshot feature is not available}" >&2; exit "${SNAPSHOT_RC:-255}" ;;
-  config) [[ "${MP_LINES:-}" == true ]] && printf 'mp0: /data\n'; exit 0 ;;
-  *) exit 0 ;;
-esac
-EOF
-cat > "$WORK_DIR/vzdump" <<'EOF'
-#!/usr/bin/env bash
-printf 'unexpected backup\n' >> "$BACKUP_CALLS"
-exit 0
-EOF
-chmod 750 "$WORK_DIR/pct" "$WORK_DIR/vzdump"
+CALL_LOG="$WORK_DIR/calls"
+OUTPUT="$WORK_DIR/output"
+UPDATE_TARGET_OPTIONAL_WARNINGS=()
+UPDATE_PENDING_BEFORE=()
+FIXTURE_PENDING=0
+RECORDED_STATUS=''
+CAPTURE_UPDATE_PENDING_BEFORE() { UPDATE_PENDING_BEFORE["$1"]="$FIXTURE_PENDING"; }
+STATUS_MODEL_UPDATE_RESULT() { RECORDED_STATUS="$2"; }
+pct() {
+  case "${1:-}" in
+    config) [[ "$MP_LINES" == true ]] && printf 'mp0: /data\n'; return "$CONFIG_RC" ;;
+    listsnapshot|delsnapshot) return 0 ;;
+  esac
+}
+qm() { [[ "${1:-}" == listsnapshot || "${1:-}" == delsnapshot ]]; }
+RUN_PROXMOX_CAPTURE() {
+  printf 'snapshot %s %s\n' "$1" "$3" >> "$CALL_LOG"
+  PROXMOX_CAPTURE_OUTPUT="$SNAPSHOT_MESSAGE"
+  return "$SNAPSHOT_RC"
+}
+RUN_PROXMOX_COMMAND() {
+  printf 'backup %s\n' "$*" >> "$CALL_LOG"
+  return "$BACKUP_RC"
+}
+GET_BACKUP_STORAGE() {
+  [[ "$BACKUP_STORAGE_RC" == 0 ]] || return "$BACKUP_STORAGE_RC"
+  printf '%s\n' "$BACKUP_STORAGE"
+}
+reset_case() {
+  : > "$CALL_LOG"; : > "$OUTPUT"
+  SNAPSHOT=true; SNAPSHOT_RC=255; SNAPSHOT_MESSAGE='snapshot feature is not available'
+  BACKUP=false; BACKUP_LXC_MP=false; EXIT_ON_ERROR=true; MP_LINES=false; CONFIG_RC=0
+  BACKUP_RC=0; BACKUP_STORAGE_RC=0; BACKUP_STORAGE=pbs; BACKUP_MODE=stop
+  CONTAINER=230; VM=930; KEEP_SNAPSHOT=3
+  UPDATE_TARGET_OPTIONAL_WARNINGS=(); UPDATE_WARNING=false; UPDATE_WARNING_REAL=false
+  UPDATE_PENDING_BEFORE=(); FIXTURE_PENDING=0; RECORDED_STATUS=''
+  UPDATE_FAILURE=false; SAFETY_FAILURE=false; PROXMOX_CAPTURE_OUTPUT=''
+}
+run() {
+  local function_name="$1" expected="$2" rc=0
+  "$function_name" > "$OUTPUT" 2>&1 || rc=$?
+  [[ "$rc" == "$expected" ]] || { cat "$OUTPUT" >&2; printf '%s rc=%s expected=%s\n' "$function_name" "$rc" "$expected" >&2; exit 1; }
+}
+no_backup() { ! grep -q '^backup ' "$CALL_LOG"; }
+backup_count() { [[ "$(grep -c '^backup ' "$CALL_LOG" || true)" == "$1" ]]; }
 
-PATH="$WORK_DIR:$PATH" BACKUP_CALLS="$WORK_DIR/backups" SNAPSHOT_RC=0 MP_LINES=true bash -c '
-  set -euo pipefail
-  source "$3"
-  source "$1"
-  SNAPSHOT=true BACKUP=false BACKUP_LXC_MP=true CONTAINER=230 KEEP_SNAPSHOT=3
-  RD= OR= GN= CL= BACKUP_CALLS="$2"
-  CONTAINER_BACKUP
-  [[ ! -e "$2" ]]
-' _ "$WORK_DIR/container-backup.sh" "$WORK_DIR/backups" "$ROOT_DIR/target-runtime.sh"
+# Unsupported snapshots are informational and never fail solely because of
+# Continue after errors. No implicit backup is started when none is configured.
+reset_case; BACKUP_LXC_MP=false; run CONTAINER_BACKUP 0; no_backup
+[[ "$UPDATE_WARNING" == false && "$UPDATE_WARNING_REAL" == false ]]
+grep -Fq 'SNAPSHOT_UNSUPPORTED target=lxc:230' "$OUTPUT"
+reset_case; EXIT_ON_ERROR=false; run VM_BACKUP 0; no_backup; [[ "$UPDATE_WARNING" == false ]]
 
-# An unsupported snapshot must select the explicit mount-point fallback.
-cat > "$WORK_DIR/pvesm" <<'EOF'
-#!/usr/bin/env bash
-printf 'pbs dir active\n'
-EOF
-cat > "$WORK_DIR/vzdump" <<'EOF'
-#!/usr/bin/env bash
-printf 'backup\n' >> "$BACKUP_CALLS"
-exit 0
-EOF
-chmod 750 "$WORK_DIR/pvesm" "$WORK_DIR/vzdump"
-PATH="$WORK_DIR:$PATH" BACKUP_CALLS="$WORK_DIR/backups" SNAPSHOT_RC=255 MP_LINES=true bash -c '
-  set -euo pipefail
-  source "$3"
-  source "$1"
-  SNAPSHOT=true BACKUP=true BACKUP_LXC_MP=false CONTAINER=230 KEEP_SNAPSHOT=3 BACKUP_STORAGE=pbs BACKUP_MODE=stop
-  RD= OR= GN= CL= BACKUP_CALLS="$2"
-  GET_BACKUP_STORAGE() { printf "pbs\n"; }
-  CONTAINER_BACKUP
-  [[ "$(wc -l < "$2")" == 1 ]]
-' _ "$WORK_DIR/container-backup.sh" "$WORK_DIR/backups" "$ROOT_DIR/target-runtime.sh"
+# A successful snapshot remains successful and does not trigger a fallback
+# unless the independent regular-backup option is enabled.
+reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'; BACKUP_LXC_MP=true
+run CONTAINER_BACKUP 0; no_backup; grep -q '^snapshot pct 230$' "$CALL_LOG"
+reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'
+run VM_BACKUP 0; no_backup; grep -q '^snapshot qm 930$' "$CALL_LOG"
 
-# A failed fallback must block the simulated guest update.
-cat > "$WORK_DIR/vzdump" <<'EOF'
-#!/usr/bin/env bash
-printf 'backup-failed\n' >> "$BACKUP_CALLS"
-exit 7
-EOF
-chmod 750 "$WORK_DIR/vzdump"
-if PATH="$WORK_DIR:$PATH" BACKUP_CALLS="$WORK_DIR/backups" SNAPSHOT_RC=255 MP_LINES=true bash -c '
-  set -euo pipefail
-  source "$3"
-  source "$1"
-  SNAPSHOT=true BACKUP=false BACKUP_LXC_MP=true CONTAINER=230 KEEP_SNAPSHOT=3
-  RD= OR= GN= CL= BACKUP_CALLS="$2"
-  GET_BACKUP_STORAGE() { printf "pbs\n"; }
-  CONTAINER_BACKUP
-  : > "$2/package-update-executed"
-' _ "$WORK_DIR/container-backup.sh" "$WORK_DIR/backups" "$ROOT_DIR/target-runtime.sh"; then
-  echo 'failed mount-point backup allowed guest update' >&2
-  exit 1
+# The explicit LXC mount-point fallback and regular configured backups remain.
+reset_case; BACKUP_LXC_MP=true; MP_LINES=true; run CONTAINER_BACKUP 0; backup_count 1
+grep -Fq -- '--notes-template {{guestname}} - Ultimate-Updater' "$CALL_LOG"
+[[ "$UPDATE_WARNING" == false ]]
+reset_case; BACKUP=true; run CONTAINER_BACKUP 0; backup_count 1
+reset_case; BACKUP=true; run VM_BACKUP 0; backup_count 1
+
+# Actual snapshot errors are diagnosed, use configured fallbacks, and are
+# warnings when protection cannot be confirmed but continuation is enabled.
+reset_case; SNAPSHOT_MESSAGE='storage task failed'; SNAPSHOT_RC=17; BACKUP=true
+run CONTAINER_BACKUP 0; backup_count 1
+grep -Fq 'SNAPSHOT_CREATE_FAILED target=lxc:230 exit_code=17' "$OUTPUT"
+[[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[230]}" == true ]]
+reset_case; SNAPSHOT_MESSAGE='storage task failed'; SNAPSHOT_RC=17; BACKUP=true
+run VM_BACKUP 0; backup_count 1
+grep -Fq 'SNAPSHOT_CREATE_FAILED target=vm:930 exit_code=17' "$OUTPUT"
+[[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[930]}" == true ]]
+
+reset_case; SNAPSHOT_MESSAGE='snapshot task failed'; SNAPSHOT_RC=17
+BACKUP_LXC_MP=false; EXIT_ON_ERROR=false; run CONTAINER_BACKUP 0
+[[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[230]}" == true ]]; no_backup
+reset_case; SNAPSHOT_MESSAGE='snapshot task failed'; SNAPSHOT_RC=17
+EXIT_ON_ERROR=false; run VM_BACKUP 0
+[[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[930]}" == true ]]; no_backup
+reset_case; SNAPSHOT_MESSAGE='snapshot task failed'; SNAPSHOT_RC=17
+BACKUP_LXC_MP=false; run CONTAINER_BACKUP 1
+reset_case; SNAPSHOT_MESSAGE='snapshot task failed'; SNAPSHOT_RC=17; run VM_BACKUP 1
+
+# Configured backup failures obey Continue after errors for both guest types.
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_RC=7; EXIT_ON_ERROR=false
+run CONTAINER_BACKUP 0
+printf 'simulated-package-update\n' > "$WORK_DIR/package-update-lxc"
+grep -Fq 'BACKUP_FAILED target=lxc:230 exit_code=7' "$OUTPUT"
+[[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[230]}" == true && "$UPDATE_WARNING_REAL" == true ]]
+[[ "$UPDATE_FAILURE" == false && "$SAFETY_FAILURE" == false ]]
+[[ -s "$WORK_DIR/package-update-lxc" ]]
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_RC=7
+: > "$WORK_DIR/package-update-abort-lxc"
+if CONTAINER_BACKUP > "$OUTPUT" 2>&1; then
+  printf 'simulated-package-update\n' > "$WORK_DIR/package-update-abort-lxc"
 fi
-[[ ! -e "$WORK_DIR/backups/package-update-executed" ]]
-
-# Without an explicit fallback, an unsupported configured snapshot is a safety
-# failure rather than permission to continue unprotected.
-if PATH="$WORK_DIR:$PATH" SNAPSHOT_RC=255 MP_LINES=true bash -c '
-  set -euo pipefail
-  source "$3"
-  source "$1"
-  SNAPSHOT=true BACKUP=false BACKUP_LXC_MP=false CONTAINER=230 KEEP_SNAPSHOT=3
-  RD= OR= GN= CL= BACKUP_CALLS="$2"
-  CONTAINER_BACKUP
-' _ "$WORK_DIR/container-backup.sh" "$WORK_DIR/backups" "$ROOT_DIR/target-runtime.sh"; then
-  echo 'unsupported snapshot without fallback did not fail safely' >&2
-  exit 1
+grep -Fq 'BACKUP_FAILED target=lxc:230 exit_code=7' "$OUTPUT"
+[[ ! -s "$WORK_DIR/package-update-abort-lxc" ]]
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_RC=7; EXIT_ON_ERROR=false
+run VM_BACKUP 0
+printf 'simulated-package-update\n' > "$WORK_DIR/package-update-vm"
+grep -Fq 'BACKUP_FAILED target=vm:930 exit_code=7' "$OUTPUT"
+[[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[930]}" == true ]]
+[[ "$UPDATE_FAILURE" == false && "$SAFETY_FAILURE" == false ]]
+[[ -s "$WORK_DIR/package-update-vm" ]]
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_RC=7
+: > "$WORK_DIR/package-update-abort-vm"
+if VM_BACKUP > "$OUTPUT" 2>&1; then
+  printf 'simulated-package-update\n' > "$WORK_DIR/package-update-abort-vm"
 fi
+grep -Fq 'BACKUP_FAILED target=vm:930 exit_code=7' "$OUTPUT"
+[[ ! -s "$WORK_DIR/package-update-abort-vm" ]]
 
-# No mount point means BACKUP_LXC_MP must not activate the fallback.
-if PATH="$WORK_DIR:$PATH" SNAPSHOT_RC=255 MP_LINES=false bash -c '
-  set -euo pipefail
-  source "$3"
-  source "$1"
-  SNAPSHOT=true BACKUP=false BACKUP_LXC_MP=true CONTAINER=230 KEEP_SNAPSHOT=3
-  RD= OR= GN= CL= BACKUP_CALLS="$2"
-  CONTAINER_BACKUP
-' _ "$WORK_DIR/container-backup.sh" "$WORK_DIR/backups" "$ROOT_DIR/target-runtime.sh"; then
-  echo 'mount-point fallback activated without a mount point' >&2
-  exit 1
-fi
+# No protection runs when both options are disabled. The explicit mount-point
+# option is only a fallback when a requested snapshot cannot be created.
+reset_case; SNAPSHOT=false; BACKUP=false; BACKUP_LXC_MP=true; MP_LINES=true
+run CONTAINER_BACKUP 0; no_backup; ! grep -q '^snapshot ' "$CALL_LOG"
+reset_case; SNAPSHOT=false; BACKUP=false; run VM_BACKUP 0
+no_backup; ! grep -q '^snapshot ' "$CALL_LOG"
 
+# A real configured-backup failure that is continued marks the successful
+# package update as completed_with_warnings; unsupported-only snapshots do not.
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_RC=7; EXIT_ON_ERROR=false
+run CONTAINER_BACKUP 0
+FIXTURE_PENDING=4; UPDATE_PENDING_BEFORE=(); RECORDED_STATUS=''
+RECORD_UPDATE_RESULT 230 success 0
+[[ "$RECORDED_STATUS" == completed_with_warnings ]]
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_RC=7; EXIT_ON_ERROR=false
+run VM_BACKUP 0
+FIXTURE_PENDING=4; UPDATE_PENDING_BEFORE=(); RECORDED_STATUS=''
+RECORD_UPDATE_RESULT 930 success 0
+[[ "$RECORDED_STATUS" == completed_with_warnings ]]
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_RC=7; EXIT_ON_ERROR=false
+run VM_BACKUP 0
+FIXTURE_PENDING=0; UPDATE_PENDING_BEFORE=(); RECORDED_STATUS=''
+RECORD_UPDATE_RESULT 930 success 0
+[[ "$RECORDED_STATUS" == completed_with_warnings ]]
+
+# Failure to inspect the configured LXC fallback is not mistaken for no mount.
+reset_case; BACKUP_LXC_MP=true; CONFIG_RC=5; EXIT_ON_ERROR=false
+run CONTAINER_BACKUP 0
+grep -Fq 'LXC_MOUNTPOINT_FALLBACK_CHECK_FAILED target=230 exit_code=5' "$OUTPUT"
+[[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[230]}" == true ]]
+reset_case; BACKUP_LXC_MP=true; CONFIG_RC=5; run CONTAINER_BACKUP 1
+
+# Storage selection failure is also a configured-backup failure and uses the
+# same continue/abort policy without pretending that a backup ran.
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_STORAGE_RC=6; EXIT_ON_ERROR=false
+run CONTAINER_BACKUP 0; no_backup
+grep -Fq 'OPTIONAL_PROTECTION_FAILED target=lxc:230 reason=backup_storage_unavailable' "$OUTPUT"
+[[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[230]-unset}" == true ]]
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_STORAGE_RC=6; run VM_BACKUP 1
+no_backup
+
+# Preserve the prior source guards for per-run runtime isolation.
 grep -Fq 'TEMP_STATE_DIR="${UU_TEMP_STATE_DIR:-$LOCAL_FILES/temp}"' "$ROOT_DIR/update.sh"
 grep -Fq '"$TEMP_STATE_DIR/var"' "$ROOT_DIR/update.sh"
 grep -Fq '"$LOCAL_FILES/exit/error.sh"' "$ROOT_DIR/ultimate-updater"
 grep -Fq '$remote_update_dir/exit/$(basename -- "$source")' "$ROOT_DIR/ultimate-updater"
 
-printf 'snapshot/backup semantics tests: PASS\n'
+printf 'snapshot/backup semantics tests: PASS (LXC/VM policy matrix)\n'

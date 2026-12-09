@@ -174,8 +174,8 @@ if grep -Fq 'no update lifecycle was started' "$WORK_DIR/jobs/ultimate-updater-u
   exit 1
 fi
 
-# The old no-confirmed-mutation sentence is reserved for genuine warning
-# output, never for a neutral exit-10 result.
+# Warning output is distinct from a neutral exit-10 skip and uses job-wide
+# language that also covers optional snapshot/backup protection errors.
 awk '/^UPDATE_MAIL_BODY\(\) \{/{copy=1} copy{print} copy && /^}/{exit}' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/update-mail-body.sh"
 : > "$WORK_DIR/update.log"
@@ -192,6 +192,7 @@ warning_mail=$(LOG_FILE="$WORK_DIR/update.log" ERROR_LOG_FILE="$WORK_DIR/errors.
   SINGLE_UPDATE=true EXIT_CODE=10 UPDATE_WARNING_REAL=true HOSTNAME=fixture \
   ID=fixture-vm NAME=fixture VM=fixture-vm bash -c 'source "$1"; UPDATE_MAIL_BODY' _ "$WORK_DIR/update-mail-body.sh")
 grep -Fq 'Update completed with warnings' <<< "$warning_mail"
+grep -Fq 'One or more selected targets completed with warnings; see the run log for details.' <<< "$warning_mail"
 
 # Exercise the real VM inventory/update selection function with a VM that has
 # neither QGA nor an enabled Internal SSH profile. No lifecycle command may

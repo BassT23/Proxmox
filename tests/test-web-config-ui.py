@@ -170,7 +170,11 @@ for title in (
 assert "Backup mode is limited to stop, suspend, or snapshot." in page
 assert "Backup storage expects a Proxmox storage ID" in page
 assert "const fieldHelpContent=" in page
-assert "An unsupported snapshot does not automatically enable a backup." in page
+assert "An unsupported snapshot is informational and does not by itself count as an error or warning." in page
+assert "Unsupported snapshots are informational; actual snapshot or configured backup errors follow Continue after errors." in page
+assert "if no replacement protection is available, Continue after errors controls whether the update proceeds." in page
+assert "a successful update is then marked completed with warnings." in page
+assert "The explicit LXC mount-point fallback is considered only when a requested snapshot cannot be created" in page
 assert "A backup may take significantly longer depending on guest size and storage." in page
 assert "This is the backup mode and is separate from the Ultimate Updater Snapshot option." in page
 assert "caption.appendChild(createHelpControl(configLabels[key]||key,fieldHelpContent[key]))" in page

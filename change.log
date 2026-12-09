@@ -9,6 +9,10 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Unsupported guest snapshots are informational; actual snapshot and configured
+  backup failures now follow the existing Continue after errors setting, and
+  successful package updates that continue after a protection error are marked
+  completed with warnings.
 - Concurrent update and check workers now keep target markers, temporary
   command output, post-update artifacts, and in-progress logs in unit-scoped
   runtime directories; only each worker's own directory is cleaned, while the
