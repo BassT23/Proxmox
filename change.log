@@ -10,7 +10,8 @@ Added:
 
 Fixed:
 - Normal update output now hides known Proxmox task metadata while preserving
-  backup progress and actionable errors; debug mode retains the full output.
+  backup progress and actionable errors. UI job logs apply the same fallback
+  where systemd cannot filter journal output; debug mode retains full output.
 - Snapshot and backup terminal output now distinguishes unsupported snapshots,
   backup fallback, and actual protection errors; detailed diagnostics remain
   in the run log.

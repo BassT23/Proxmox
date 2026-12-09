@@ -108,6 +108,41 @@ def strip_ansi(text):
     return ANSI_ESCAPE_RE.sub("", text)
 
 
+PROXMOX_TASK_ERROR_MARKERS = (
+    "error", "failed", "failure", "warning", "warn", "cannot", "could not", "unable", "denied",
+    "invalid", "timeout", "permission", "no such", "not found", "refused",
+    "enoent", "eacces", "eio", "broken pipe", "not supported", "not available",
+)
+
+
+def proxmox_task_output_is_noise(line):
+    """Match routine Proxmox task metadata without hiding actionable failures."""
+    line = str(line or "")
+    lowered = line.lower()
+    if any(marker in lowered for marker in PROXMOX_TASK_ERROR_MARKERS):
+        return False
+    if lowered.startswith("<root@pam> starting task upid:"):
+        return True
+    return bool(
+        re.fullmatch(r"<root@pam> end task UPID:.*: OK", line)
+        or re.fullmatch(r"<root@pam> (?:snapshot|delete snapshot) (?:container|VM) [0-9]+: Update_[A-Za-z0-9_.-]+", line)
+        or re.fullmatch(r"push_file[ \t]+[^ \t:]+", line)
+        or re.fullmatch(r"(?:starting|shutdown) (?:CT|VM) [^:]+: UPID:.*", line)
+        or re.fullmatch(r"(?:start|stop|resume|suspend) VM [^:]+: UPID:.*", line)
+        or re.fullmatch(r"VM [0-9]+ started with PID [0-9]+ using .+", line)
+    )
+
+
+def filter_proxmox_task_output(text, debug=False):
+    """Hide routine task lines from normal job logs; preserve full debug logs."""
+    if debug or not text:
+        return text or ""
+    return "".join(
+        line for line in text.splitlines(keepends=True)
+        if not proxmox_task_output_is_noise(line.rstrip("\r\n"))
+    )
+
+
 PROXMOX_AUTH_LOGGER = logging.getLogger("ultimate-updater.proxmox-auth")
 
 
@@ -5898,8 +5933,11 @@ class StatusHandler(BaseHTTPRequestHandler):
                 result = self.run_command(command, timeout=15, encoding="utf-8")
                 if result.returncode:
                     raise RuntimeError("job log unavailable")
+                output = filter_proxmox_task_output(
+                    result.stdout or "", debug=self.debug_logging_enabled(),
+                )
                 self.send_json({"api_version": 1, "schema_version": 1, "unit": unit,
-                                "log": strip_ansi(result.stdout or "")[-API_LOG_MAX_BYTES:]})
+                                "log": strip_ansi(output)[-API_LOG_MAX_BYTES:]})
             elif path == "/api/v1/updater-version":
                 self.send_json(self._api_v1_version())
             elif path == "/api/v1/capabilities":
@@ -6711,7 +6749,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     @staticmethod
-    def journal_output_record(line):
+    def journal_output_record(line, filter_task_output=False):
         try:
             record = json.loads(line.decode("utf-8", "replace"))
         except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
@@ -6729,6 +6767,8 @@ class StatusHandler(BaseHTTPRequestHandler):
                 message = ""
         if not isinstance(message, str):
             message = str(message)
+        if filter_task_output and proxmox_task_output_is_noise(message.rstrip("\r\n")):
+            return cursor, b""
         # Journal records are rendered by a real terminal with convertEol
         # disabled.  Normalize only the record line endings so every record
         # starts at column zero without changing ANSI/control bytes.
@@ -6755,6 +6795,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         if job.get("state") != "running":
             self.send_json(error_payload("JOB_STREAM_UNAVAILABLE", "The job is no longer running."), HTTPStatus.CONFLICT)
             return
+        filter_task_output = not self.debug_logging_enabled()
         if job.get("remote"):
             command = [str(self.server.job_runner), "remote-log-follow", unit]
             if last_event:
@@ -6795,10 +6836,13 @@ class StatusHandler(BaseHTTPRequestHandler):
                 return trailing or b""
 
         def send_record(line):
-            record = self.journal_output_record(line)
+            record = self.journal_output_record(line, filter_task_output=filter_task_output)
             if record is None:
                 return
             cursor, data = record
+            if not data:
+                self.send_sse("filtered", "", cursor)
+                return
             self.send_sse("output", base64.b64encode(data).decode("ascii"), cursor)
 
         try:
@@ -6896,6 +6940,13 @@ class StatusHandler(BaseHTTPRequestHandler):
 
     def config_content(self):
         return self.server.config_file.read_text(encoding="utf-8") if self.server.config_file.exists() else ""
+
+    def debug_logging_enabled(self):
+        try:
+            value = parse_config_text(self.config_content()).get("DEBUG", "false")
+        except OSError:
+            return False
+        return str(value).strip().lower() in {"true", "1", "yes"}
 
     def inventory_content(self):
         return self.server.inventory_file.read_text(encoding="utf-8") if self.server.inventory_file.exists() else ""
@@ -7722,7 +7773,10 @@ class StatusHandler(BaseHTTPRequestHandler):
                     result = self.run_command(["journalctl", "-u", unit, "-n", "200", "--no-pager", "-o", "cat"], timeout=15, encoding="utf-8")
                 if result.returncode:
                     raise RuntimeError
-                self.send_json({"unit": unit, "log": strip_ansi(result.stdout)})
+                output = filter_proxmox_task_output(
+                    result.stdout, debug=self.debug_logging_enabled(),
+                )
+                self.send_json({"unit": unit, "log": strip_ansi(output)})
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
                 self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "The requested job log is not available."), HTTPStatus.NOT_FOUND)
             return
@@ -7741,7 +7795,10 @@ class StatusHandler(BaseHTTPRequestHandler):
                 if result.returncode or not result.stdout:
                     raise RuntimeError
                 filename = f"ultimate-updater-{unit}.log"
-                self.send_attachment(strip_ansi(result.stdout).encode("utf-8"), filename)
+                output = filter_proxmox_task_output(
+                    result.stdout, debug=self.debug_logging_enabled(),
+                )
+                self.send_attachment(strip_ansi(output).encode("utf-8"), filename)
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
                 self.send_json(error_payload("JOB_LOG_UNAVAILABLE", "Full log is no longer available."), HTTPStatus.NOT_FOUND)
             return

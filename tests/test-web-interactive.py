@@ -492,6 +492,32 @@ def test_journal_output_records_preserve_cursor_ansi_and_line_bytes():
     assert WEB.StatusHandler.journal_output_record(b"not-json") is None
 
 
+def test_proxmox_task_metadata_is_filtered_only_from_normal_journal_views():
+    routine = "<root@pam> starting task UPID:node:1:2:3:snapshot:110:root@pam:"
+    success = "<root@pam> end task UPID:node:1:2:3:snapshot:110:root@pam: OK"
+    failed = "<root@pam> end task UPID:node:1:2:3:snapshot:110:root@pam: FAILED: storage is full"
+    assert WEB.proxmox_task_output_is_noise(routine)
+    assert WEB.proxmox_task_output_is_noise(success)
+    assert not WEB.proxmox_task_output_is_noise(failed)
+    assert not WEB.proxmox_task_output_is_noise("<root@pam> snapshot container 110: storage is full")
+    assert not WEB.proxmox_task_output_is_noise("push_file failed: permission denied")
+    source = f"{routine}\nINFO: backup progress 25%\n{failed}\n"
+    assert WEB.filter_proxmox_task_output(source) == f"INFO: backup progress 25%\n{failed}\n"
+    assert WEB.filter_proxmox_task_output(source, debug=True) == source
+    record = json.dumps({"__CURSOR": "s=filtered", "MESSAGE": routine}).encode()
+    assert WEB.StatusHandler.journal_output_record(record, filter_task_output=True) == ("s=filtered", b"")
+    failed_record = json.dumps({"__CURSOR": "s=failed", "MESSAGE": failed}).encode()
+    assert WEB.StatusHandler.journal_output_record(failed_record, filter_task_output=True)[1] == (failed + "\r\n").encode()
+    handler = object.__new__(WEB.StatusHandler)
+    with tempfile.TemporaryDirectory() as temporary:
+        config = Path(temporary) / "update.conf"
+        handler.server = SimpleNamespace(config_file=config)
+        config.write_text('DEBUG="true"\n', encoding="utf-8")
+        assert handler.debug_logging_enabled()
+        config.write_text('DEBUG="false"\n', encoding="utf-8")
+        assert not handler.debug_logging_enabled()
+
+
 def test_live_output_uses_job_bound_read_only_journal_stream():
     source = (ROOT / "web-ui" / "server.py").read_text(encoding="utf-8")
     assert 'parts[3] == "output-stream"' in source

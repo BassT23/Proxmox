@@ -13,6 +13,9 @@ assert "JOB_RE.fullmatch(unit)" in source
 assert '"journalctl", "-u", unit, "--no-pager", "-o", "cat"' in source
 assert '"Full log is no longer available."' in source
 assert "remote-log-full" in source
+assert "filter_proxmox_task_output" in source
+assert "debug=self.debug_logging_enabled()" in source
+assert 'self.send_sse("filtered", "", cursor)' in source
 assert "UPDATE_NOT_REGISTERED" in source
 assert "registered = self.job_record(job_unit)" in source
 assert "journalctl -u %q --no-pager -o cat" in runner
@@ -28,7 +31,7 @@ assert "item.innerHTML=`<code></code><span></span><span class=\"pill\"></span><b
 assert "download.dataset.downloadJob=unit" in source
 assert "logScrollTop" in source
 assert 'text/plain; charset=utf-8' in source
-assert 'strip_ansi(result.stdout).encode("utf-8")' in source
+assert 'strip_ansi(output).encode("utf-8")' in source
 assert 'encoding="utf-8"' in source
 assert 'errors="replace"' in source
 assert ".job > button[data-job], .job .job-download, .job .log-latest" in source

@@ -306,15 +306,16 @@ PROXMOX_TASK_OUTPUT_IS_NOISE() {
   local line="${1:-}" lowered
   lowered=${line,,}
   case "$lowered" in
-    *error*|*failed*|*failure*|*cannot*|*"could not"*|*unable*|*denied*|*invalid*|*timeout*|*permission*|*"no such"*|*"not found"*|*refused*|*enoent*|*eacces*|*eio*|*"broken pipe"*|*"not supported"*|*"not available"*)
+    *error*|*failed*|*failure*|*warning*|*warn*|*cannot*|*"could not"*|*unable*|*denied*|*invalid*|*timeout*|*permission*|*"no such"*|*"not found"*|*refused*|*enoent*|*eacces*|*eio*|*"broken pipe"*|*"not supported"*|*"not available"*)
       return 1
       ;;
   esac
   case "$line" in
-    '<root@pam> starting task UPID:'*|'<root@pam> end task UPID:'*)
+    '<root@pam> starting task UPID:'*)
       return 0
       ;;
   esac
+  [[ "$line" =~ ^\<root@pam\>[[:space:]]end[[:space:]]task[[:space:]]UPID:.*:[[:space:]]OK$ ]] && return 0
   [[ "$line" =~ ^\<root@pam\>[[:space:]](snapshot|delete[[:space:]]snapshot)[[:space:]](container|VM)[[:space:]][0-9]+:[[:space:]]Update_[A-Za-z0-9_.-]+$ ]] && return 0
   [[ "$line" =~ ^push_file[[:space:]]+[^[:space:]:]+$ ]] && return 0
   [[ "$line" =~ ^(starting|shutdown)[[:space:]](CT|VM)[[:space:]][^:]+:[[:space:]]UPID: ]] && return 0
