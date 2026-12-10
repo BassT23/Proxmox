@@ -201,7 +201,7 @@ except (ValueError, TypeError, UnicodeError, json.JSONDecodeError, base64.binasc
 APT_COUNT_REMOTE_COMMAND() {
   local shell_script="${APT_COUNT_SHELL_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.sh}"
   local python_script="${APT_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.py}"
-  local shell_encoded python_encoded refresh_command phased_flag=false
+  local shell_encoded python_encoded refresh_command count_command phased_flag=false
   [[ "${INCLUDE_PHASED_UPDATES:-}" == true ]] && phased_flag=true
   if [[ "${UU_APT_COUNT_SKIP_REFRESH:-false}" == true ]]; then
     refresh_command=':'
@@ -210,18 +210,22 @@ APT_COUNT_REMOTE_COMMAND() {
     # non-root SSH users fail-closed unless their existing non-interactive
     # sudo policy explicitly permits apt-get update.
     # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-    refresh_command='if [ "$(id -u)" -eq 0 ]; then DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1; elif command -v sudo >/dev/null 2>&1; then sudo -n apt-get update -y >/dev/null 2>&1; else exit 126; fi'
+    refresh_command='if [ "$(id -u)" -eq 0 ]; then if refresh_output=$(DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; elif command -v sudo >/dev/null 2>&1; then if refresh_output=$(sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; else refresh_rc=126; refresh_output="non-root check requires non-interactive sudo for apt-get update"; fi; if [ "$refresh_rc" -ne 0 ]; then printf "UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh rc=%s\\n%s\\n" "$refresh_rc" "$refresh_output" >&2; exit "$refresh_rc"; fi'
   fi
   if [[ ! -f "$shell_script" ]]; then
     python_encoded=$(base64 -w0 "$python_script") || return 1
-    printf '%s && UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' python3 -c %q' \
-      "$refresh_command" "import base64;exec(base64.b64decode('$python_encoded'))"
+    count_command=$(printf 'UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES=%q python3 -c %q' \
+      "$phased_flag" "import base64;exec(base64.b64decode('$python_encoded'))") || return 1
+    printf '%s && { if bash -c %q; then :; else count_rc=$?; printf "UU_PACKAGE_CHECK_FAILURE phase=package-count rc=%%s\\n" "$count_rc" >&2; exit "$count_rc"; fi; }' \
+      "$refresh_command" "$count_command"
     return 0
   fi
   shell_encoded=$(base64 -w0 "$shell_script") || return 1
   python_encoded=$(base64 -w0 "$python_script") || return 1
-  printf '%s && printf %%s %q | base64 -d | UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' APT_COUNT_PYTHON_B64=%q sh -s' \
-    "$refresh_command" "$shell_encoded" "$python_encoded"
+  count_command=$(printf 'printf %%s %q | base64 -d | UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES=%q APT_COUNT_PYTHON_B64=%q sh -s' \
+    "$shell_encoded" "$phased_flag" "$python_encoded") || return 1
+  printf '%s && { if bash -c %q; then :; else count_rc=$?; printf "UU_PACKAGE_CHECK_FAILURE phase=package-count rc=%%s\\n" "$count_rc" >&2; exit "$count_rc"; fi; }' \
+    "$refresh_command" "$count_command"
 }
 
 READ_RPM_UPDATE_COUNTS() {

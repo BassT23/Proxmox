@@ -132,6 +132,10 @@ Fixed:
   scheduled inventory checks through protected file configuration.
 
 Improved:
+- Package-check failures now distinguish APT index-refresh failures from
+  package-count and output-validation failures, preserve command exit codes,
+  and retain redacted original diagnostics in debug logs without changing
+  repositories or weakening fail-closed baseline checks.
 - Job-start conflict checks now reconcile persisted running jobs against a
   complete systemd result, recording confirmed stopped units as interrupted
   while retaining fail-safe conflicts for active, ambiguous, or recent units.

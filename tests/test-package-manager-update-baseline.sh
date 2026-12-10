@@ -37,6 +37,12 @@ if [[ "${UU_JOB_SOURCE:-}" != update-baseline ]]; then
 fi
 kind=$1 target=$2
 if [[ "${BASELINE_CHECK_RC:-0}" -ne 0 ]]; then
+  if [[ -n "${BASELINE_DIAGNOSTIC_CODE:-}" ]]; then
+    target_type=lxc
+    [[ "$kind" == cvm ]] && target_type=vm
+    printf 'PACKAGE_CHECK_FAILURE target=%s:%s code=%s rc=%s\n' \
+      "$target_type" "$target" "$BASELINE_DIAGNOSTIC_CODE" "$BASELINE_DIAGNOSTIC_RC" >> "$STATUS_MODEL_DIAGNOSTICS_FILE"
+  fi
   [[ -z "${BASELINE_CHECK_ERROR:-}" ]] || printf '%s\n' "$BASELINE_CHECK_ERROR" >&2
   exit "$BASELINE_CHECK_RC"
 fi
@@ -82,10 +88,14 @@ run_case() {
   CHECK_OUTPUT_FILE="$case_dir/local/check-output" MAIL_OUTPUT_FILE="$case_dir/local/mail-output"
   CHECK_LOG="$case_dir/check.log" FRESH_PACKAGE_COUNT="$fresh_count"
   BASELINE_CHECK_RC=0 FAIL_MODE="$failure" GUEST_OS=''
+  BASELINE_DIAGNOSTIC_CODE='' BASELINE_DIAGNOSTIC_RC=''
   BASELINE_CHECK_ERROR='' DEBUG=false
   if [[ "$failure" == baseline ]]; then
     BASELINE_CHECK_RC=7
-    BASELINE_CHECK_ERROR='fixture package check failed'
+    BASELINE_DIAGNOSTIC_CODE=APT_INDEX_REFRESH_FAILED
+    BASELINE_DIAGNOSTIC_RC=100
+    BASELINE_CHECK_ERROR='E: Failed to fetch https://user:token@example.invalid/repo stable InRelease'
+    DEBUG=true
   fi
   UU_JOB_SOURCE='' UU_PACKAGE_MUTATION_OPERATION_ID=''
   CLUSTER_TARGET_NODE="$target_node" SSH_VM_PORT=22 USER=root IP=fixture.invalid
@@ -228,7 +238,7 @@ run_case() {
   export CONFIG_FILE TARGET_RUNTIME_FILE CLUSTER_TARGET_FILE INTERNAL_SSH_FILE QGA_EXEC_SCRIPT WINDOWS_UPDATE_FILE TAG_FILTER_FILE
   export APT_COUNT_SCRIPT APT_COUNT_SHELL_SCRIPT RPM_COUNT_SCRIPT PACKAGE_COUNT_SCRIPT CHECK_OUTPUT_FILE MAIL_OUTPUT_FILE
   export EVENTS CHECK_LOG FRESH_PACKAGE_COUNT BASELINE_CHECK_RC GUEST_OS GUEST_KERNEL
-  export BASELINE_CHECK_ERROR DEBUG
+  export BASELINE_DIAGNOSTIC_CODE BASELINE_DIAGNOSTIC_RC BASELINE_CHECK_ERROR DEBUG
 
   if [[ "$kind" == lxc ]]; then
     if [[ "$stopped" == true ]]; then
@@ -276,9 +286,14 @@ run_case() {
       [[ "${RESULT_RC:-0}" -eq 96 ]] || {
         echo "$case_name: fail-closed baseline exit code changed" >&2; return 1;
       }
-      [[ "$RESULT_MESSAGE" == *PENDING_BEFORE_UNAVAILABLE* ]] || {
-        echo "$case_name: baseline failure was not reported clearly" >&2; return 1;
+      [[ "$RESULT_MESSAGE" == *APT_INDEX_REFRESH_FAILED* && "$RESULT_MESSAGE" == *100* ]] || {
+        echo "$case_name: index refresh failure phase/original exit code was not surfaced" >&2; return 1;
       }
+      [[ "$RESULT_MESSAGE" != *user:token* ]] || {
+        echo "$case_name: credential-bearing original error leaked into normal result" >&2; return 1;
+      }
+      grep -Fq 'PACKAGE_BASELINE_CHECK_FAILED' "$case_dir/update.stderr"
+      grep -Fq 'https://[REDACTED]@example.invalid/repo' "$case_dir/update.stderr"
     fi
     return 0
   fi

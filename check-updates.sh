@@ -114,7 +114,7 @@ except Exception:
   APT_COUNT_REMOTE_COMMAND() {
     local shell_script="${APT_COUNT_SHELL_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.sh}"
     local python_script="${APT_COUNT_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/apt-count.py}"
-    local shell_encoded python_encoded refresh_command phased_flag=false
+    local shell_encoded python_encoded refresh_command count_command phased_flag=false
     [[ "${INCLUDE_PHASED_UPDATES:-}" == true ]] && phased_flag=true
     if [[ "${UU_APT_COUNT_SKIP_REFRESH:-false}" == true ]]; then
       refresh_command=':'
@@ -123,18 +123,22 @@ except Exception:
       # non-root SSH users fail-closed unless their existing non-interactive
       # sudo policy explicitly permits apt-get update.
       # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-      refresh_command='if [ "$(id -u)" -eq 0 ]; then DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1; elif command -v sudo >/dev/null 2>&1; then sudo -n apt-get update -y >/dev/null 2>&1; else exit 126; fi'
+      refresh_command='if [ "$(id -u)" -eq 0 ]; then if refresh_output=$(DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; elif command -v sudo >/dev/null 2>&1; then if refresh_output=$(sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; else refresh_rc=126; refresh_output="non-root check requires non-interactive sudo for apt-get update"; fi; if [ "$refresh_rc" -ne 0 ]; then printf "UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh rc=%s\\n%s\\n" "$refresh_rc" "$refresh_output" >&2; exit "$refresh_rc"; fi'
     fi
     if [[ ! -f "$shell_script" ]]; then
       python_encoded=$(base64 -w0 "$python_script") || return 1
-      printf '%s && UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' python3 -c %q' \
-        "$refresh_command" "import base64;exec(base64.b64decode('$python_encoded'))"
+      count_command=$(printf 'UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES=%q python3 -c %q' \
+        "$phased_flag" "import base64;exec(base64.b64decode('$python_encoded'))") || return 1
+      printf '%s && { if bash -c %q; then :; else count_rc=$?; printf "UU_PACKAGE_CHECK_FAILURE phase=package-count rc=%%s\\n" "$count_rc" >&2; exit "$count_rc"; fi; }' \
+        "$refresh_command" "$count_command"
       return 0
     fi
     shell_encoded=$(base64 -w0 "$shell_script") || return 1
     python_encoded=$(base64 -w0 "$python_script") || return 1
-    printf '%s && printf %%s %q | base64 -d | UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES='"$phased_flag"' APT_COUNT_PYTHON_B64=%q sh -s' \
-      "$refresh_command" "$shell_encoded" "$python_encoded"
+    count_command=$(printf 'printf %%s %q | base64 -d | UU_PACKAGE_DETAILS=1 UU_INCLUDE_PHASED_UPDATES=%q APT_COUNT_PYTHON_B64=%q sh -s' \
+      "$shell_encoded" "$phased_flag" "$python_encoded") || return 1
+    printf '%s && { if bash -c %q; then :; else count_rc=$?; printf "UU_PACKAGE_CHECK_FAILURE phase=package-count rc=%%s\\n" "$count_rc" >&2; exit "$count_rc"; fi; }' \
+      "$refresh_command" "$count_command"
   }
   PARSE_RPM_UPDATE_COUNTS() {
     local result="$1" marker status total normal security known details
@@ -1581,7 +1585,13 @@ CONTAINER_CHECK_START () {
 # Container Check
 CHECK_CONTAINER_FAILURE() {
   local message="${1:-LXC check command failed}"
-  STATUS_MODEL_RECORD "$CONTAINER" lxc pct true "${OS:-unknown}" "" "null" "null" error CHECK_COMMAND_FAILED "$message"
+  local error_code="${2:-CHECK_COMMAND_FAILED}" command_rc="${3:-}"
+  if [[ "$command_rc" =~ ^[0-9]+$ ]]; then
+    STATUS_MODEL_DIAGNOSTIC "PACKAGE_CHECK_FAILURE target=lxc:$CONTAINER code=$error_code rc=$command_rc"
+  else
+    STATUS_MODEL_DIAGNOSTIC "PACKAGE_CHECK_FAILURE target=lxc:$CONTAINER code=$error_code rc=unknown"
+  fi
+  STATUS_MODEL_RECORD "$CONTAINER" lxc pct true "${OS:-unknown}" "" "null" "null" error "$error_code" "$message"
   CHECK_FAILURE=1
   return 1
 }
@@ -1614,6 +1624,7 @@ CHECK_CONTAINER () {
   fi
   local CONTAINER_UPDATES=0 CONTAINER_NORMAL_UPDATES=null CONTAINER_SECURITY_UPDATES=null
   local OS_VERSION="" OS_RELEASE="" OS_RELEASE_ID="" OS_RELEASE_PRETTY="" OS_DISPLAY=""
+  local apt_count_rc apt_error_file apt_error_output apt_error_phase apt_error_rc apt_error_code apt_failure_message apt_parse_rc
   local CONTAINER_STATUS=ok CONTAINER_REBOOT=false pct_config_error resolved_guest_name
   STATUS_MODEL_GUEST_NAME="$CONTAINER"
   if declare -f cluster_target_guest_name >/dev/null 2>&1; then
@@ -1659,13 +1670,50 @@ CHECK_CONTAINER () {
       CHECK_CONTAINER_FAILURE "APT count helper is unavailable for LXC $CONTAINER"
       return
     fi
-    if ! APT_OUTPUT=$(RUN_PCT_COMMAND "$CONTAINER" bash -c "$apt_count_command"); then
-      CHECK_CONTAINER_FAILURE "Could not determine APT update counts for LXC $CONTAINER"
-      return
+    apt_error_file="$CHECK_TEMP_DIR/apt-count.stderr"
+    : > "$apt_error_file"
+    if APT_OUTPUT=$(RUN_PCT_COMMAND "$CONTAINER" bash -c "$apt_count_command" 2>"$apt_error_file"); then
+      :
+    else
+      apt_count_rc=$?
+      apt_error_output=$(<"$apt_error_file")
+      apt_error_phase=$(sed -n 's/^UU_PACKAGE_CHECK_FAILURE phase=\([a-z-]*\) rc=[0-9][0-9]*$/\1/p' "$apt_error_file" | head -n 1)
+      apt_error_rc=$(sed -n 's/^UU_PACKAGE_CHECK_FAILURE phase=[a-z-]* rc=\([0-9][0-9]*\)$/\1/p' "$apt_error_file" | head -n 1)
+      [[ "$apt_error_rc" =~ ^[0-9]+$ ]] || apt_error_rc=$apt_count_rc
+      case "$apt_error_phase" in
+        apt-index-refresh)
+          apt_error_code=APT_INDEX_REFRESH_FAILED
+          apt_failure_message="APT package index refresh failed for LXC $CONTAINER (exit code $apt_error_rc)"
+          ;;
+        package-count)
+          apt_error_code=APT_COUNT_HELPER_FAILED
+          apt_failure_message="APT package counting failed for LXC $CONTAINER (exit code $apt_error_rc)"
+          ;;
+        *)
+          apt_error_code=APT_COUNT_COMMAND_FAILED
+          apt_failure_message="APT package check command failed for LXC $CONTAINER (exit code $apt_error_rc)"
+          ;;
+      esac
+      CHECK_CONTAINER_FAILURE "$apt_failure_message" "$apt_error_code" "$apt_error_rc"
+      if [[ "${DEBUG:-false}" == true && -n "$apt_error_output" ]]; then
+        printf 'APT package-check diagnostic target=lxc:%s command_exit_code=%s\n' \
+          "$CONTAINER" "$apt_count_rc" >&2
+        printf '%s\n' "$apt_error_output" | sed -E \
+          -e 's#([[:alpha:]][[:alnum:].+-]*://)[^/@[:space:]]+@#\1[REDACTED]@#g' >&2
+      fi
+      return 1
     fi
-    if ! PARSE_APT_UPDATE_COUNTS "$APT_OUTPUT"; then
-      CHECK_CONTAINER_FAILURE "APT update count metadata is unavailable for LXC $CONTAINER"
-      return
+    if PARSE_APT_UPDATE_COUNTS "$APT_OUTPUT"; then
+      :
+    else
+      apt_parse_rc=$?
+      CHECK_CONTAINER_FAILURE "APT update count output is invalid for LXC $CONTAINER (parser exit code $apt_parse_rc)" \
+        APT_COUNT_OUTPUT_INVALID "$apt_parse_rc"
+      if [[ "${DEBUG:-false}" == true ]]; then
+        printf 'APT count output rejected for LXC %s (parser exit code %s): %s\n' \
+          "$CONTAINER" "$apt_parse_rc" "$APT_OUTPUT" >&2
+      fi
+      return 1
     fi
     CONTAINER_NORMAL_UPDATES=$NORMAL_APT_UPDATES
     CONTAINER_SECURITY_UPDATES=$SECURITY_APT_UPDATES
