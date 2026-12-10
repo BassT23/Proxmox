@@ -22,6 +22,7 @@ UPDATE_WARNING_REAL=false
 UPDATE_WARNING_RC=10
 UPDATE_RESULT_RECORDED=false
 UPDATE_RESULT_TARGET=""
+UPDATE_SELECTION_NOOP=false
 UPDATE_POST_CHECK_PENDING_TARGET=""
 POST_UPDATE_STATUS_CAPTURE_RC=0
 SINGLE_TARGET_EXECUTED=false
@@ -1244,6 +1245,14 @@ ARGUMENTS () {
         if ! API_UPDATE_TARGET_IDENTITY_GUARD host host; then
           printf 'API_TARGET_IDENTITY_MISMATCH: node identity changed before update execution.\n' >&2
           return 46
+        fi
+        if [[ "${UU_SELECTED_GUEST_DISPATCH:-false}" == true ]]; then
+          if ! UPDATE_SELECTED_GUEST_DISPATCH_VALIDATE; then
+            printf 'Remote selected-guest scope is invalid; refusing guest updates.\n' >&2
+            return 46
+          fi
+          UU_SELECTED_GUEST_DISPATCH_VALIDATED=true
+          export UU_SELECTED_GUEST_DISPATCH_VALIDATED
         fi
         if [[ "$RICM" != true ]]; then
           MODE="  Host  "
@@ -2816,11 +2825,62 @@ CHECK_QGA_EXEC () {
 ########## HOST ############
 ############################
 
+# Validate the controller's exact guest allow-list before a streamed host
+# child (local or remote) enters its normal LXC/VM loops. This scope can only
+# narrow the worker's existing configured target selection.
+UPDATE_SELECTED_GUEST_DISPATCH_VALIDATE() {
+  [[ "${UU_SELECTED_GUEST_DISPATCH:-false}" != true ]] && return 0
+  local raw_ids="${UU_SELECTED_GUEST_TARGETS:-}" raw_pairs="${UU_SELECTED_GUEST_KINDS:-}"
+  local id pair expected_id expected_kind previous index
+  local -a ids=() pairs=()
+  [[ "${UU_INTERNAL_SKIP_HOST_TARGET:-false}" == true &&
+    "$raw_ids" =~ ^[0-9]+(,[0-9]+)*$ &&
+    "$raw_pairs" =~ ^[0-9]+:(lxc|vm)(,[0-9]+:(lxc|vm))*$ ]] || return 1
+  IFS=',' read -r -a ids <<< "$raw_ids"
+  IFS=',' read -r -a pairs <<< "$raw_pairs"
+  [[ "${#ids[@]}" -gt 0 && "${#ids[@]}" -eq "${#pairs[@]}" ]] || return 1
+  for ((index=0; index<${#ids[@]}; index++)); do
+    id="${ids[$index]}"
+    pair="${pairs[$index]}"
+    [[ "$pair" =~ ^([0-9]+):(lxc|vm)$ ]] || return 1
+    expected_id="${BASH_REMATCH[1]}"
+    expected_kind="${BASH_REMATCH[2]}"
+    [[ "$id" == "$expected_id" ]] || return 1
+    for previous in "${ids[@]:0:index}"; do
+      [[ "$previous" != "$id" ]] || return 1
+    done
+    for previous in "${pairs[@]:0:index}"; do
+      [[ "$previous" != "$id:$expected_kind" ]] || return 1
+    done
+  done
+  return 0
+}
+
+UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS() {
+  local target_id="$1" target_kind="$2" pair
+  [[ "${UU_SELECTED_GUEST_DISPATCH:-false}" == true ]] || return 0
+  [[ "$target_id" =~ ^[0-9]+$ && ( "$target_kind" == lxc || "$target_kind" == vm ) ]] || return 1
+  [[ "${UU_SELECTED_GUEST_DISPATCH_VALIDATED:-false}" == true ]] || return 1
+  local -a pairs=()
+  IFS=',' read -r -a pairs <<< "${UU_SELECTED_GUEST_KINDS:-}"
+  for pair in "${pairs[@]}"; do
+    [[ "$pair" == "$target_id:$target_kind" ]] && return 0
+  done
+  return 1
+}
+
 # Host Update Start
 HOST_UPDATE_START () {
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
-  local host_selected=true host_required=true host_node
+  local host_selected=true host_node host_action_selected=false
+  local selected_guest_ids="" selected_guest_pairs="" selected_guest="" guest_resources_json="" guest_inventory_rc=0 required_nodes=0
   if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && declare -f TARGET_SELECTION_ALLOWS >/dev/null 2>&1; then
+    if ! TARGET_SELECTION_ENABLED; then
+      printf 'Internal target selection is unavailable; refusing cluster update dispatch.\n' >&2
+      UPDATE_FAILURE=true
+      TARGET_SELECTION_RUNTIME_ERROR=true
+      return 1
+    fi
     UU_FILTER_SCOPE=update UU_FILTER_ELIGIBLE_IDS="$(for host in $HOSTS; do
       if declare -f cluster_target_node_for_host >/dev/null 2>&1; then
         host_node=$(cluster_target_node_for_host "$host") || continue
@@ -2841,9 +2901,16 @@ HOST_UPDATE_START () {
       fi
       printf 'host:%s ' "$host_node"
     done)" export UU_FILTER_SCOPE UU_FILTER_ELIGIBLE_IDS
+    if [[ "$WITH_LXC" == true || "$WITH_VM" == true ]] &&
+      declare -f cluster_target_resources_json >/dev/null 2>&1; then
+      guest_resources_json=$(cluster_target_resources_json) || guest_inventory_rc=$?
+    elif [[ "$WITH_LXC" == true || "$WITH_VM" == true ]]; then
+      guest_inventory_rc=127
+    fi
   fi
   if [[ "$RICM" != true ]]; then true > "$CHECK_OUTPUT_FILE"; fi
   for HOST in $HOSTS; do
+    unset UU_INTERNAL_SKIP_HOST_TARGET UU_SELECTED_GUEST_TARGETS UU_SELECTED_GUEST_KINDS
     if declare -f cluster_target_node_for_host >/dev/null 2>&1; then
       HOST_NODE=$(cluster_target_node_for_host "$HOST")
     else
@@ -2867,12 +2934,43 @@ HOST_UPDATE_START () {
       continue
     }
     host_selected=true
-    host_required=true
+    host_action_selected=false
+    selected_guest_ids=""
     if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && declare -f TARGET_SELECTION_ALLOWS >/dev/null 2>&1; then
       TARGET_SELECTION_ALLOWS update "host:$HOST_NODE" "$UU_FILTER_ELIGIBLE_IDS" || host_selected=false
-      TARGET_SELECTION_HOST_REQUIRED update "host:$HOST_NODE" || host_required=false
-      [[ "$host_required" == true ]] || continue
+      [[ "$host_selected" == true && "$WITH_HOST" == true ]] && host_action_selected=true
+      if [[ "$WITH_LXC" == true || "$WITH_VM" == true ]]; then
+        if [[ "$guest_inventory_rc" -ne 0 ]]; then
+          printf 'Could not safely determine selected guests for cluster node %s; refusing remote dispatch.\n' \
+            "$HOST_NODE" >&2
+          UPDATE_FAILURE=true
+          TARGET_SELECTION_RUNTIME_ERROR=true
+          continue
+        fi
+        selected_guest_pairs=$(TARGET_SELECTION_SELECTED_GUESTS_FOR_NODE update "$HOST_NODE" \
+          "$guest_resources_json" "$WITH_LXC" "$WITH_VM") || {
+          printf 'Could not safely evaluate update selection for cluster node %s; refusing remote dispatch.\n' \
+            "$HOST_NODE" >&2
+          UPDATE_FAILURE=true
+          TARGET_SELECTION_RUNTIME_ERROR=true
+          continue
+        }
+        for selected_guest in $selected_guest_pairs; do
+          selected_guest_ids+="${selected_guest%%:*} "
+        done
+        selected_guest_ids="${selected_guest_ids% }"
+      fi
+      if [[ "$host_action_selected" != true && -z "$selected_guest_ids" ]]; then
+        printf '⏩ No selected update targets on node %s; leaving its status unchanged.\n' "$HOST_NODE"
+        continue
+      fi
+    else
+      host_action_selected=true
     fi
+    [[ "$host_action_selected" == true ]] || export UU_INTERNAL_SKIP_HOST_TARGET=true
+    export UU_SELECTED_GUEST_TARGETS="$selected_guest_ids"
+    export UU_SELECTED_GUEST_KINDS="${selected_guest_pairs// /,}"
+    required_nodes=$((required_nodes + 1))
     INTERNAL_SSH_RESOLVE_NODE "$HOST_NODE" "$HOST" "$SSH_PORT" || { UPDATE_FAILURE=true; continue; }
     [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || { UPDATE_FAILURE=true; continue; }
     HOST="${INTERNAL_SSH_HOST:-$HOST}"; SSH_PORT="${INTERNAL_SSH_PORT:-$SSH_PORT}"; INTERNAL_SSH_USE_IDENTITY
@@ -2881,7 +2979,6 @@ HOST_UPDATE_START () {
       echo -e "⏩ ${OR:-}Skip Host${CL:-} : ${GN:-}$HOST${CL:-} ${OR:-}- can't connect${CL:-}\n"
       UPDATE_FAILURE=true
     else
-      [[ "$host_selected" == true ]] || export UU_INTERNAL_SKIP_HOST_TARGET=true
       UPDATE_HOST "$HOST"
       local host_update_rc=$?
       if [[ "$host_update_rc" -eq "${UPDATE_WARNING_RC:-10}" ]]; then
@@ -2896,21 +2993,47 @@ HOST_UPDATE_START () {
       fi
       unset UU_INTERNAL_SKIP_HOST_TARGET
     fi
+    unset UU_SELECTED_GUEST_TARGETS UU_SELECTED_GUEST_KINDS
   done
+  if [[ "$USE_INTERNAL_TARGET_SELECTION" == true && "$required_nodes" -eq 0 &&
+    "$UPDATE_FAILURE" != true && "$SAFETY_FAILURE" != true ]]; then
+    UPDATE_SELECTION_NOOP=true
+  fi
 }
 
 # Host Update
 UPDATE_HOST () {
   HOST=$1
   local host_node="${HOST_NODE:-}" local_node
-  local remote_update_env="" remote_handoff_env=""
+  local remote_update_env="" remote_handoff_env="" selected_scope_env=""
   local remote_operation_id=""
+  local remote_status_scope=host remote_selected_targets="" remote_selected_kinds=""
   local remote_workspace="" remote_job_unit="" remote_state_dir=""
   local remote_started_at="" remote_finished_at="" remote_state="" remote_workspace_setup=""
   local remote_finalize_command="" remote_handoff_rc=0
   local apt_count_file rpm_count_file package_count_file product_metadata_file source
-  REQUIRE_PACKAGE_DATA_INVALIDATION || return 1
+  local selected_pair selected_id selected_kind expected_kind previous_id index
+  local -a selected_pairs=() selected_ids=()
   [[ "${UU_INTERNAL_SKIP_HOST_TARGET:-false}" == true ]] && remote_update_env="UU_INTERNAL_SKIP_HOST_TARGET=true "
+  if [[ "${UU_INTERNAL_SKIP_HOST_TARGET:-false}" == true ]]; then
+    remote_status_scope=selected-guests
+    remote_selected_targets="${UU_SELECTED_GUEST_TARGETS:-}"
+    remote_selected_kinds="${UU_SELECTED_GUEST_KINDS:-}"
+    [[ -n "$remote_selected_targets" ]] || {
+      printf 'Remote host dispatch has no selected guest targets; refusing an empty worker run.\n' >&2
+      return 46
+    }
+    [[ -n "$remote_selected_kinds" ]] || {
+      printf 'Remote guest dispatch has no validated target types; refusing the handoff.\n' >&2
+      return 46
+    }
+    printf -v selected_scope_env \
+      'UU_SELECTED_GUEST_DISPATCH=true UU_SELECTED_GUEST_TARGETS=%q UU_SELECTED_GUEST_KINDS=%q ' \
+      "$remote_selected_targets" "$remote_selected_kinds"
+    remote_update_env+="$selected_scope_env"
+  else
+    REQUIRE_PACKAGE_DATA_INVALIDATION || return 1
+  fi
   if [[ "${UU_API_ACTION:-}" == update ]]; then
     API_UPDATE_REJECT_UNSAFE_SCRIPT_PATH "$HOST" host proxmox || return $?
   fi
@@ -2936,7 +3059,55 @@ UPDATE_HOST () {
   # preflight and the controller must not reserve it first.
   if [[ "${host_node,,}" != "${local_node,,}" ]]; then
     remote_operation_id=$(STATUS_MODEL_NEW_OPERATION_ID) || return 1
-    MARK_PACKAGE_DATA_INVALIDATED "host:$host_node" host "$host_node" "$remote_operation_id" || return $?
+    if [[ "$remote_status_scope" == host ]]; then
+      MARK_PACKAGE_DATA_INVALIDATED "host:$host_node" host "$host_node" "$remote_operation_id" || return $?
+    else
+      REQUIRE_PACKAGE_DATA_INVALIDATION || return 1
+      IFS=',' read -r -a selected_ids <<< "$remote_selected_targets"
+      IFS=',' read -r -a selected_pairs <<< "$remote_selected_kinds"
+      [[ "${#selected_ids[@]}" -gt 0 && "${#selected_ids[@]}" -eq "${#selected_pairs[@]}" ]] || {
+        printf 'Remote guest dispatch identity list is inconsistent; refusing the handoff.\n' >&2
+        return 46
+      }
+      declare -F cluster_target_resolve >/dev/null 2>&1 || {
+        printf 'Remote guest dispatch cannot verify target identities; refusing the handoff.\n' >&2
+        return 46
+      }
+      for ((index=0; index<${#selected_ids[@]}; index++)); do
+        selected_id="${selected_ids[$index]}"
+        selected_pair="${selected_pairs[$index]}"
+        [[ "$selected_pair" =~ ^([0-9]+):(lxc|vm)$ ]] || {
+          printf 'Remote guest dispatch contains an invalid target type; refusing the handoff.\n' >&2
+          return 46
+        }
+        [[ "${BASH_REMATCH[1]}" == "$selected_id" ]] || {
+          printf 'Remote guest dispatch identity list does not match; refusing the handoff.\n' >&2
+          return 46
+        }
+        selected_kind="${BASH_REMATCH[2]}"
+        for previous_id in "${selected_ids[@]:0:index}"; do
+          [[ "$previous_id" != "$selected_id" ]] || {
+            printf 'Remote guest dispatch contains a duplicate target; refusing the handoff.\n' >&2
+            return 46
+          }
+        done
+        cluster_target_resolve "$selected_id" || {
+          printf 'Remote guest identity could not be resolved for %s; refusing the handoff.\n' "$selected_id" >&2
+          return 46
+        }
+        expected_kind=container
+        [[ "$selected_kind" != vm ]] || expected_kind=vm
+        [[ "$CLUSTER_TARGET_NODE" == "$host_node" && "$CLUSTER_TARGET_KIND" == "$expected_kind" ]] || {
+          printf 'Remote guest identity changed for %s; refusing the handoff.\n' "$selected_id" >&2
+          return 46
+        }
+      done
+      for selected_pair in "${selected_pairs[@]}"; do
+        selected_id="${selected_pair%%:*}"
+        selected_kind="${selected_pair#*:}"
+        MARK_PACKAGE_DATA_INVALIDATED "$selected_id" "$selected_kind" "$host_node" "$remote_operation_id" || return $?
+      done
+    fi
   fi
   if [[ "${host_node,,}" != "${local_node,,}" ]]; then
     remote_workspace="/tmp/ultimate-updater-update-node-$$-$RANDOM-$RANDOM"
@@ -3063,7 +3234,8 @@ UPDATE_HOST () {
         remote_handoff_rc=1
       elif [[ -x "$LOCAL_FILES/job-runner.sh" ]] &&
         ! "$LOCAL_FILES/job-runner.sh" record-remote "$remote_job_unit" \
-          "node-${host_node}" "$host_node" "$HOST" "$SSH_PORT" "$remote_workspace" "$remote_operation_id"; then
+          "node-${host_node}" "$host_node" "$HOST" "$SSH_PORT" "$remote_workspace" \
+          "$remote_operation_id" "$remote_status_scope" "$remote_selected_targets"; then
         remote_handoff_rc=1
       fi
       if [[ "$remote_handoff_rc" -ne 0 ]]; then
@@ -3075,7 +3247,8 @@ UPDATE_HOST () {
     # already trusted controller -> node SSH direction. Requiring the remote
     # node to initiate a reverse SCP can fail when the controller host key is
     # not present in the remote root user's known_hosts.
-    if [[ "$WELCOME_SCREEN" == true ]]; then
+    if [[ "$WELCOME_SCREEN" == true && -n "$remote_workspace" ]] &&
+      ssh -q -p "$SSH_PORT" "$HOST" "test -s $(printf '%q' "$remote_workspace/check-output")" >/dev/null 2>&1; then
       if ! scp "$HOST:$remote_workspace/check-output" "$CHECK_OUTPUT_FILE"; then
         echo -e "${RD:-}⚠ Could not retrieve check-output from remote host $HOST${CL:-}" >&2
       fi
@@ -3198,6 +3371,9 @@ CONTAINER_UPDATE_START () {
     UPDATE_POST_CHECK_PENDING_TARGET=""
     if [[ "$SINGLE_UPDATE" == true && "$CONTAINER" != "$ONLY" ]]; then
       continue
+    elif [[ "${UU_SELECTED_GUEST_DISPATCH:-false}" == true ]] &&
+      ! UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS "$CONTAINER" lxc; then
+      echo -e "⏩${BL:-} Skipped LXC $CONTAINER: not selected by the controller${CL:-}\\n\\n"
     elif [[ "$SINGLE_UPDATE" != true && "$USE_INTERNAL_TARGET_SELECTION" == true ]] && ! TARGET_SELECTION_ALLOWS update "$CONTAINER" "$CONTAINERS"; then
       echo -e "⏩${BL:-} Skipped LXC $CONTAINER by internal target selection${CL:-}\n\n"
     elif [[ "$SINGLE_UPDATE" != true ]] && guest_id_matches "$EXCLUDED" "$CONTAINER"; then
@@ -3551,6 +3727,9 @@ VM_UPDATE_START () {
     fi
     if [[ "$SINGLE_UPDATE" == true && "$VM" != "$ONLY" ]]; then
       continue
+    elif [[ "${UU_SELECTED_GUEST_DISPATCH:-false}" == true ]] &&
+      ! UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS "$VM" vm; then
+      echo -e "⏩${BL:-} Skipped VM $VM: not selected by the controller${CL:-}\\n\\n"
     elif [[ "$SINGLE_UPDATE" != true && "$USE_INTERNAL_TARGET_SELECTION" == true ]] && ! TARGET_SELECTION_ALLOWS update "$VM" "$VMS"; then
       echo -e "⏩${BL:-} Skipped VM $VM by internal target selection${CL:-}\n\n"
     elif [[ "$SINGLE_UPDATE" != true ]] && guest_id_matches "$EXCLUDED" "$VM"; then
@@ -4397,11 +4576,34 @@ ERROR () {
 UPDATE_FINAL_RC() {
   local command_rc="${1:-0}"
   local warning_rc="${UPDATE_WARNING_RC:-10}"
+  local marker_dir marker_temp
   if [[ "$command_rc" -ne 0 || "$UPDATE_FAILURE" == true || "$SAFETY_FAILURE" == true ]]; then
     return 1
   fi
   if [[ "${REMOTE_TARGET_DISPATCHED:-false}" != true &&
     "${UPDATE_RESULT_RECORDED:-false}" != true ]]; then
+    if [[ "${UPDATE_SELECTION_NOOP:-false}" == true &&
+      "${USE_INTERNAL_TARGET_SELECTION:-false}" == true ]]; then
+      if [[ "${UU_JOB_RUNTIME_MANAGED:-false}" == true ]]; then
+        marker_dir="${UU_JOB_WORK_DIR:-}"
+        [[ -n "$marker_dir" && -d "$marker_dir" && ! -L "$marker_dir" ]] || {
+          printf 'Could not record the verified empty cluster selection.\n' >&2
+          return 1
+        }
+        marker_temp=$(mktemp -- "$marker_dir/.cluster-selection-noop.XXXXXX") || return 1
+        if ! printf 'schema_version=1\nreason=no-selected-targets\n' > "$marker_temp" ||
+          ! chmod 0600 "$marker_temp" ||
+          ! mv -f -- "$marker_temp" "$marker_dir/cluster-selection-noop"; then
+          rm -f -- "$marker_temp"
+          printf 'Could not record the verified empty cluster selection.\n' >&2
+          return 1
+        fi
+      fi
+      # Match the established neutral/no-op exit contract. A managed job
+      # runner accepts this only with the run-scoped marker above; it must not
+      # infer a skip from a missing target result.
+      return "$warning_rc"
+    fi
     # A missing result is not a neutral no-op.  Returning exit 10 here lets a
     # remote job runner mistake an incomplete handoff for skipped work.  Keep
     # the result fail-closed unless an explicit target result was recorded.

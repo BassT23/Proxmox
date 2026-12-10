@@ -9,6 +9,11 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Cluster update dispatch now skips nodes with no selected host or guest targets,
+  avoiding unnecessary remote jobs and package-status invalidation. A fully
+  excluded run is recorded as skipped without triggering a follow-up check.
+  Guest-only workers and handbacks are limited to the selected,
+  identity-validated guests; excluded hosts retain their package and reboot status.
 - Normal update output now hides known Proxmox task metadata while preserving
   backup progress and actionable errors. UI job logs apply the same fallback
   where systemd cannot filter journal output; debug mode retains full output.

@@ -44,6 +44,7 @@ shell_tests=(
   tests/test-remote-handoff-self-update.sh
   tests/test-ui-remote-host-update-self-update.sh
   tests/test-branch-selection.sh
+  tests/test-target-selection.sh
   tests/test-config-merge.sh
   tests/test-initial-inventory-readonly.sh
   tests/test-initial-inventory-guest-preflight.sh
@@ -91,6 +92,9 @@ shell_tests=(
   tests/test-cluster-final-result.sh
   tests/test-cluster-node-handback-reconcile.sh
   tests/test-cluster-host-status-handback.sh
+  tests/test-cluster-selected-guest-dispatch.sh
+  tests/test-cluster-selected-guest-worker-scope.sh
+  tests/test-cluster-empty-selection-job.sh
   tests/test-package-mutation-quiescence.sh
   tests/test-cli-post-update-capture-default.sh
   tests/test-welcome-age-from-status.sh
@@ -109,6 +113,7 @@ shell_tests=(
   tests/test-remote-ref-retention.sh
   tests/test-update-noop-capability.sh
   tests/test-node-update-scope.sh
+  tests/test-cluster-update-node-selection.sh
   tests/test-update-summary-pending-before.sh
   tests/test-status-writer-concurrency.sh
 )

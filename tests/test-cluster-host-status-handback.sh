@@ -6,7 +6,8 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 REMOTE_NODE2="/tmp/ultimate-updater-update-node-${BASHPID}-410-2"
 REMOTE_NODE3="/tmp/ultimate-updater-update-node-${BASHPID}-410-3"
-trap 'rm -rf -- "$WORK_DIR" "$REMOTE_NODE2" "$REMOTE_NODE3"' EXIT
+REMOTE_GUEST="/tmp/ultimate-updater-update-node-${BASHPID}-410-4"
+trap 'rm -rf -- "$WORK_DIR" "$REMOTE_NODE2" "$REMOTE_NODE3" "$REMOTE_GUEST"' EXIT
 mkdir -p "$WORK_DIR/jobs/remote" "$WORK_DIR/workers" "$WORK_DIR/bin"
 
 cat > "$WORK_DIR/corosync.conf" <<'EOF'
@@ -63,13 +64,14 @@ chmod 755 "$WORK_DIR/bin/logger"
 cat > "$WORK_DIR/check-cli" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "${1:-}" == status-import && $# -eq 2 ]] || exit 2
+[[ "${1:-}" == status-import && ( $# -eq 2 || $# -eq 3 ) ]] || exit 2
+context="${3:-}"
 STATUS_MODEL_FILE="$UU_STATUS_MODEL_FILE" \
 STATUS_MODEL_RECORD_FILE="$UU_LOCAL_FILES/.status-import.$$" \
 STATUS_MODEL_GENERATION_FILE="$UU_LOCAL_FILES/.status-import.$$.generations" \
 STATUS_MODEL_PARTIAL=true LOCAL_FILES="$UU_LOCAL_FILES" \
-  bash -c 'source "$1/status-model.sh"; STATUS_MODEL_INIT; STATUS_MODEL_IMPORT_FILE "$2"; STATUS_MODEL_FINISH' \
-  _ "$UU_ROOT" "$2"
+  bash -c 'source "$1/status-model.sh"; STATUS_MODEL_INIT; STATUS_MODEL_IMPORT_FILE "$2" "$3"; STATUS_MODEL_FINISH' \
+  _ "$UU_ROOT" "$2" "$context"
 EOF
 chmod 755 "$WORK_DIR/check-cli"
 
@@ -157,6 +159,7 @@ export UU_STATUS_MODEL_SCRIPT="$ROOT_DIR/status-model.sh"
 export UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh"
 export UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf"
 export UU_CLUSTER_LOCAL_NODE=node1
+export UU_CLUSTER_RESOURCES_JSON='[{"type":"lxc","vmid":191,"node":"node2"}]'
 
 assert_imported() {
   local node="$1"

@@ -7,7 +7,7 @@ WORK_DIR=$(mktemp -d)
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 cat > "$WORK_DIR/target-selection.json" <<'JSON'
-{"schema_version":1,"check":{"host:node1":"only","200":"exclude"},"update":{"210":"only","211":"exclude"}}
+{"schema_version":1,"check":{"host:node1":"only","guest:200":"exclude"},"update":{"guest:210":"only","guest:211":"exclude"}}
 JSON
 
 export UU_TARGET_SELECTION_FILE="$WORK_DIR/target-selection.json"
@@ -20,6 +20,14 @@ export UU_FILTER_SCOPE=update
 [[ "$(TARGET_SELECTION_STATE update '200 210 211 212')" == '210' ]]
 TARGET_SELECTION_ALLOWS update 210 '200 210 211 212'
 if TARGET_SELECTION_ALLOWS update 211 '200 210 211 212'; then exit 1; fi
+printf '%s\n' '{"schema_version":1,"check":{},"update":{"212":"only","guest:212":"exclude"}}' > "$WORK_DIR/target-selection.json"
+if TARGET_SELECTION_STATE update '212'; then
+  echo 'conflicting numeric/guest aliases must fail closed' >&2
+  exit 1
+fi
+printf '%s\n' '{"schema_version":1,"check":{},"update":{"guest:212":"only"}}' > "$WORK_DIR/target-selection.json"
+[[ "$(TARGET_SELECTION_STATE update '212')" == '212' ]]
+printf '%s\n' '{"schema_version":1,"check":{"host:node1":"only","guest:200":"exclude"},"update":{"guest:212":"only"}}' > "$WORK_DIR/target-selection.json"
 TARGET_SELECTION_HOST_REQUIRED check host:node1
 TARGET_SELECTION_HOST_REQUIRED check host:node2
 TARGET_SELECTION_HOST_REQUIRED update host:node2

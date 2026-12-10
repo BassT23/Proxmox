@@ -404,15 +404,21 @@ refresh_remote_jobs() {
 }
 
 status_import() {
-  [[ $# -eq 1 ]] || { printf 'Usage: %s status-import FILE\n' "$(basename "$0")" >&2; return 2; }
+  [[ $# -ge 1 && $# -le 2 ]] || { printf 'Usage: %s status-import FILE [cluster-check]\n' "$(basename "$0")" >&2; return 2; }
+  local import_context="${2:-}"
+  [[ -z "$import_context" || "$import_context" == cluster-check ]] || {
+    printf 'Unsupported status-import context: %s\n' "$import_context" >&2
+    return 2
+  }
   require_file "$STATUS_MODEL_SCRIPT" "status model script" || return 1
   require_file "$1" "status artifact" || return 1
   # shellcheck disable=SC2034 # consumed by sourced status-model functions.
   STATUS_MODEL_RECORD_FILE="${UU_STATUS_IMPORT_RECORD_FILE:-$LOCAL_FILES/.status-import.$$}"
   STATUS_MODEL_INIT || return 1
-  # This is an administrative artifact import, not a contemporaneous
-  # cluster-check observation; it must not receive a controller check snapshot.
-  STATUS_MODEL_IMPORT_FILE "$1" || { STATUS_MODEL_CLEANUP 2>/dev/null || true; return 1; }
+  # Ordinary administrative imports intentionally have no controller
+  # snapshot. A validated cluster-check handback opts in explicitly so the
+  # status model can reconcile only against the snapshot captured above.
+  STATUS_MODEL_IMPORT_FILE "$1" "$import_context" || { STATUS_MODEL_CLEANUP 2>/dev/null || true; return 1; }
   STATUS_MODEL_PARTIAL=true STATUS_MODEL_FINISH
   local result=$?
   STATUS_MODEL_CLEANUP 2>/dev/null || true
@@ -1888,8 +1894,8 @@ case "$command" in
     esac
     ;;
   status-import)
-    [[ $# -eq 2 ]] || { usage >&2; exit 2; }
-    status_import "$2"
+    [[ $# -eq 2 || $# -eq 3 ]] || { usage >&2; exit 2; }
+    status_import "$2" "${3:-}"
     ;;
   config)
     [[ "${2:-}" == set && "${3:-}" == web-port && $# -eq 4 ]] || { usage >&2; exit 2; }
