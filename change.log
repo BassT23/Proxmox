@@ -12,6 +12,15 @@ Fixed:
 - Alpine guest updates now refresh package indexes and capture a fresh,
   identity- and operation-bound baseline before mutation, followed by the
   normal post-update status check across LXC, SSH VM, and QEMU Guest Agent paths.
+- DNF, YUM, and FreeBSD pkg guest updates now use the same validated baseline
+  lifecycle. Pacman retains its no-partial-upgrade sync-database behavior and
+  uses the target's existing sync database; baseline freshness is therefore
+  limited by that cache because an isolated `pacman -Sy` can create a partial
+  upgrade state.
+- Run-scoped pending-before recovery fills only missing fields from a unique,
+  fresh, valid observation for the same target type and node. It does not
+  replace explicit baselines or rewrite historical result timestamps, and only
+  applies to results carrying the current global job ID.
 - Cluster update dispatch now skips nodes with no selected host or guest targets,
   avoiding unnecessary remote jobs and package-status invalidation. A fully
   excluded run is recorded as skipped without triggering a follow-up check.

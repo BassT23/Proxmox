@@ -266,6 +266,9 @@ run_case() {
     [[ "$UPDATE_FAILURE" == true && "${RESULT_STATUS:-}" == failed ]] || {
       echo "$case_name: expected fail-closed baseline error" >&2; return 1;
     }
+    if [[ "$failure" == refresh && "${RESULT_RC:-0}" -ne 41 ]]; then
+      echo "$case_name: package-index refresh exit code was not preserved" >&2; return 1;
+    fi
     if grep -Eq 'apk upgrade|dnf -y upgrade|yum -y update|pacman -Su|pkg upgrade' "$EVENTS"; then
       echo "$case_name: package mutation ran without a validated baseline" >&2; return 1
     fi
@@ -323,7 +326,7 @@ run_case() {
 # Real UPDATE_CONTAINER / UPDATE_VM / UPDATE_VM_QEMU bodies with mocked
 # commands cover the transports used by CLI, WebUI single/all, and cluster
 # dispatch. Package baselines are taken after index metadata refresh.
-if [[ "${UU_BASELINE_TEST_SCOPE:-apk}" == apk ]]; then
+if [[ "${UU_BASELINE_TEST_SCOPE:-all}" == apk ]]; then
   run_case lxc pct apk node1 2
   run_case lxc pct apk node2 0
   run_case vm ssh apk node2 2
@@ -362,7 +365,10 @@ stopped_install_line=$(grep -n 'apk upgrade' "$stopped_events" | head -n1 | cut 
   "$stopped_baseline_line" -lt "$stopped_install_line" ]]
 
 run_case lxc pct apk node1 2 refresh
+run_case lxc pct dnf node1 2 refresh
+run_case vm ssh yum node2 2 refresh
+run_case vm qga pkg node3 2 refresh
 run_case vm ssh apk node2 2 baseline
 run_case vm qga apk node3 2 install
 
-echo 'package-manager update baseline lifecycle: PASS (19 production-path fixtures)'
+echo 'package-manager update baseline lifecycle: PASS (22 production-path fixtures)'

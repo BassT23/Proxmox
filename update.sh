@@ -3816,6 +3816,8 @@ UPDATE_CONTAINER () {
       QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ fedora ]]; then
     echo -e "\n${OR:-}--- DNF UPGRATE ---${CL:-}"
+    REFRESH_GUEST_PACKAGE_BASELINE "$CONTAINER" lxc dnf pct \
+      "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "dnf -y upgrade" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
     echo -e "\n${OR:-}--- DNF CLEANING ---${CL:-}"
@@ -3826,6 +3828,10 @@ UPDATE_CONTAINER () {
     QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ archlinux ]]; then
     echo -e "${OR:-}--- PACMAN UPDATE ---${CL:-}"
+    # Keep pacman -Su semantics: never refresh sync databases without a full
+    # system upgrade. Capture a fresh count from the database that -Su will use.
+    CAPTURE_GUEST_UPDATE_BASELINE "$CONTAINER" lxc \
+      "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$PACMAN_ENVIRONMENT pacman -Su --noconfirm" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
     EXTRAS || return $?
@@ -3842,6 +3848,8 @@ UPDATE_CONTAINER () {
     QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ centos ]]; then
     echo -e "${OR:-}--- YUM UPDATE ---${CL:-}"
+    REFRESH_GUEST_PACKAGE_BASELINE "$CONTAINER" lxc yum pct \
+      "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "yum -y update" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
     EXTRAS || return $?
@@ -4207,6 +4215,8 @@ UPDATE_VM () {
       # Free-BSD
       if [[ ("$SSH_UNAME" == FreeBSD || "$SSH_UNAME_VERSION" =~ FreeBSD) && $FREEBSD_UPDATES == true ]]; then
         echo -e "${OR:-}--- PKG UPDATE ---${CL:-}"
+        REFRESH_GUEST_PACKAGE_BASELINE "$VM" vm pkg ssh \
+          "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
         RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" pkg update || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         echo -e "\n${OR:-}--- PKG UPGRADE ---${CL:-}"
@@ -4216,7 +4226,7 @@ UPDATE_VM () {
         RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" pkg autoremove -y || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         echo
-        RECORD_UPDATE_RESULT "$VM" success 0 || return 1
+        QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
         return
       elif [[ "$SSH_UNAME" == FreeBSD || "$SSH_UNAME_VERSION" =~ FreeBSD ]]; then
         echo -e "${OR:-} Free BSD skipped by user${CL:-}\n"
@@ -4272,6 +4282,8 @@ UPDATE_VM () {
       # Fedora
       elif [[ "$OS" =~ Fedora ]]; then
         echo -e "\n${OR:-}--- DNF UPGRADE ---${CL:-}"
+        REFRESH_GUEST_PACKAGE_BASELINE "$VM" vm dnf ssh \
+          "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
         RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" dnf -y upgrade || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         echo -e "\n${OR:-}--- DNF CLEANING ---${CL:-}"
@@ -4282,6 +4294,10 @@ UPDATE_VM () {
       # Arch
       elif [[ "$OS" =~ Arch ]]; then
         echo -e "${OR:-}--- PACMAN UPDATE ---${CL:-}"
+        # Do not use pacman -Sy alone: that would permit a partial upgrade.
+        # Count freshly against the sync database used by the existing -Su path.
+        CAPTURE_GUEST_UPDATE_BASELINE "$VM" vm \
+          "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
         RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" pacman -Su --noconfirm || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         EXTRAS || return $?
@@ -4297,6 +4313,8 @@ UPDATE_VM () {
       # Cent OS
       elif [[ "$OS" =~ CentOS ]]; then
         echo -e "${OR:-}--- YUM UPDATE ---${CL:-}"
+        REFRESH_GUEST_PACKAGE_BASELINE "$VM" vm yum ssh \
+          "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
         RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" yum -y update || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         EXTRAS || return $?
@@ -4355,6 +4373,8 @@ UPDATE_VM_QEMU () {
     # Run Update
     if [[ $KERNEL =~ FreeBSD && $FREEBSD_UPDATES == true ]]; then
       echo -e "${OR:-}--- PKG UPDATE ---${CL:-}"
+      REFRESH_GUEST_PACKAGE_BASELINE "$VM" vm pkg qga \
+        "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
       RUN_QEMU_COMMAND "$VM" -- tcsh -c "pkg update" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo -e "\n${OR:-}--- PKG UPGRADE ---${CL:-}"
@@ -4364,7 +4384,7 @@ UPDATE_VM_QEMU () {
       RUN_QEMU_COMMAND "$VM" -- tcsh -c "pkg autoremove -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo
-      RECORD_UPDATE_RESULT "$VM" success 0 || return 1
+      QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       return
     elif [[ "$KERNEL" =~ FreeBSD ]]; then
       echo -e "${OR:-} Free BSD skipped by user${CL:-}\n"
@@ -4406,6 +4426,8 @@ UPDATE_VM_QEMU () {
       QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
     elif [[ "$OS" =~ Fedora ]]; then
       echo -e "\n${OR:-}--- DNF UPGRADE ---${CL:-}"
+      REFRESH_GUEST_PACKAGE_BASELINE "$VM" vm dnf qga \
+        "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
       RUN_QEMU_COMMAND "$VM" -- bash -c "dnf -y upgrade" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo -e "\n${OR:-}--- DNF CLEANING ---${CL:-}"
@@ -4415,6 +4437,10 @@ UPDATE_VM_QEMU () {
       QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
     elif [[ "$OS" =~ Arch ]]; then
       echo -e "${OR:-}--- PACMAN UPDATE ---${CL:-}"
+      # Do not use pacman -Sy alone: that would permit a partial upgrade.
+      # Count freshly against the sync database used by the existing -Su path.
+      CAPTURE_GUEST_UPDATE_BASELINE "$VM" vm \
+        "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
       RUN_QEMU_COMMAND "$VM" -- bash -c "pacman -Su --noconfirm" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo
@@ -4428,6 +4454,8 @@ UPDATE_VM_QEMU () {
       QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
     elif [[ "$OS" =~ CentOS ]]; then
       echo -e "${OR:-}--- YUM UPDATE ---${CL:-}"
+      REFRESH_GUEST_PACKAGE_BASELINE "$VM" vm yum qga \
+        "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
       RUN_QEMU_COMMAND "$VM" -- bash -c "yum -y update" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo
