@@ -37,6 +37,9 @@ declare -A PACKAGE_MUTATION_KEYS=()
 declare -A PACKAGE_MUTATION_OPERATIONS=()
 declare -A UPDATE_TARGET_OPTIONAL_WARNINGS=()
 declare -A UPDATE_PENDING_BEFORE=()
+declare -A UPDATE_PENDING_BEFORE_OPERATION_ID=()
+UPDATE_PENDING_BEFORE_FAILURE_REASON=""
+UPDATE_PENDING_BEFORE_FAILURE_RC=""
 declare -A DPKG_REPAIR_CHECKED=()
 
 # Variable / Function
@@ -117,8 +120,8 @@ RUN_UPDATE_COMMAND() {
 # replace the target record.  A missing/invalid count remains unknown; it is
 # never interpreted as zero.
 CAPTURE_UPDATE_PENDING_BEFORE() {
-  local target="$1" status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" count
-  [[ -n "${UPDATE_PENDING_BEFORE[$target]+set}" ]] && return 0
+  local target="$1" target_type="${2:-}" target_node="${3:-}" status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" count
+  [[ -n "${UPDATE_PENDING_BEFORE["$target"]+set}" ]] && return 0
   # Remote workers do not receive the controller status file.  The controller
   # passes the validated pre-update observation explicitly; preserve even an
   # empty or invalid value here so the normal fail-closed writer can classify
@@ -126,14 +129,16 @@ CAPTURE_UPDATE_PENDING_BEFORE() {
   if [[ "${UU_UPDATE_PENDING_BEFORE_TARGET+x}" == x &&
     "$UU_UPDATE_PENDING_BEFORE_TARGET" == "$target" ]]; then
     UPDATE_PENDING_BEFORE["$target"]="${UU_UPDATE_PENDING_BEFORE-}"
+    UPDATE_PENDING_BEFORE_OPERATION_ID["$target"]="${UU_PACKAGE_MUTATION_OPERATION_ID:-}"
     return 0
   fi
   if declare -F STATUS_MODEL_CAPTURE_PACKAGE_BASELINE >/dev/null 2>&1; then
-    count=$(STATUS_MODEL_CAPTURE_PACKAGE_BASELINE "$status_file" "$target") || count=""
+    count=$(STATUS_MODEL_CAPTURE_PACKAGE_BASELINE "$status_file" "$target" "$target_type" "$target_node") || count=""
   else
     count=""
   fi
   UPDATE_PENDING_BEFORE["$target"]="$count"
+  UPDATE_PENDING_BEFORE_OPERATION_ID["$target"]="${UU_PACKAGE_MUTATION_OPERATION_ID:-}"
 }
 
 # The legacy numeric CLI must use the same controller-owned remote handoff as
@@ -294,13 +299,20 @@ PY
 # to an isolated run directory; the authoritative status model remains
 # invalidated until the normal post-update capture completes.
 CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE() {
-  local target="$1" kind="$2" target_node="${3:-}"
+  local target="$1" kind="$2" target_node="${3:-}" apk_index_refreshed="${4:-false}"
   local source_files="$LOCAL_FILES" run_dir check_rc=0 baseline check_command
-  local status_file record_file generation_file diagnostics_file
+  local status_file record_file generation_file diagnostics_file failure_marker
+  local failure_code failure_rc
+  UPDATE_PENDING_BEFORE_FAILURE_REASON=""
+  UPDATE_PENDING_BEFORE_FAILURE_RC=""
   [[ -n "$target" && ( "$kind" == lxc || "$kind" == vm ) ]] || return 1
+  [[ "$apk_index_refreshed" == true || "$apk_index_refreshed" == false ]] || return 1
   [[ -n "$target_node" ]] ||
     target_node="${UU_API_EXPECTED_TARGET_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}}"
-  [[ -x "$CHECK_SCRIPT" ]] || return 1
+  if [[ ! -x "$CHECK_SCRIPT" ]]; then
+    UPDATE_PENDING_BEFORE_FAILURE_REASON=PACKAGE_CHECK_SCRIPT_UNAVAILABLE
+    return 1
+  fi
   mkdir -p -- "$TEMP_STATE_DIR" || return 1
   run_dir=$(mktemp -d "$TEMP_STATE_DIR/update-baseline.XXXXXX") || return 1
   status_file="$run_dir/status.json"
@@ -347,15 +359,47 @@ CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE() {
   PACKAGE_COUNT_SCRIPT="${PACKAGE_COUNT_SCRIPT:-$source_files/package-count.sh}" \
   STATUS_MODEL_PARTIAL=true UU_EXPLICIT_TARGET_CHECK=true UU_SINGLE_TARGET_CHECK=true \
   UU_CHECK_JOB_EXECUTION=true UU_JOB_SOURCE=update-baseline UU_DEFER_NOTIFICATION=true \
-  TAG_OUTPUT=false "$CHECK_SCRIPT" "$check_command" "$target" \
+  UU_APK_INDEX_ALREADY_REFRESHED="$apk_index_refreshed" TAG_OUTPUT=false \
+  "$CHECK_SCRIPT" "$check_command" "$target" \
     >"$run_dir/check-output" 2>"$run_dir/check-error" || check_rc=$?
 
-  if [[ "$check_rc" -ne 0 ]] || [[ ! -s "$status_file" ]] ||
-    ! baseline=$(STATUS_MODEL_CAPTURE_PACKAGE_BASELINE "$status_file" "$target" "$kind" "$target_node"); then
+  if [[ "$check_rc" -ne 0 ]]; then
+    failure_marker=$(grep '^PACKAGE_CHECK_FAILURE ' "$diagnostics_file" 2>/dev/null | tail -n 1 || true)
+    failure_code=$(sed -n 's/.* code=\([A-Z0-9_]*\).*/\1/p' <<<"$failure_marker")
+    failure_rc=$(sed -n 's/.* rc=\([0-9][0-9]*\).*/\1/p' <<<"$failure_marker")
+    UPDATE_PENDING_BEFORE_FAILURE_REASON="${failure_code:-PACKAGE_CHECK_FAILED}"
+    UPDATE_PENDING_BEFORE_FAILURE_RC="${failure_rc:-$check_rc}"
+    if [[ "${DEBUG:-false}" == true ]]; then
+      printf 'PACKAGE_BASELINE_CHECK_FAILED target=%s type=%s node=%s reason=%s command_exit_code=%s\n' \
+        "$target" "$kind" "$target_node" "$UPDATE_PENDING_BEFORE_FAILURE_REASON" \
+        "$UPDATE_PENDING_BEFORE_FAILURE_RC" >&2
+      if [[ -s "$run_dir/check-error" ]]; then
+        sed -E 's#([[:alpha:]][[:alnum:].+-]*://)[^/@[:space:]]+@#\1[REDACTED]@#g' \
+          "$run_dir/check-error" >&2
+      fi
+      if [[ -s "$diagnostics_file" ]]; then
+        sed -E 's#([[:alpha:]][[:alnum:].+-]*://)[^/@[:space:]]+@#\1[REDACTED]@#g' \
+          "$diagnostics_file" >&2
+      fi
+    fi
+    rm -rf -- "$run_dir"
+    return 1
+  fi
+  if [[ ! -s "$status_file" ]]; then
+    UPDATE_PENDING_BEFORE_FAILURE_REASON=PACKAGE_BASELINE_ARTIFACT_MISSING
+    UPDATE_PENDING_BEFORE_FAILURE_RC=0
+    rm -rf -- "$run_dir"
+    return 1
+  fi
+  if ! baseline=$(STATUS_MODEL_CAPTURE_PACKAGE_BASELINE "$status_file" "$target" "$kind" "$target_node"); then
+    UPDATE_PENDING_BEFORE_FAILURE_REASON=PACKAGE_BASELINE_PROVENANCE_INVALID
+    UPDATE_PENDING_BEFORE_FAILURE_RC=0
     rm -rf -- "$run_dir"
     return 1
   fi
   if [[ ! "$baseline" =~ ^[0-9]+$ ]]; then
+    UPDATE_PENDING_BEFORE_FAILURE_REASON=PACKAGE_BASELINE_COUNT_INVALID
+    UPDATE_PENDING_BEFORE_FAILURE_RC=0
     rm -rf -- "$run_dir"
     return 1
   fi
@@ -366,8 +410,117 @@ CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE() {
   # this update process and must also replace the inherited scalar handoff.
   UU_UPDATE_PENDING_BEFORE_TARGET="$target"
   UU_UPDATE_PENDING_BEFORE="$baseline"
+  local mutation_key="$target|$kind|$target_node"
+  UPDATE_PENDING_BEFORE_OPERATION_ID["$target"]="${PACKAGE_MUTATION_OPERATIONS["$mutation_key"]:-${UU_PACKAGE_MUTATION_OPERATION_ID:-}}"
   rm -rf -- "$run_dir"
   return 0
+}
+
+GUEST_UPDATE_PENDING_BASELINE_FAILURE() {
+  local target="$1" label="$2" message="$3" rc="${4:-96}"
+  UPDATE_PENDING_BEFORE["$target"]=""
+  UPDATE_PENDING_BEFORE_OPERATION_ID["$target"]=""
+  UU_UPDATE_PENDING_BEFORE_TARGET="$target"
+  UU_UPDATE_PENDING_BEFORE=""
+  ERROR_CODE="$rc"
+  ID="$target"
+  NAME="$label"
+  ERROR_MSG="$message"
+  RECORD_UPDATE_RESULT "$target" failed "$rc" || true
+  ERROR
+  return "$rc"
+}
+
+REQUIRE_EXISTING_GUEST_UPDATE_BASELINE() {
+  local target="$1" kind="$2" target_node="${3:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}}"
+  local mutation_key="$target|$kind|$target_node"
+  local expected_operation_id="${PACKAGE_MUTATION_OPERATIONS["$mutation_key"]:-${UU_PACKAGE_MUTATION_OPERATION_ID:-}}"
+  if [[ ! "${UPDATE_PENDING_BEFORE["$target"]-}" =~ ^[0-9]+$ ]]; then
+    GUEST_UPDATE_PENDING_BASELINE_FAILURE "$target" "$kind $target" \
+      "PENDING_BEFORE_UNAVAILABLE: no valid package baseline is available before package mutation for $kind $target" 96
+    return 96
+  fi
+  if [[ -n "$expected_operation_id" &&
+    "${UPDATE_PENDING_BEFORE_OPERATION_ID["$target"]-}" != "$expected_operation_id" ]]; then
+    GUEST_UPDATE_PENDING_BASELINE_FAILURE "$target" "$kind $target" \
+      "PENDING_BEFORE_INVALID: package baseline is not bound to the active mutation operation" 97
+    return 97
+  fi
+  return 0
+}
+
+CAPTURE_GUEST_UPDATE_BASELINE() {
+  local target="$1" kind="$2" target_node="${3:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}}"
+  local apk_index_refreshed="${4:-false}" baseline_rc=0 baseline_message
+  if ! CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE "$target" "$kind" "$target_node" "$apk_index_refreshed"; then
+    baseline_message="PENDING_BEFORE_UNAVAILABLE: fresh package baseline could not be collected before package mutation for $kind $target"
+    if [[ -n "$UPDATE_PENDING_BEFORE_FAILURE_REASON" ]]; then
+      baseline_message+="; $UPDATE_PENDING_BEFORE_FAILURE_REASON"
+      [[ "$UPDATE_PENDING_BEFORE_FAILURE_RC" =~ ^[0-9]+$ ]] &&
+        baseline_message+=" (original command exit code $UPDATE_PENDING_BEFORE_FAILURE_RC)"
+    fi
+    GUEST_UPDATE_PENDING_BASELINE_FAILURE "$target" "$kind $target" \
+      "$baseline_message" 96
+    return 96
+  fi
+  if REQUIRE_EXISTING_GUEST_UPDATE_BASELINE "$target" "$kind" "$target_node"; then
+    return 0
+  else
+    baseline_rc=$?
+  fi
+  return "$baseline_rc"
+}
+
+REFRESH_GUEST_PACKAGE_BASELINE() {
+  local target="$1" kind="$2" manager="$3" transport="$4"
+  local target_node="${5:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}}"
+  local refresh_rc=0 refresh_command="" skip_lxc_apk_refresh=false
+  case "$manager:$transport" in
+    apk:pct)
+      refresh_command='apk update'
+      skip_lxc_apk_refresh=true
+      if RUN_UPDATE_COMMAND pct exec "$target" -- ash -c "$refresh_command"; then :; else refresh_rc=$?; fi
+      ;;
+    apk:ssh)
+      refresh_command='apk update'
+      if RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER@$IP" apk update; then :; else refresh_rc=$?; fi
+      ;;
+    apk:qga)
+      refresh_command='apk update'
+      if RUN_QEMU_COMMAND "$target" -- ash -c "$refresh_command"; then :; else refresh_rc=$?; fi
+      ;;
+    dnf:pct|yum:pct)
+      if [[ "$manager" == dnf ]]; then refresh_command='dnf -y makecache --refresh'; else refresh_command='yum -y makecache'; fi
+      if RUN_UPDATE_COMMAND pct exec "$target" -- bash -c "$refresh_command"; then :; else refresh_rc=$?; fi
+      ;;
+    dnf:ssh|yum:ssh)
+      if [[ "$manager" == dnf ]]; then refresh_command='dnf -y makecache --refresh'; else refresh_command='yum -y makecache'; fi
+      if RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER@$IP" "$refresh_command"; then :; else refresh_rc=$?; fi
+      ;;
+    dnf:qga|yum:qga)
+      if [[ "$manager" == dnf ]]; then refresh_command='dnf -y makecache --refresh'; else refresh_command='yum -y makecache'; fi
+      if RUN_QEMU_COMMAND "$target" -- bash -c "$refresh_command"; then :; else refresh_rc=$?; fi
+      ;;
+    pkg:ssh)
+      refresh_command='pkg update'
+      if RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER@$IP" pkg update; then :; else refresh_rc=$?; fi
+      ;;
+    pkg:qga)
+      refresh_command='pkg update'
+      if RUN_QEMU_COMMAND "$target" -- tcsh -c "$refresh_command"; then :; else refresh_rc=$?; fi
+      ;;
+    *)
+      printf 'Unsupported package baseline refresh path: %s/%s\n' "$manager" "$transport" >&2
+      return 2
+      ;;
+  esac
+  if [[ "$refresh_rc" -ne 0 ]]; then
+    local refresh_output="${UPDATE_STEP_OUTPUT:-${QEMU_EXEC_OUTPUT:-}}"
+    GUEST_UPDATE_PENDING_BASELINE_FAILURE "$target" "$kind $target" \
+      "${manager^^}_INDEX_REFRESH_FAILED: package index refresh failed (exit code $refresh_rc)${refresh_output:+: $refresh_output}" "$refresh_rc"
+    return "$refresh_rc"
+  fi
+  CAPTURE_GUEST_UPDATE_BASELINE "$target" "$kind" "$target_node" "$skip_lxc_apk_refresh"
 }
 
 RESTORE_STOPPED_LXC() {
@@ -388,10 +541,10 @@ RESTORE_STOPPED_VM() {
 RECORD_UPDATE_RESULT() {
   local target="$1" status="$2" rc="${3:-0}" result_code="${4:-}" reboot="${5:-}" processed="${6:-}"
   local skip_reason="${7:-}" skip_message="${8:-}"
-  local pending="${UPDATE_PENDING_BEFORE[$target]-}"
+  local pending="${UPDATE_PENDING_BEFORE["$target"]-}"
   if [[ "$status" != skipped && "$status" != unsupported ]]; then
     CAPTURE_UPDATE_PENDING_BEFORE "$target"
-    pending="${UPDATE_PENDING_BEFORE[$target]-}"
+    pending="${UPDATE_PENDING_BEFORE["$target"]-}"
   else
     # Neutral results must not carry an old package observation as if it were
     # a current update baseline.
@@ -727,6 +880,7 @@ MARK_PACKAGE_DATA_INVALIDATED() {
     PACKAGE_MUTATION_KEYS["$key"]=1
     PACKAGE_MUTATION_OPERATIONS["$key"]="$operation_id"
     PACKAGE_MUTATION_TARGETS+=("$target_id|$target_type|$target_node")
+    UPDATE_PENDING_BEFORE_OPERATION_ID["$target_id"]="$operation_id"
     return 0
   fi
   printf 'Package freshness for target %s (%s/%s) could not be invalidated; update aborted.\n' \
@@ -3271,7 +3425,7 @@ UPDATE_HOST_ITSELF () {
   local host_target
   host_target="$(HOST_UPDATE_TARGET_ID)"
   HOST_UPDATE_BASELINE_PREFLIGHT "$host_target" || return 1
-  if [[ "${UPDATE_PENDING_BEFORE[$host_target]-}" == 0 ]]; then
+  if [[ "${UPDATE_PENDING_BEFORE["$host_target"]-}" == 0 ]]; then
     # Keep the validated zero baseline in the terminal result.  The shared
     # writer converts this explicit success/no-op to skipped with exit 10.
     if [[ -n "${UU_PACKAGE_MUTATION_OPERATION_ID:-}" ]]; then
@@ -3509,7 +3663,8 @@ UPDATE_CONTAINER () {
   echo 'CONTAINER="'"$CONTAINER"'"' > "$TEMP_STATE_DIR/var"
   OS=$(pct config "$CONTAINER" | awk '/^ostype/' - | cut -d' ' -f2)
   if declare -f CAPTURE_UPDATE_PENDING_BEFORE >/dev/null 2>&1; then
-    CAPTURE_UPDATE_PENDING_BEFORE "$CONTAINER"
+    CAPTURE_UPDATE_PENDING_BEFORE "$CONTAINER" lxc \
+      "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}"
   fi
   if declare -f UPDATE_TARGET_CAPABILITY_GUARD >/dev/null 2>&1; then
     UPDATE_TARGET_CAPABILITY_GUARD "$CONTAINER" lxc
@@ -3678,10 +3833,13 @@ UPDATE_CONTAINER () {
     QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ alpine ]]; then
     echo -e "${OR:-}--- APK UPDATE ---${CL:-}"
-    RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- ash -c "apk -U upgrade" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+    REFRESH_GUEST_PACKAGE_BASELINE "$CONTAINER" lxc apk pct \
+      "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
+    RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- ash -c "apk upgrade" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
     if [[ "$WILL_STOP" != true ]]; then echo; fi
     echo
+    QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ centos ]]; then
     echo -e "${OR:-}--- YUM UPDATE ---${CL:-}"
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "yum -y update" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
@@ -3923,7 +4081,8 @@ UPDATE_VM () {
   echo 'VM="'"$VM"'"' > "$TEMP_STATE_DIR/var"
   echo -e "🔄${GN:-} Updating VM ${BL:-}$VM${CL:-} : ${GN:-}$NAME${CL:-}\n"
   if declare -f CAPTURE_UPDATE_PENDING_BEFORE >/dev/null 2>&1; then
-    CAPTURE_UPDATE_PENDING_BEFORE "$VM"
+    CAPTURE_UPDATE_PENDING_BEFORE "$VM" vm \
+      "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}"
   fi
   if declare -f UPDATE_TARGET_CAPABILITY_GUARD >/dev/null 2>&1; then
     UPDATE_TARGET_CAPABILITY_GUARD "$VM" vm
@@ -4037,7 +4196,7 @@ UPDATE_VM () {
         if [[ "$windows_rc" -eq 0 ]]; then
           UPDATE_RESULT_RECORDED=true
           UPDATE_RESULT_TARGET="$VM"
-          [[ "${UPDATE_PENDING_BEFORE[$VM]-}" == 0 ]] && UPDATE_WARNING=true
+          [[ "${UPDATE_PENDING_BEFORE["$VM"]-}" == 0 ]] && UPDATE_WARNING=true
         fi
         CVM=""
         return "$windows_rc"
@@ -4130,8 +4289,11 @@ UPDATE_VM () {
       # Alpine
       elif [[ "$OS" =~ Alpine ]]; then
         echo -e "${OR:-}--- APK UPDATE ---${CL:-}"
-        RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" apk -U upgrade || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        REFRESH_GUEST_PACKAGE_BASELINE "$VM" vm apk ssh \
+          "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
+        RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" apk upgrade || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
+        QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       # Cent OS
       elif [[ "$OS" =~ CentOS ]]; then
         echo -e "${OR:-}--- YUM UPDATE ---${CL:-}"
@@ -4202,7 +4364,7 @@ UPDATE_VM_QEMU () {
       RUN_QEMU_COMMAND "$VM" -- tcsh -c "pkg autoremove -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       echo
-      QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
+      RECORD_UPDATE_RESULT "$VM" success 0 || return 1
       return
     elif [[ "$KERNEL" =~ FreeBSD ]]; then
       echo -e "${OR:-} Free BSD skipped by user${CL:-}\n"
@@ -4259,9 +4421,11 @@ UPDATE_VM_QEMU () {
       QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
     elif [[ "$OS" =~ Alpine ]]; then
       echo -e "${OR:-}--- APK UPDATE ---${CL:-}"
-      RUN_QEMU_COMMAND "$VM" -- ash -c "apk -U upgrade" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
+      REFRESH_GUEST_PACKAGE_BASELINE "$VM" vm apk qga \
+        "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
+      RUN_QEMU_COMMAND "$VM" -- ash -c "apk upgrade" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
-      RECORD_UPDATE_RESULT "$VM" success 0 || return 1
+      QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
     elif [[ "$OS" =~ CentOS ]]; then
       echo -e "${OR:-}--- YUM UPDATE ---${CL:-}"
       RUN_QEMU_COMMAND "$VM" -- bash -c "yum -y update" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }

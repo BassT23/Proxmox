@@ -9,6 +9,9 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Alpine guest updates now refresh package indexes and capture a fresh,
+  identity- and operation-bound baseline before mutation, followed by the
+  normal post-update status check across LXC, SSH VM, and QEMU Guest Agent paths.
 - Cluster update dispatch now skips nodes with no selected host or guest targets,
   avoiding unnecessary remote jobs and package-status invalidation. A fully
   excluded run is recorded as skipped without triggering a follow-up check.

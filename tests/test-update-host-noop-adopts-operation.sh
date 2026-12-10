@@ -91,6 +91,7 @@ JSON
 : > "$WORK_DIR/events"
 
 declare -A UPDATE_PENDING_BEFORE=()
+declare -A UPDATE_PENDING_BEFORE_OPERATION_ID=()
 declare -A PACKAGE_MUTATION_KEYS=()
 declare -A PACKAGE_MUTATION_OPERATIONS=()
 declare -a PACKAGE_MUTATION_TARGETS=()
@@ -132,7 +133,7 @@ PY
 RECORD_UPDATE_RESULT() {
   local target=$1 status=$2 rc=${3:-0}
   STATUS_MODEL_UPDATE_RESULT "$target" "$status" "$rc" "" "" "" \
-    "${UPDATE_PENDING_BEFORE[$target]-}"
+    "${UPDATE_PENDING_BEFORE["$target"]-}"
   local result=$?
   [[ "$result" -eq 0 ]] && UPDATE_RESULT_RECORDED=true
   return "$result"

@@ -1723,7 +1723,8 @@ CHECK_CONTAINER () {
     local package_count_command package_count_result
     # Preserve the existing Alpine check policy: apk refreshes its local
     # index before the read-only structured query.
-    if ! RUN_PCT_COMMAND "$CONTAINER" ash -c "apk update"; then
+    if [[ "${UU_APK_INDEX_ALREADY_REFRESHED:-false}" != true ]] &&
+      ! RUN_PCT_COMMAND "$CONTAINER" ash -c "apk update"; then
       CHECK_CONTAINER_FAILURE "apk update failed for LXC $CONTAINER"
       return
     fi

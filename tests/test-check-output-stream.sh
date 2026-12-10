@@ -13,6 +13,7 @@ if grep -Fq 'apt-get -s' "$CHECK_SCRIPT"; then
   exit 1
 fi
 grep -Fq 'READ_APT_UPDATE_COUNTS' "$CHECK_SCRIPT"
-grep -Fq 'if ! RUN_PCT_COMMAND "$CONTAINER" ash -c "apk update"; then' "$CHECK_SCRIPT"
+grep -Fq 'UU_APK_INDEX_ALREADY_REFRESHED:-false' "$CHECK_SCRIPT"
+grep -Fq 'RUN_PCT_COMMAND "$CONTAINER" ash -c "apk update"' "$CHECK_SCRIPT"
 
 echo 'check output streaming tests: PASS'

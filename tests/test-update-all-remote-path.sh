@@ -117,6 +117,7 @@ source "$WORK_DIR/mark-package-function.sh"
 source "$ROOT_DIR/status-model.sh"
 declare -a PACKAGE_MUTATION_TARGETS=()
 declare -A PACKAGE_MUTATION_KEYS=()
+declare -A UPDATE_PENDING_BEFORE_OPERATION_ID=()
 UPDATE_HOST 10.0.0.2
 
 grep -Fq 'umask 077; mkdir -- /tmp/ultimate-updater-update-node-' "$WORK_DIR/ssh.log"

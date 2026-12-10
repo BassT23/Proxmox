@@ -2169,7 +2169,7 @@ PY
 # incorrectly turn a real update into "Up to date". The baseline is only
 # metadata for current-run results; it never creates or resurrects targets.
 STATUS_MODEL_APPLY_PRE_UPDATE_COUNTS() {
-  local baseline_file="$1" started_at="$2"
+  local baseline_file="$1" started_at="$2" expected_run_id="${3:-}"
   local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
   local status_lock_file="${status_file}.lock" status_lock_fd
   exec {status_lock_fd}>"$status_lock_file" || return 1
@@ -2177,14 +2177,15 @@ STATUS_MODEL_APPLY_PRE_UPDATE_COUNTS() {
     exec {status_lock_fd}>&-
     return 1
   fi
-  python3 - "$baseline_file" "$status_file" "$started_at" <<'PY'
+  python3 - "$baseline_file" "$status_file" "$started_at" "$expected_run_id" <<'PY'
 import json
 import os
+import re
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
-baseline_file, status_file, started_at = sys.argv[1:]
+baseline_file, status_file, started_at, expected_run_id = sys.argv[1:]
 try:
     with open(baseline_file, encoding="utf-8") as source:
         baseline = json.load(source)
@@ -2193,6 +2194,20 @@ try:
     started = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
 except (OSError, ValueError, TypeError):
     raise SystemExit(1)
+if started.tzinfo is None:
+    raise SystemExit(1)
+
+try:
+    max_age = int(os.environ.get("UU_API_PACKAGE_FRESHNESS_MAX_AGE_SECONDS", "86400"))
+except (TypeError, ValueError):
+    max_age = 86400
+if not 60 <= max_age <= 604800:
+    max_age = 86400
+started = started.astimezone(timezone.utc)
+if not re.fullmatch(r"ultimate-updater-update-[A-Za-z0-9_.@:-]{1,180}", expected_run_id):
+    # Timestamps alone cannot prove that a result belongs to this global job.
+    # Another update may have completed for the same target concurrently.
+    raise SystemExit(0)
 
 baseline_targets = baseline.get("targets") if isinstance(baseline, dict) else None
 current_targets = current.get("targets") if isinstance(current, dict) else None
@@ -2204,12 +2219,59 @@ def candidates(target_id):
     return {value, value.removeprefix("host:"), value.removeprefix("guest:"),
             value.removeprefix("external:")}
 
-baseline_by_id = {}
-for item in baseline_targets:
-    if isinstance(item, dict) and item.get("id"):
-        for candidate in candidates(item["id"]):
-            if candidate:
-                baseline_by_id[candidate] = item
+def timestamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if result.tzinfo is None:
+        return None
+    return result.astimezone(timezone.utc)
+
+def valid_package_observation(record, result_record):
+    if not isinstance(record, dict) or not isinstance(result_record, dict):
+        return None
+    if record.get("type") not in {"host", "lxc", "vm", "external"} or \
+       record.get("type") != result_record.get("type"):
+        return None
+    if record.get("type") == "external":
+        if record.get("node") not in (None, "") or result_record.get("node") not in (None, ""):
+            return None
+    elif not record.get("node") or record.get("node") != result_record.get("node"):
+        return None
+    if record.get("reachable") is not True or \
+       record.get("check_status") not in {"ok", "updates_available"} or \
+       ("package_data_invalidated" in record and
+        record.get("package_data_invalidated") is not False) or \
+       ("package_mutation_in_progress" in record and
+        record.get("package_mutation_in_progress") is not False):
+        return None
+    updates = record.get("updates")
+    available = updates.get("available") if isinstance(updates, dict) else None
+    if isinstance(available, bool) or not isinstance(available, int) or available < 0:
+        return None
+    checked = timestamp(record.get("package_checked_at"))
+    last_check = timestamp(record.get("last_check"))
+    if checked is None or last_check is None:
+        return None
+    for stamp in (checked, last_check):
+        age = (started - stamp).total_seconds()
+        if age < -300 or age > max_age:
+            return None
+    # Legacy records lack an invalidation flag. Do not treat their package
+    # count as a pre-update observation if a non-neutral update happened after
+    # the package check.
+    if "package_data_invalidated" not in record:
+        last_update = record.get("last_update")
+        if isinstance(last_update, dict):
+            update_status = str(last_update.get("status") or "").lower()
+            if update_status not in {"", "unknown", "pending"}:
+                update_stamp = timestamp(last_update.get("timestamp"))
+                if update_stamp is None or update_stamp >= checked:
+                    return None
+    return available
 
 changed = False
 for item in current_targets:
@@ -2220,24 +2282,29 @@ for item in current_targets:
         "success", "completed", "failed", "interrupted"
     }:
         continue
-    timestamp = result.get("timestamp")
-    if not timestamp:
+    result_timestamp = result.get("timestamp")
+    if not result_timestamp:
         continue
     try:
-        update_time = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+        update_time = datetime.fromisoformat(str(result_timestamp).replace("Z", "+00:00"))
     except (TypeError, ValueError):
         continue
-    if update_time < started:
+    if update_time.tzinfo is None:
         continue
-    before = None
-    for candidate in candidates(item["id"]):
-        if candidate in baseline_by_id:
-            before = baseline_by_id[candidate]
-            break
-    if not isinstance(before, dict):
+    update_time = update_time.astimezone(timezone.utc)
+    if (update_time < started or update_time > datetime.now(timezone.utc) + timedelta(minutes=5) or
+            result.get("run_id") != expected_run_id):
         continue
-    updates = before.get("updates")
-    pending = updates.get("available") if isinstance(updates, dict) else None
+    identity = candidates(item["id"])
+    matches = [before for before in baseline_targets
+               if isinstance(before, dict) and before.get("id") and
+               identity.intersection(candidates(before["id"]))]
+    if len(matches) != 1:
+        continue
+    before = matches[0]
+    pending = valid_package_observation(before, item)
+    if pending is None:
+        continue
     normal = before.get("normal_updates")
     security = before.get("security_updates")
     if isinstance(normal, int) and not isinstance(normal, bool) and \
@@ -2245,7 +2312,9 @@ for item in current_targets:
         pending = normal + security
     if not isinstance(pending, int) or isinstance(pending, bool) or pending < 0:
         continue
-    if result.get("pending_before") != pending:
+    # This is a run-scoped completion for legacy/incomplete result writers,
+    # not a source of truth that may replace an explicit operation baseline.
+    if "pending_before" not in result:
         result["pending_before"] = pending
         changed = True
 
@@ -2531,6 +2600,7 @@ STATUS_MODEL_UPDATE_RESULT() {
   local target_id="$1" update_status="$2" exit_code="$3"
   local result_code="${4:-}" reboot_required="${5:-}" processed="${6:-}"
   local pending_before_override="${7:-}" skip_reason_code="${8:-}" skip_reason_message="${9:-}"
+  local update_run_id="${UU_UPDATE_RUN_ID:-}"
   local status_lock_file="${status_file}.lock" status_lock_fd
   if [[ -z "$pending_before_override" && -z "$skip_reason_code" ]] &&
     declare -p UPDATE_PENDING_BEFORE >/dev/null 2>&1; then
@@ -2543,7 +2613,7 @@ STATUS_MODEL_UPDATE_RESULT() {
   fi
   python3 - "$status_file" "$target_id" "$update_status" "$exit_code" \
     "$result_code" "$reboot_required" "$processed" "$pending_before_override" \
-    "$skip_reason_code" "$skip_reason_message" <<'PY'
+    "$skip_reason_code" "$skip_reason_message" "$update_run_id" <<'PY'
 import json
 import os
 import re
@@ -2554,7 +2624,7 @@ from datetime import datetime, timezone
 (
     status_file, target_id, update_status, exit_code, result_code,
     reboot_required, processed, pending_override, skip_reason_code,
-    skip_reason_message,
+    skip_reason_message, update_run_id,
 ) = sys.argv[1:]
 try:
     with open(status_file, encoding="utf-8") as source:
@@ -2626,11 +2696,6 @@ if record is None:
     targets.append(record)
 timestamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 pending_before = None
-existing_updates = record.get("updates")
-if isinstance(existing_updates, dict):
-    candidate = existing_updates.get("available")
-    if isinstance(candidate, int) and not isinstance(candidate, bool):
-        pending_before = candidate
 baseline_error = None
 effective_exit_code = int(exit_code)
 requires_baseline = update_status in {"success", "completed", "completed_with_warnings"}
@@ -2692,6 +2757,11 @@ if not baseline_error and effective_status in ("skipped", "unsupported"):
         print("STATUS_MODEL_UPDATE_REJECTED_SKIP_MESSAGE", file=sys.stderr)
         raise SystemExit(95)
 last_update = {"status": effective_status, "timestamp": timestamp, "exit_code": effective_exit_code}
+if update_run_id:
+    if not re.fullmatch(r"ultimate-updater-update-[A-Za-z0-9_.@:-]{1,180}", update_run_id):
+        print("STATUS_MODEL_UPDATE_REJECTED_RUN_ID", file=sys.stderr)
+        raise SystemExit(95)
+    last_update["run_id"] = update_run_id
 if pending_before is not None:
     last_update["pending_before"] = pending_before
 if not baseline_error and effective_status in ("skipped", "unsupported"):

@@ -85,6 +85,7 @@ shell_tests=(
   tests/test-apt-count-structured.sh
   tests/test-apt-count-zero-install.sh
   tests/test-apt-count-phased-propagation.sh
+  tests/test-package-manager-update-baseline.sh
   tests/test-update-apt-baseline-refresh.sh
   tests/test-update-host-pending-baseline.sh
   tests/test-update-host-noop-adopts-operation.sh

@@ -73,7 +73,8 @@ BL='' OR='' RD='' GN='' CL=''
 mkdir -p "$LOCAL_FILES" "$TEMP_STATE_DIR"
 : > "$CHECK_LOG"
 : > "$EVENTS"
-declare -A UPDATE_PENDING_BEFORE=()
+declare -A UPDATE_PENDING_BEFORE=() UPDATE_PENDING_BEFORE_OPERATION_ID=()
+declare -A PACKAGE_MUTATION_OPERATIONS=()
 
 source "$STATUS_MODEL_SCRIPT"
 source "$SOURCE_DIR/baseline-functions.sh"

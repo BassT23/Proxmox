@@ -12,7 +12,8 @@ cat > "$WORK_DIR/status.json" <<'JSON'
   {"id":"903","type":"lxc","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"unknown"}},
   {"id":"904","type":"lxc","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"unknown"}},
   {"id":"905","type":"lxc","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"unknown"}},
-  {"id":"906","type":"lxc","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"unknown"}}
+  {"id":"906","type":"lxc","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"unknown"}},
+  {"id":"907","type":"lxc","node":"node1","check_status":"ok","reachable":true,"updates":{"available":2},"last_update":{"status":"unknown"}}
 ]}
 JSON
 
@@ -74,6 +75,37 @@ assert targets["905"]["last_update"]["status"] == "completed_with_warnings"
 assert targets["905"]["last_update"]["pending_before"] == 3
 assert targets["906"]["last_update"]["status"] == "failed"
 assert targets["906"]["last_update"]["exit_code"] == 96
+PY
+
+# A successful later package observation must not backfill a missing update
+# baseline from the post-update count or rewrite the failed event timestamp.
+cat > "$WORK_DIR/later-check.json" <<'JSON'
+{"schema_version":1,"targets":[{"id":"907","type":"lxc","node":"node1","reachable":true,"check_status":"ok","updates":{"available":2},"package_mutation_generation":0,"package_mutation_in_progress":false,"package_data_invalidated":false,"last_update":{"status":"unknown"}}]}
+JSON
+LOCAL_FILES="$WORK_DIR" STATUS_MODEL_FILE="$WORK_DIR/later-check.json" \
+  bash -c 'source "$1"; UPDATE_FAILURE=false; STATUS_MODEL_UPDATE_RESULT 907 success 0 >/dev/null 2>&1 || [[ "$UPDATE_FAILURE" == true ]]' \
+  _ "$ROOT_DIR/status-model.sh"
+UPDATE_EVENT_TIMESTAMP=$(python3 - "$WORK_DIR/later-check.json" <<'PY'
+import json
+import sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["targets"][0]["last_update"]["timestamp"])
+PY
+)
+LOCAL_FILES="$WORK_DIR" STATUS_MODEL_FILE="$WORK_DIR/later-check.json" \
+  STATUS_MODEL_RECORD_FILE="$WORK_DIR/later-check.records" \
+  STATUS_MODEL_GENERATION_FILE="$WORK_DIR/later-check.generations" \
+  STATUS_MODEL_DIAGNOSTICS_FILE="$WORK_DIR/later-check.diagnostics" STATUS_MODEL_NODE=node1 \
+  bash -c 'source "$1"; STATUS_MODEL_INIT; STATUS_MODEL_CAPTURE_TARGET_GENERATION 907; STATUS_MODEL_RECORD 907 lxc pct true "Alpine Linux" apk 2 false updates_available "" "" node1 fixture null null "" now false; STATUS_MODEL_FINISH' \
+  _ "$ROOT_DIR/status-model.sh"
+python3 - "$WORK_DIR/later-check.json" "$UPDATE_EVENT_TIMESTAMP" <<'PY'
+import json
+import sys
+record = json.load(open(sys.argv[1], encoding="utf-8"))["targets"][0]
+assert record["updates"]["available"] == 2
+assert record["last_update"]["status"] == "failed"
+assert record["last_update"]["exit_code"] == 96
+assert "pending_before" not in record["last_update"]
+assert record["last_update"]["timestamp"] == sys.argv[2]
 PY
 
 cat > "$WORK_DIR/render-status.json" <<'JSON'

@@ -1656,12 +1656,12 @@ send_update_notification() {
 }
 
 apply_pre_update_counts() {
-  local status_file="${1:-$STATUS_MODEL_FILE}" baseline_file="$2" started_at="$3"
+  local status_file="${1:-$STATUS_MODEL_FILE}" baseline_file="$2" started_at="$3" run_id="${4:-}"
   [[ -f "$STATUS_MODEL_SCRIPT" && -f "$status_file" && -f "$baseline_file" ]] || return 0
   LOCAL_FILES=$(dirname -- "$status_file") \
     STATUS_MODEL_FILE="$status_file" \
-    bash -c 'source "$1" && STATUS_MODEL_APPLY_PRE_UPDATE_COUNTS "$2" "$3"' \
-      _ "$STATUS_MODEL_SCRIPT" "$baseline_file" "$started_at"
+    bash -c 'source "$1" && STATUS_MODEL_APPLY_PRE_UPDATE_COUNTS "$2" "$3" "$4"' \
+      _ "$STATUS_MODEL_SCRIPT" "$baseline_file" "$started_at" "$run_id"
 }
 
 preserve_update_results() {
@@ -2400,7 +2400,7 @@ run_global_job() {
       }
     fi
   fi
-  UU_DEFER_UPDATE_MAIL=true "$update_script"
+  UU_DEFER_UPDATE_MAIL=true UU_UPDATE_RUN_ID="$unit" "$update_script"
   exit_code=$?
   job_exit_code="$exit_code"
   trace_external_event after_global_dispatch "$exit_code"
@@ -2429,7 +2429,7 @@ run_global_job() {
   # This must not alter the authoritative global exit code.
   list_jobs >/dev/null 2>&1 || true
   trace_external_event after_remote_sync
-  [[ -z "$pre_update_snapshot" ]] || apply_pre_update_counts "$STATUS_MODEL_FILE" "$pre_update_snapshot" "$started" || true
+  [[ -z "$pre_update_snapshot" ]] || apply_pre_update_counts "$STATUS_MODEL_FILE" "$pre_update_snapshot" "$started" "$unit" || true
   terminal_state="failed"
   if [[ "$exit_code" -eq 0 ]]; then
     # The following full check is the inventory authority and must be allowed
@@ -2468,7 +2468,7 @@ run_global_job() {
       terminal_state="completed_with_warnings"
       printf 'Post-update result preservation failed (exit code %s).\n' "$preserve_rc" >&2
     fi
-    [[ -z "$pre_update_snapshot" ]] || apply_pre_update_counts "$STATUS_MODEL_FILE" "$pre_update_snapshot" "$started" || true
+    [[ -z "$pre_update_snapshot" ]] || apply_pre_update_counts "$STATUS_MODEL_FILE" "$pre_update_snapshot" "$started" "$unit" || true
     trace_external_event after_preserve "$preserve_rc"
     [[ -z "$update_result_snapshot" ]] || rm -f -- "$update_result_snapshot"
     trace_external_event before_update_notification
