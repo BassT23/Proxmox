@@ -175,6 +175,7 @@ EFFECTIVE_HEADLESS() { return 0; }
 APT_FRONTEND_PREFIX() { :; }
 DPKG_REPAIR_PREPARE() { printf 'dpkg-preflight %s\n' "$*" >> "$EVENTS"; return 0; }
 EXTRAS() { printf 'extras\n' >> "$EVENTS"; return 0; }
+RUN_GUEST_EXTRA_UPDATES() { EXTRAS; }
 TRIM_FILESYSTEM() { printf 'trim\n' >> "$EVENTS"; return 0; }
 UPDATE_STEP_OUTPUT=""
 RUN_UPDATE_COMMAND() {

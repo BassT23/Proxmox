@@ -99,6 +99,7 @@ MARK_PACKAGE_DATA_MUTATION_COMPLETE() { printf 'complete %s\n' "$*" >> "$EVENTS"
 UPDATE_TARGET_CAPABILITY_GUARD() { return 0; }
 API_UPDATE_REJECT_UNSAFE_SCRIPT_PATH() { return 0; }
 EXTRAS() { return 0; }
+RUN_GUEST_EXTRA_UPDATES() { EXTRAS; }
 TRIM_FILESYSTEM() { return 0; }
 DPKG_REPAIR_PREPARE() { printf 'repair\n' >> "$EVENTS"; return 0; }
 ERROR() { UPDATE_FAILURE=true; printf 'error %s\n' "$ERROR_MSG" >> "$EVENTS"; return 0; }

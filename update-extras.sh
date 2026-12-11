@@ -11,14 +11,19 @@ VERSION="3.1"
 # Variables
 LOCAL_FILES="${LOCAL_FILES:-/etc/ultimate-updater}"
 CONFIG_FILE="${UU_UPDATE_CONFIG_FILE:-$LOCAL_FILES/update.conf}"
-PIHOLE=$(awk -F'"' '/^PIHOLE=/ {print $2}' $CONFIG_FILE)
-IOBROKER=$(awk -F'"' '/^IOBROKER=/ {print $2}' $CONFIG_FILE)
-PTERODACTYL=$(awk -F'"' '/^PTERODACTYL=/ {print $2}' $CONFIG_FILE)
-OCTOPRINT=$(awk -F'"' '/^OCTOPRINT=/ {print $2}' $CONFIG_FILE)
-DOCKER_COMPOSE=$(awk -F'"' '/^DOCKER_COMPOSE=/ {print $2}' $CONFIG_FILE)
-COMPOSE_PATH=$(awk -F'"' '/^COMPOSE_PATH=/ {print $2}' $CONFIG_FILE)
-INCLUDE_HELPER_SCRIPTS=$(awk -F'"' '/^INCLUDE_HELPER_SCRIPTS=/ {print $2}' $CONFIG_FILE)
-IN_HEADLESS_MODE=$(awk -F'"' '/^IN_HEADLESS_MODE=/ {print $2}' $CONFIG_FILE)
+PIHOLE=$(awk -F'"' '/^PIHOLE=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+IOBROKER=$(awk -F'"' '/^IOBROKER=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+PTERODACTYL=$(awk -F'"' '/^PTERODACTYL=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+OCTOPRINT=$(awk -F'"' '/^OCTOPRINT=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+DOCKER_COMPOSE=$(awk -F'"' '/^DOCKER_COMPOSE=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+COMPOSE_PATH=$(awk -F'"' '/^COMPOSE_PATH=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+INCLUDE_HELPER_SCRIPTS=$(awk -F'"' '/^INCLUDE_HELPER_SCRIPTS=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+IN_HEADLESS_MODE=$(awk -F'"' '/^IN_HEADLESS_MODE=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+EXIT_ON_ERROR=$(awk -F'"' '/^EXIT_ON_ERROR=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+DEBUG=$(awk -F'"' '/^DEBUG=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+COMPOSE_PATH="${COMPOSE_PATH:-/home}"
+EXIT_ON_ERROR="${EXIT_ON_ERROR:-false}"
+DEBUG="${DEBUG:-false}"
 COMMUNITY_UPDATE_COMMAND="${UU_COMMUNITY_UPDATE_COMMAND:-update}"
 
 if [[ "${UU_API_ACTION:-}" == update ]]; then
@@ -94,54 +99,214 @@ if [[ -d "/root/OctoPrint" && $OCTOPRINT == true ]]; then
   sudo service octoprint restart
 fi
 
-# Docker Compose detection
-if [[ -f /usr/local/bin/docker-compose ]]; then DOCKER_COMPOSE_V1=true; fi
-if docker compose version &>/dev/null; then DOCKER_COMPOSE_V2=true; fi
+DOCKER_COMPOSE_DEBUG() {
+  [[ "$DEBUG" == true ]] && printf 'Docker Compose debug: %s\n' "$*" >&2
+  return 0
+}
 
-# Docker-Compose run
-if [[ $DOCKER_COMPOSE_V1 == true || $DOCKER_COMPOSE_V2 == true ]] && [[ $DOCKER_COMPOSE == true ]]; then
-  # Cleaning
-  DOCKER_EXIT () {
-    echo -e "\n*** Cleaning ***"
-    docker container prune -f
-    docker system prune -a -f
-    docker image prune -f
-    docker system prune --volumes -f
-  }
-  COMPOSEFILES=("docker-compose.y*ml" "compose.y*ml")
-  DIRLIST=()
-  for COMPOSEFILE in "${COMPOSEFILES[@]}"; do
-    while IFS= read -r line; do
-      DIRLIST+=("$line")
-    done < <(find "$COMPOSE_PATH" -name "$COMPOSEFILE" -exec dirname {} \; 2> >(grep -v 'Permission denied'))
+DOCKER_COMPOSE_DETECT() {
+  local docker_candidate version_output candidate candidate_rc
+  local -a v1_candidates=()
+  local -A v1_seen=()
+  DOCKER_COMPOSE_V1_BIN=""
+  DOCKER_COMPOSE_V2_BIN=""
+  DOCKER_COMPOSE_V1_RC=127
+  DOCKER_COMPOSE_V2_RC=127
+
+  docker_candidate=$(command -v docker 2>/dev/null || true)
+  if [[ -n "$docker_candidate" && -x "$docker_candidate" ]]; then
+    if version_output=$("$docker_candidate" compose version 2>&1); then
+      if grep -Eiq 'docker compose version[[:space:]]+v?[0-9]+\.' <<< "$version_output"; then
+        DOCKER_COMPOSE_V2_BIN="$docker_candidate"
+      else
+        DOCKER_COMPOSE_V2_RC=1
+        DOCKER_COMPOSE_DEBUG "docker compose version returned unrecognized output: ${version_output:-<empty>}"
+      fi
+    else
+      DOCKER_COMPOSE_V2_RC=$?
+      DOCKER_COMPOSE_DEBUG "docker compose version failed (exit code $DOCKER_COMPOSE_V2_RC): ${version_output:-<no output>}"
+    fi
+  fi
+
+  candidate=$(command -v docker-compose 2>/dev/null || true)
+  if [[ -n "$candidate" ]]; then
+    v1_candidates+=("$candidate")
+  elif [[ -e /usr/local/bin/docker-compose ]]; then
+    v1_candidates+=(/usr/local/bin/docker-compose)
+  fi
+  for candidate in "${v1_candidates[@]}"; do
+    [[ -n "$candidate" && -z "${v1_seen[$candidate]+x}" ]] || continue
+    v1_seen[$candidate]=1
+    if [[ ! -x "$candidate" ]]; then
+      [[ -e "$candidate" ]] && DOCKER_COMPOSE_V1_RC=126
+      DOCKER_COMPOSE_DEBUG "ignoring non-executable Compose v1 candidate: $candidate"
+      continue
+    fi
+    if version_output=$("$candidate" version 2>&1); then
+      if grep -Eiq 'docker-compose version[[:space:]]+1\.' <<< "$version_output"; then
+        DOCKER_COMPOSE_V1_BIN="$candidate"
+        break
+      fi
+      DOCKER_COMPOSE_V1_RC=1
+      DOCKER_COMPOSE_DEBUG "Compose v1 candidate returned an unsupported version response: $candidate: ${version_output:-<empty>}"
+    else
+      candidate_rc=$?
+      DOCKER_COMPOSE_V1_RC=$candidate_rc
+      DOCKER_COMPOSE_DEBUG "Compose v1 version check failed (exit code $candidate_rc): $candidate: ${version_output:-<no output>}"
+    fi
   done
 
-  # Docker-Compose v1
-  if [[ $DOCKER_COMPOSE_V1 == true && ${#DIRLIST[@]} -gt 0 ]]; then
-    echo -e "\n*** Updating Docker-Compose v1 (oldstable) ***\n"
-    for dir in "${DIRLIST[@]}"; do
-      echo "Updating $dir..."
-      pushd "$dir" > /dev/null || return
-      /usr/local/bin/docker-compose pull
-      /usr/local/bin/docker-compose up --force-recreate --build -d
-      /usr/local/bin/docker-compose restart
-      popd > /dev/null || return
-    done
-    echo "All projects have been updated."
-    DOCKER_EXIT
+  [[ -n "$DOCKER_COMPOSE_V2_BIN" || -n "$DOCKER_COMPOSE_V1_BIN" ]]
+}
+
+DOCKER_COMPOSE_DISCOVER_PROJECTS() {
+  local search_root="$COMPOSE_PATH" listing_dir find_rc compose_file project_dir
+  local -A seen_projects=()
+  DOCKER_COMPOSE_PROJECTS=()
+  if [[ ! -d "$search_root" ]]; then
+    printf '⚠ Docker Compose project path is not a directory: %s\n' "$search_root" >&2
+    return 2
   fi
-  # Docker-Compose v2
-  if [[ $DOCKER_COMPOSE_V2 == true && ${#DIRLIST[@]} -gt 0 ]]; then
-    echo -e "\n*** Updating Docker Compose ***"
-    for dir in "${DIRLIST[@]}"; do
-      echo "Updating $dir..."
-      pushd "$dir" > /dev/null || return
-      docker compose pull && docker compose up -d
-      popd > /dev/null || return
-    done
-    echo "All projects have been updated."
-    DOCKER_EXIT
+  listing_dir=$(mktemp -d "${TMPDIR:-/tmp}/uu-compose-list.XXXXXX") || {
+    printf '⚠ Could not allocate temporary space to discover Docker Compose projects.\n' >&2
+    return 1
+  }
+  if find "$search_root" -type f \( -name docker-compose.yml -o -name docker-compose.yaml \
+      -o -name compose.yml -o -name compose.yaml \) -print0 \
+      > "$listing_dir/projects" 2> "$listing_dir/find.stderr"; then
+    find_rc=0
+  else
+    find_rc=$?
   fi
+  if [[ "$find_rc" -ne 0 ]]; then
+    printf '⚠ Could not completely scan Docker Compose project path %s (find exit code %s). No projects were updated.\n' \
+      "$search_root" "$find_rc" >&2
+    if [[ "$DEBUG" == true && -s "$listing_dir/find.stderr" ]]; then
+      cat "$listing_dir/find.stderr" >&2
+    fi
+    rm -f -- "$listing_dir/projects" "$listing_dir/find.stderr"
+    rmdir -- "$listing_dir" 2>/dev/null || true
+    return "$find_rc"
+  fi
+  while IFS= read -r -d '' compose_file; do
+    project_dir=${compose_file%/*}
+    [[ -n "$project_dir" ]] || project_dir=/
+    if [[ -z "${seen_projects[$project_dir]+x}" ]]; then
+      seen_projects[$project_dir]=1
+      DOCKER_COMPOSE_PROJECTS+=("$project_dir")
+    fi
+  done < "$listing_dir/projects"
+  rm -f -- "$listing_dir/projects" "$listing_dir/find.stderr"
+  rmdir -- "$listing_dir" 2>/dev/null || true
+  return 0
+}
+
+DOCKER_COMPOSE_RUN_PROJECT() {
+  local mode="$1" project_dir="$2" command_rc=0 failed_step=""
+  if pushd "$project_dir" >/dev/null; then
+    if [[ "$mode" == v2 ]]; then
+      failed_step=pull
+      if "$DOCKER_COMPOSE_V2_BIN" compose pull; then
+        failed_step=up
+        "$DOCKER_COMPOSE_V2_BIN" compose up -d || command_rc=$?
+      else
+        command_rc=$?
+      fi
+    else
+      failed_step=pull
+      if "$DOCKER_COMPOSE_V1_BIN" pull; then
+        failed_step=build-up
+        if "$DOCKER_COMPOSE_V1_BIN" up --force-recreate --build -d; then
+          failed_step=restart
+          "$DOCKER_COMPOSE_V1_BIN" restart || command_rc=$?
+        else
+          command_rc=$?
+        fi
+      else
+        command_rc=$?
+      fi
+    fi
+    if ! popd >/dev/null && [[ "$command_rc" -eq 0 ]]; then
+      failed_step=return-from-project
+      command_rc=1
+    fi
+  else
+    command_rc=$?
+    failed_step=change-directory
+  fi
+  if [[ "$command_rc" -eq 0 ]]; then
+    printf '✅ Project updated successfully.\n'
+    return 0
+  fi
+  printf '⚠ Docker Compose update failed for %s during %s (exit code %s)\n' \
+    "$project_dir" "$failed_step" "$command_rc" >&2
+  return "$command_rc"
+}
+
+DOCKER_COMPOSE_CLEAN() {
+  local command_rc command_args
+  echo -e "\n*** Cleaning ***"
+  for command_args in 'container prune -f' 'system prune -a -f' 'image prune -f' 'system prune --volumes -f'; do
+    # Keep the existing prune operations and scope; stop immediately on an
+    # error so later destructive cleanup is not attempted after a failure.
+    # shellcheck disable=SC2086
+    if docker $command_args; then
+      :
+    else
+      command_rc=$?
+      printf '⚠ Docker cleaning failed for `docker %s` (exit code %s).\n' \
+        "$command_args" "$command_rc" >&2
+      return "$command_rc"
+    fi
+  done
+  return 0
+}
+
+DOCKER_COMPOSE_EXIT=0
+if [[ "$DOCKER_COMPOSE" == true ]]; then
+  if DOCKER_COMPOSE_DISCOVER_PROJECTS; then
+    if [[ ${#DOCKER_COMPOSE_PROJECTS[@]} -eq 0 ]]; then
+      echo "ℹ No Docker Compose projects found under $COMPOSE_PATH."
+    elif DOCKER_COMPOSE_DETECT; then
+      local_compose_mode=v2
+      [[ -n "$DOCKER_COMPOSE_V2_BIN" ]] || local_compose_mode=v1
+      if [[ "$local_compose_mode" == v2 ]]; then
+        echo -e "\n*** Updating Docker Compose ***\n"
+      else
+        echo -e "\n*** Updating Docker Compose (legacy v1) ***\n"
+      fi
+      compose_failed=false
+      for project_dir in "${DOCKER_COMPOSE_PROJECTS[@]}"; do
+        printf 'Updating %s...\n' "$project_dir"
+        if DOCKER_COMPOSE_RUN_PROJECT "$local_compose_mode" "$project_dir"; then
+          :
+        else
+          project_rc=$?
+          compose_failed=true
+          [[ "$DOCKER_COMPOSE_EXIT" -ne 0 ]] || DOCKER_COMPOSE_EXIT=$project_rc
+          [[ "$EXIT_ON_ERROR" == false ]] || break
+        fi
+      done
+      if [[ "$compose_failed" == true ]]; then
+        echo '⚠ Docker Compose updates completed with errors; Docker cleaning skipped to preserve rollback resources.' >&2
+      elif DOCKER_COMPOSE_CLEAN; then
+        echo 'All Docker Compose projects have been updated.'
+      else
+        DOCKER_COMPOSE_EXIT=$?
+      fi
+    else
+      DOCKER_COMPOSE_EXIT=127
+      [[ "$DOCKER_COMPOSE_V2_RC" -ne 127 ]] && DOCKER_COMPOSE_EXIT=$DOCKER_COMPOSE_V2_RC
+      [[ "$DOCKER_COMPOSE_V1_RC" -ne 127 && "$DOCKER_COMPOSE_EXIT" -eq 127 ]] && DOCKER_COMPOSE_EXIT=$DOCKER_COMPOSE_V1_RC
+      printf '⚠ Docker Compose is enabled, but no working Compose v2 or v1 installation was found (version checks: v2=%s, v1=%s); no project commands were run.\n' \
+        "$DOCKER_COMPOSE_V2_RC" "$DOCKER_COMPOSE_V1_RC" >&2
+    fi
+  else
+    DOCKER_COMPOSE_EXIT=$?
+  fi
+fi
+if [[ "$DOCKER_COMPOSE_EXIT" -ne 0 && "$EXIT_ON_ERROR" == true ]]; then
+  exit "$DOCKER_COMPOSE_EXIT"
 fi
 
 # Community / Helper Scripts
@@ -163,5 +328,8 @@ if [[ -n "$COMMUNITY_UPDATE_PATH" ]] && grep -q "community-scripts" "$COMMUNITY_
     echo -e "⚠️ Community-Scripts update failed with exit code $COMMUNITY_UPDATE_EXIT"
   fi
   rm -f "$COMMUNITY_UPDATE_LOG"
+fi
+if [[ "$DOCKER_COMPOSE_EXIT" -ne 0 ]]; then
+  exit "$DOCKER_COMPOSE_EXIT"
 fi
 exit "$COMMUNITY_UPDATE_EXIT"

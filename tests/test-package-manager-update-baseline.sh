@@ -138,6 +138,7 @@ run_case() {
   VM_BACKUP() { return 0; }
   DPKG_REPAIR_PREPARE() { return 0; }
   EXTRAS() { return 0; }
+  RUN_GUEST_EXTRA_UPDATES() { EXTRAS; }
   TRIM_FILESYSTEM() { return 0; }
   AUTO_REBOOT_GUEST() { return 0; }
   RECORD_UPDATE_RESULT() { RESULT_STATUS=$2; RESULT_RC=${3:-0}; return 0; }

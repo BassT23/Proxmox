@@ -9,6 +9,11 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Docker Compose updates now select a version only after a successful
+  executable/version check, prefer v2 with v1 as a validated fallback, and
+  process each discovered project once. Failed project operations stop their
+  dependent steps and defer Docker cleaning; failures remain visible in the
+  update result without reclassifying a successful package-manager update.
 - Alpine guest updates now refresh package indexes and capture a fresh,
   identity- and operation-bound baseline before mutation, followed by the
   normal post-update status check across LXC, SSH VM, and QEMU Guest Agent paths.

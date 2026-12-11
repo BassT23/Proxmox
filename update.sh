@@ -23,6 +23,7 @@ UPDATE_WARNING_RC=10
 UPDATE_RESULT_RECORDED=false
 UPDATE_RESULT_TARGET=""
 UPDATE_SELECTION_NOOP=false
+UPDATE_ABORT_AFTER_CURRENT_TARGET=false
 UPDATE_POST_CHECK_PENDING_TARGET=""
 POST_UPDATE_STATUS_CAPTURE_RC=0
 SINGLE_TARGET_EXECUTED=false
@@ -2645,6 +2646,29 @@ EXTRAS () {
   fi
 }
 
+# Extra service updates run after the guest package manager has succeeded.
+# Their failures are warnings for the guest's package result, not evidence
+# that APT/DNF/etc. failed. Continue-after-errors controls whether later
+# targets are attempted and the overall run remains failed when disabled.
+RUN_GUEST_EXTRA_UPDATES() {
+  local target="$1" extra_rc
+  if EXTRAS; then
+    return 0
+  else
+    extra_rc=$?
+  fi
+  printf '⚠ Extra updates failed for %s (exit code %s); package update processing is retained.\n' \
+    "$target" "$extra_rc" >&2
+  UPDATE_TARGET_OPTIONAL_WARNINGS["$target"]=true
+  UPDATE_WARNING=true
+  UPDATE_WARNING_REAL=true
+  if [[ "${EXIT_ON_ERROR:-true}" != false ]]; then
+    UPDATE_FAILURE=true
+    UPDATE_ABORT_AFTER_CURRENT_TARGET=true
+  fi
+  return 0
+}
+
 # Trim Filesystem
 TRIM_FILESYSTEM() {
   if [[ "$INCLUDE_FSTRIM" == true ]]; then
@@ -3513,6 +3537,7 @@ UPDATE_HOST_ITSELF () {
 # Container Update Start
 CONTAINER_UPDATE_START () {
   local mutation_completed
+  [[ "${UPDATE_ABORT_AFTER_CURRENT_TARGET:-false}" == true ]] && return 0
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
   # Get the list of containers
   CONTAINERS=$(pct list | tail -n +2 | cut -f1 -d' ')
@@ -3651,6 +3676,7 @@ CONTAINER_UPDATE_START () {
         UPDATE_FAILURE=true
       fi
     fi
+    [[ "${UPDATE_ABORT_AFTER_CURRENT_TARGET:-false}" == true ]] && break
   done
   rm -rf "$TEMP_STATE_DIR/temp"
 }
@@ -3811,7 +3837,7 @@ UPDATE_CONTAINER () {
       if [[ $ERROR_CODE != "" ]]; then return; fi
       RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get autoclean -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
-      EXTRAS || return $?
+      RUN_GUEST_EXTRA_UPDATES "$CONTAINER"
       TRIM_FILESYSTEM
       QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ fedora ]]; then
@@ -3823,7 +3849,7 @@ UPDATE_CONTAINER () {
     echo -e "\n${OR:-}--- DNF CLEANING ---${CL:-}"
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "dnf -y autoremove" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
-    EXTRAS || return $?
+    RUN_GUEST_EXTRA_UPDATES "$CONTAINER"
     TRIM_FILESYSTEM
     QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ archlinux ]]; then
@@ -3834,7 +3860,7 @@ UPDATE_CONTAINER () {
       "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$PACMAN_ENVIRONMENT pacman -Su --noconfirm" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
-    EXTRAS || return $?
+    RUN_GUEST_EXTRA_UPDATES "$CONTAINER"
     TRIM_FILESYSTEM
     QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ alpine ]]; then
@@ -3852,7 +3878,7 @@ UPDATE_CONTAINER () {
       "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "yum -y update" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
-    EXTRAS || return $?
+    RUN_GUEST_EXTRA_UPDATES "$CONTAINER"
     TRIM_FILESYSTEM
     QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   else
@@ -3873,6 +3899,7 @@ UPDATE_CONTAINER () {
 # VM Update Start
 VM_UPDATE_START () {
   local mutation_completed
+  [[ "${UPDATE_ABORT_AFTER_CURRENT_TARGET:-false}" == true ]] && return 0
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
   local vm_internal_ssh_state
   # Get the list of VMs
@@ -4030,6 +4057,7 @@ VM_UPDATE_START () {
         UPDATE_FAILURE=true
       fi
     fi
+    [[ "${UPDATE_ABORT_AFTER_CURRENT_TARGET:-false}" == true ]] && break
   done
 }
 
@@ -4277,7 +4305,7 @@ UPDATE_VM () {
         if [[ $ERROR_CODE != "" ]]; then return; fi
         RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get autoclean -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
-        EXTRAS || return $?
+        RUN_GUEST_EXTRA_UPDATES "$VM"
         QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       # Fedora
       elif [[ "$OS" =~ Fedora ]]; then
@@ -4289,7 +4317,7 @@ UPDATE_VM () {
         echo -e "\n${OR:-}--- DNF CLEANING ---${CL:-}"
         RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" "$USER"@"$IP" dnf -y --purge autoremove || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
-        EXTRAS || return $?
+        RUN_GUEST_EXTRA_UPDATES "$VM"
         QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       # Arch
       elif [[ "$OS" =~ Arch ]]; then
@@ -4300,7 +4328,7 @@ UPDATE_VM () {
           "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
         RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" pacman -Su --noconfirm || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
-        EXTRAS || return $?
+        RUN_GUEST_EXTRA_UPDATES "$VM"
         QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       # Alpine
       elif [[ "$OS" =~ Alpine ]]; then
@@ -4317,7 +4345,7 @@ UPDATE_VM () {
           "${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}" || return $?
         RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" yum -y update || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
-        EXTRAS || return $?
+        RUN_GUEST_EXTRA_UPDATES "$VM"
         QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
       # Windows ( WindowsUpdate need admin rights, ...)
 #      elif [[ $OS_BASE == "win10" || $OS_BASE == "win11" ]]; then
