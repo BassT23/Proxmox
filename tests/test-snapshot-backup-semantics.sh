@@ -41,6 +41,8 @@ source "$ROOT_DIR/target-runtime.sh"
     "$ROOT_DIR/update.sh"
   awk '/^GUEST_LIFECYCLE_ABORT_UPDATE\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
     "$ROOT_DIR/update.sh"
+  awk '/^GUEST_LIFECYCLE_MAY_RESTORE_STOPPED\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+    "$ROOT_DIR/update.sh"
   awk '/^GUEST_LIFECYCLE_PROBE_OBSERVATION\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
     "$ROOT_DIR/update.sh"
   awk '/^GUEST_LIFECYCLE_TARGET_OPERATION_ID\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
@@ -67,6 +69,8 @@ UPDATE_TARGET_OPTIONAL_WARNINGS=()
 UPDATE_PENDING_BEFORE=()
 FIXTURE_PENDING=0
 RECORDED_STATUS=''
+PACKAGE_MUTATION_TARGETS=()
+declare -A PACKAGE_MUTATION_OPERATIONS=()
 CAPTURE_UPDATE_PENDING_BEFORE() { UPDATE_PENDING_BEFORE["$1"]="$FIXTURE_PENDING"; }
 STATUS_MODEL_UPDATE_RESULT() { RECORDED_STATUS="$2"; }
 ERROR() { UPDATE_FAILURE=true; return 0; }
@@ -124,6 +128,27 @@ cluster_target_local_node() { printf 'node1\n'; }
 GUEST_LIFECYCLE_MUTATION_GUARD() {
   [[ "$LIFECYCLE_GUARD_RC" == 0 && -n "${GUEST_LIFECYCLE_TARGET:-}" && -n "${GUEST_LIFECYCLE_KIND:-}" ]]
 }
+TASK_RECONCILE_CALLS=0
+TASK_RECONCILE_RC=0
+TASK_RECONCILE_ARGS=()
+TASK_RECONCILE_STRICT=false
+TASK_RECONCILE_EXPECTED_KIND=''
+TASK_RECONCILE_EXPECTED_TARGET=''
+TASK_RECONCILE_EXPECTED_OPERATION=''
+TASK_RECONCILE_EXPECTED_MARKER=''
+PROXMOX_TASK_GUARD_RECONCILE() {
+  TASK_RECONCILE_CALLS=$((TASK_RECONCILE_CALLS + 1))
+  TASK_RECONCILE_ARGS=("$@")
+  if [[ "$TASK_RECONCILE_STRICT" == true ]] && {
+    [[ "${1:-}" != "$TASK_RECONCILE_EXPECTED_KIND" ||
+      "${2:-}" != "$TASK_RECONCILE_EXPECTED_TARGET" ||
+      "${3:-}" != "$TASK_RECONCILE_EXPECTED_OPERATION" ||
+      "${4:-}" != node1 || "${5:-}" != "$TASK_RECONCILE_EXPECTED_MARKER" ]]
+  }; then
+    return 47
+  fi
+  return "$TASK_RECONCILE_RC"
+}
 GUEST_LIFECYCLE_PROBE() {
   if [[ "${POST_BACKUP_PROBE_RC:-0}" != 0 ]]; then
     [[ "$POST_BACKUP_PROBE_RC" != 41 ]] || printf 'UU_GUEST_UNSAFE|systemd|shutdown.target-active\n'
@@ -146,10 +171,17 @@ reset_case() {
   UPDATE_FAILURE=false; SAFETY_FAILURE=false; PROXMOX_CAPTURE_OUTPUT=''
   GUEST_LIFECYCLE_TARGET=230; GUEST_LIFECYCLE_KIND=lxc
   GUEST_LIFECYCLE_ORIGINAL_STATE=running; GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
+  GUEST_LIFECYCLE_STARTED_BY_JOB=false; GUEST_LIFECYCLE_OPERATION_ID=''
   GUEST_LIFECYCLE_BOOT_MARKER=before-backup
   POST_BACKUP_BOOT_MARKER=before-backup; POST_BACKUP_PROBE_RC=0
   LIFECYCLE_GUARD_RC=0
   FIXTURE_OWNER_NODE=node1; FIXTURE_RESOLVE_RC=0
+  CLUSTER_TARGET_NODE=node1; STATUS_MODEL_NODE=node1
+  PACKAGE_MUTATION_TARGETS=(); PACKAGE_MUTATION_OPERATIONS=()
+  TASK_RECONCILE_CALLS=0; TASK_RECONCILE_RC=0; TASK_RECONCILE_ARGS=()
+  TASK_RECONCILE_STRICT=false; TASK_RECONCILE_EXPECTED_KIND=''
+  TASK_RECONCILE_EXPECTED_TARGET=''; TASK_RECONCILE_EXPECTED_OPERATION=''
+  TASK_RECONCILE_EXPECTED_MARKER=''
 }
 run() {
   local function_name="$1" expected="$2" rc=0
@@ -406,6 +438,97 @@ for backup_kind in lxc vm; do
     exit 1
   fi
   [[ "$GUEST_LIFECYCLE_ERROR" == *'original=running;observed=unsafe:systemd:shutdown.target-active'* ]]
+done
+
+# A stop-mode backup can also restart a guest that the update job started
+# from an initially stopped state. Its changed boot marker is adopted only
+# after readiness and exact operation-bound PVE task reconciliation, leaving
+# the updater able to restore the original stopped state. Exercise both guest
+# types, both original states, and a terminal backup failure that Continue
+# after errors is allowed to continue from when the guest is safe.
+for backup_kind in lxc vm; do
+  for lifecycle_case in running stopped stopped_backup_failed; do
+    reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_MODE=stop
+    case "$lifecycle_case" in
+      running)
+        GUEST_LIFECYCLE_ORIGINAL_STATE=running
+        GUEST_LIFECYCLE_STARTED_BY_JOB=false
+        ;;
+      stopped)
+        GUEST_LIFECYCLE_ORIGINAL_STATE=stopped
+        GUEST_LIFECYCLE_STARTED_BY_JOB=true
+        ;;
+      stopped_backup_failed)
+        GUEST_LIFECYCLE_ORIGINAL_STATE=stopped
+        GUEST_LIFECYCLE_STARTED_BY_JOB=true
+        BACKUP_RC=7
+        EXIT_ON_ERROR=false
+        ;;
+    esac
+    if [[ "$backup_kind" == lxc ]]; then
+      backup_target=230; run CONTAINER_BACKUP 0
+    else
+      backup_target=930; GUEST_LIFECYCLE_TARGET=$backup_target
+      GUEST_LIFECYCLE_KIND=vm; run VM_BACKUP 0
+    fi
+    [[ "$GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART" == true ]]
+    PACKAGE_MUTATION_TARGETS=("$backup_target|$backup_kind|node1")
+    PACKAGE_MUTATION_OPERATIONS["$backup_target|$backup_kind|node1"]='uu-op-fixture-stop-backup-01'
+    TASK_RECONCILE_STRICT=true
+    TASK_RECONCILE_EXPECTED_KIND="$backup_kind"
+    TASK_RECONCILE_EXPECTED_TARGET="$backup_target"
+    TASK_RECONCILE_EXPECTED_OPERATION='uu-op-fixture-stop-backup-01'
+    POST_BACKUP_BOOT_MARKER="after-$backup_kind-$lifecycle_case"
+    TASK_RECONCILE_EXPECTED_MARKER="$POST_BACKUP_BOOT_MARKER"
+    GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$backup_kind" "$backup_target" post_backup
+    [[ "$GUEST_LIFECYCLE_BOOT_MARKER" == "$POST_BACKUP_BOOT_MARKER" ]]
+    [[ "$GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART" == false ]]
+    [[ "$TASK_RECONCILE_CALLS" -eq 1 ]]
+    if [[ "$lifecycle_case" != running ]]; then
+      GUEST_LIFECYCLE_MAY_RESTORE_STOPPED "$backup_kind" "$backup_target"
+    fi
+  done
+done
+
+# A restart not owned by an authorized stop-mode backup remains a lifecycle
+# failure. In particular BACKUP=false and a stopped target without an
+# updater-owned start cannot authorize a changed guest boot marker.
+for backup_kind in lxc vm; do
+  reset_case; SNAPSHOT=false; BACKUP=false; BACKUP_MODE=stop
+  GUEST_LIFECYCLE_ORIGINAL_STATE=stopped
+  GUEST_LIFECYCLE_STARTED_BY_JOB=true
+  if [[ "$backup_kind" == lxc ]]; then
+    backup_target=230; run CONTAINER_BACKUP 0
+  else
+    backup_target=930; GUEST_LIFECYCLE_TARGET=$backup_target
+    GUEST_LIFECYCLE_KIND=vm; run VM_BACKUP 0
+  fi
+  [[ "$GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART" == false ]]
+  POST_BACKUP_BOOT_MARKER=unowned-restart
+  if GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$backup_kind" "$backup_target" post_backup; then
+    printf 'unauthorized boot identity change accepted for %s\n' "$backup_kind" >&2
+    exit 1
+  fi
+  [[ "$GUEST_LIFECYCLE_ERROR" == *post_backup_boot_identity_changed* ]]
+  [[ "$TASK_RECONCILE_CALLS" -eq 0 ]]
+
+  reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_MODE=stop
+  GUEST_LIFECYCLE_ORIGINAL_STATE=stopped
+  GUEST_LIFECYCLE_STARTED_BY_JOB=false
+  if [[ "$backup_kind" == lxc ]]; then
+    backup_target=230; run CONTAINER_BACKUP 0
+  else
+    backup_target=930; GUEST_LIFECYCLE_TARGET=$backup_target
+    GUEST_LIFECYCLE_KIND=vm; run VM_BACKUP 0
+  fi
+  [[ "$GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART" == false ]]
+  POST_BACKUP_BOOT_MARKER=unowned-stopped-restart
+  if GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$backup_kind" "$backup_target" post_backup; then
+    printf 'unowned stopped-guest restart accepted for %s\n' "$backup_kind" >&2
+    exit 1
+  fi
+  [[ "$GUEST_LIFECYCLE_ERROR" == *post_backup_boot_identity_changed* ]]
+  [[ "$TASK_RECONCILE_CALLS" -eq 0 ]]
 done
 
 # No protection runs when both options are disabled. The retired mount-point

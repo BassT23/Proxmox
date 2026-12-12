@@ -14,6 +14,11 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- Stop-mode backups are now recognized as an authorized guest restart when
+  the update job started an initially stopped LXC or VM. The changed boot
+  identity is still accepted only after the guest is operational and the
+  matching Proxmox task is reconciled for the same operation; the original
+  stopped state can then be safely restored.
 - RPM update checks now use the DNF/YUM-compatible `repoquery --upgrades`
   option set, so supported RPM guests are not rejected by conflicting query
   flags.

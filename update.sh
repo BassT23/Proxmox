@@ -1139,12 +1139,15 @@ RUN_AUTHORIZED_VZDUMP() {
   declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 || return 46
   [[ "${GUEST_LIFECYCLE_TARGET:-}" == "$target" && "${GUEST_LIFECYCLE_KIND:-}" == "$kind" ]] || return 46
   GUEST_LIFECYCLE_MUTATION_GUARD || return 41
-  # A stop-mode vzdump may stop and restart the guest even when the backup
-  # ultimately reports failure. Record ownership before invoking it so the
-  # post-action probe can distinguish that authorized lifecycle transition
-  # from an unrelated external reboot. Readiness is still required afterward.
-  if [[ "$mode" == stop && "${GUEST_LIFECYCLE_ORIGINAL_STATE:-}" == running ]]; then
-    GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=true
+  # A stop-mode vzdump stops and restarts the running guest. That includes a
+  # guest that was initially stopped but was started by this update job.
+  # Accept a changed boot identity only for those two verified lifecycle
+  # contexts; the post-action readiness probe and operation-bound PVE task
+  # reconciliation below remain mandatory before any package mutation.
+  if [[ "$mode" == stop ]]; then
+    case "${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown}:${GUEST_LIFECYCLE_STARTED_BY_JOB:-false}" in
+      running:false|stopped:true) GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=true ;;
+    esac
   fi
   vzdump_args=(vzdump "$target" --mode "$mode")
   [[ "$kind" != lxc ]] || vzdump_args+=(--notes-template "{{guestname}} - Ultimate-Updater")
