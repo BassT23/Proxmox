@@ -6,6 +6,20 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 FUNCTIONS="$WORK_DIR/functions.sh"
+mkdir -p "$WORK_DIR/bin"
+cat > "$WORK_DIR/bin/pct" <<'MOCK'
+#!/bin/sh
+[ "${1:-}" = status ] && { printf 'status: running\n'; exit 0; }
+exit 1
+MOCK
+cat > "$WORK_DIR/bin/qm" <<'MOCK'
+#!/bin/sh
+[ "${1:-}" = status ] && { printf 'status: running\n'; exit 0; }
+exit 1
+MOCK
+chmod 750 "$WORK_DIR/bin/pct" "$WORK_DIR/bin/qm"
+PATH="$WORK_DIR/bin:$PATH"
+export PATH
 
 # The production snapshot helpers use the same narrow task-line filter as the
 # normal Proxmox command runner. Command execution itself remains mocked.
@@ -20,6 +34,16 @@ source "$ROOT_DIR/target-runtime.sh"
   awk '/^PROXMOX_USER_DIAGNOSTIC\(\)/ {copy=1} /^RUN_CONFIGURED_GUEST_BACKUP\(\)/ {copy=0} copy' \
     "$ROOT_DIR/update.sh"
   awk '/^CLEAN_OLD_SNAPSHOTS\(\)/ {copy=1} /^RUN_CONFIGURED_GUEST_BACKUP\(\)/ {copy=0} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^GUEST_PROTECTION_TARGET_GUARD\(\)/ {copy=1} /^RUN_AUTHORIZED_VZDUMP\(\)/ {copy=0} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^RUN_AUTHORIZED_VZDUMP\(\)/ {copy=1} /^# Record a deliberate, current skip/ {copy=0} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^GUEST_LIFECYCLE_ABORT_UPDATE\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^GUEST_LIFECYCLE_PROBE_OBSERVATION\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^GUEST_LIFECYCLE_ASSERT_OPERATIONAL\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
     "$ROOT_DIR/update.sh"
   awk '/^CONTAINER_BACKUP \(\)/ {copy=1} /^# User scripts/ {copy=0} copy' \
     "$ROOT_DIR/update.sh"
@@ -43,15 +67,22 @@ FIXTURE_PENDING=0
 RECORDED_STATUS=''
 CAPTURE_UPDATE_PENDING_BEFORE() { UPDATE_PENDING_BEFORE["$1"]="$FIXTURE_PENDING"; }
 STATUS_MODEL_UPDATE_RESULT() { RECORDED_STATUS="$2"; }
+ERROR() { UPDATE_FAILURE=true; return 0; }
 pct() {
   case "${1:-}" in
-    config) [[ "$MP_LINES" == true ]] && printf 'mp0: /data\n'; return "$CONFIG_RC" ;;
+    config)
+      printf 'config-read %s\n' "$*" >> "$CALL_LOG"
+      [[ "$MP_LINES" == true ]] && printf '%s\n' "${MP_CONFIG_LINES:-mp0: /data,mp=/data}"
+      return "$CONFIG_RC"
+      ;;
+    status) printf 'status: running\n'; return 0 ;;
     listsnapshot) printf '%s\n' "${SNAPSHOT_LISTING:-}"; return "${LIST_RC:-0}" ;;
     delsnapshot) printf 'pct %s\n' "$*" >> "$CALL_LOG"; return "${DELETE_RC:-0}" ;;
   esac
 }
 qm() {
   case "${1:-}" in
+    status) printf 'status: running\n'; return 0 ;;
     listsnapshot) printf '%s\n' "${SNAPSHOT_LISTING:-}"; return "${LIST_RC:-0}" ;;
     delsnapshot) printf 'qm %s\n' "$*" >> "$CALL_LOG"; return "${DELETE_RC:-0}" ;;
   esac
@@ -68,6 +99,10 @@ RUN_PROXMOX_COMMAND() {
       printf 'delete %s\n' "$*" >> "$CALL_LOG"
       return "$DELETE_RC"
       ;;
+    'vzdump '*)
+      printf 'backup %s\n' "$*" >> "$CALL_LOG"
+      return "$BACKUP_RC"
+      ;;
     *)
       printf 'backup %s\n' "$*" >> "$CALL_LOG"
       return "$BACKUP_RC"
@@ -78,11 +113,28 @@ GET_BACKUP_STORAGE() {
   [[ "$BACKUP_STORAGE_RC" == 0 ]] || return "$BACKUP_STORAGE_RC"
   printf '%s\n' "$BACKUP_STORAGE"
 }
+cluster_target_resolve() {
+  case "$1" in 930) CLUSTER_TARGET_KIND=vm ;; *) CLUSTER_TARGET_KIND=container ;; esac
+  [[ "${FIXTURE_RESOLVE_RC:-0}" == 0 ]] || return "$FIXTURE_RESOLVE_RC"
+  CLUSTER_TARGET_NODE="${FIXTURE_OWNER_NODE:-node1}"
+}
+cluster_target_local_node() { printf 'node1\n'; }
+GUEST_LIFECYCLE_MUTATION_GUARD() {
+  [[ "$LIFECYCLE_GUARD_RC" == 0 && -n "${GUEST_LIFECYCLE_TARGET:-}" && -n "${GUEST_LIFECYCLE_KIND:-}" ]]
+}
+GUEST_LIFECYCLE_PROBE() {
+  if [[ "${POST_BACKUP_PROBE_RC:-0}" != 0 ]]; then
+    [[ "$POST_BACKUP_PROBE_RC" != 41 ]] || printf 'UU_GUEST_UNSAFE|systemd|shutdown.target-active\n'
+    return "${POST_BACKUP_PROBE_RC:-44}"
+  fi
+  printf 'UU_GUEST_READY|systemd|%s\n' "$POST_BACKUP_BOOT_MARKER"
+}
 reset_case() {
   : > "$CALL_LOG"; : > "$OUTPUT"
   : > "$LOG_FILE"
   SNAPSHOT=true; SNAPSHOT_RC=255; SNAPSHOT_MESSAGE='snapshot feature is not available'
   BACKUP=false; BACKUP_LXC_MP=false; EXIT_ON_ERROR=true; MP_LINES=false; CONFIG_RC=0
+  MP_CONFIG_LINES=''
   BACKUP_RC=0; BACKUP_STORAGE_RC=0; BACKUP_STORAGE=pbs; BACKUP_MODE=stop
   DELETE_RC=0; LIST_RC=0; SNAPSHOT_LISTING=''
   CONTAINER=230; VM=930; KEEP_SNAPSHOT=3
@@ -90,9 +142,20 @@ reset_case() {
   UPDATE_WARNING=false; UPDATE_WARNING_REAL=false
   UPDATE_PENDING_BEFORE=(); FIXTURE_PENDING=0; RECORDED_STATUS=''
   UPDATE_FAILURE=false; SAFETY_FAILURE=false; PROXMOX_CAPTURE_OUTPUT=''
+  GUEST_LIFECYCLE_TARGET=230; GUEST_LIFECYCLE_KIND=lxc
+  GUEST_LIFECYCLE_ORIGINAL_STATE=running; GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
+  GUEST_LIFECYCLE_BOOT_MARKER=before-backup
+  POST_BACKUP_BOOT_MARKER=before-backup; POST_BACKUP_PROBE_RC=0
+  LIFECYCLE_GUARD_RC=0
+  FIXTURE_OWNER_NODE=node1; FIXTURE_RESOLVE_RC=0
 }
 run() {
   local function_name="$1" expected="$2" rc=0
+  if [[ "$function_name" == VM_BACKUP ]]; then
+    GUEST_LIFECYCLE_TARGET=$VM; GUEST_LIFECYCLE_KIND=vm
+  else
+    GUEST_LIFECYCLE_TARGET=$CONTAINER; GUEST_LIFECYCLE_KIND=lxc
+  fi
   "$function_name" > "$OUTPUT" 2>&1 || rc=$?
   [[ "$rc" == "$expected" ]] || { cat "$OUTPUT" >&2; printf '%s rc=%s expected=%s\n' "$function_name" "$rc" "$expected" >&2; exit 1; }
 }
@@ -110,15 +173,15 @@ assert_before() {
 reset_case; BACKUP_LXC_MP=false; run CONTAINER_BACKUP 0; no_backup
 [[ "$UPDATE_WARNING" == false && "$UPDATE_WARNING_REAL" == false ]]
 grep -Fq 'Snapshots are not supported for LXC 230' "$OUTPUT"
-grep -Fq 'Continuing without snapshot' "$OUTPUT"
-assert_before 'Snapshots are not supported for LXC 230' 'Continuing without snapshot'
+grep -Fq 'Backups are disabled; continuing without snapshot' "$OUTPUT"
+assert_before 'Snapshots are not supported for LXC 230' 'Backups are disabled; continuing without snapshot'
 ! grep -Eq 'SNAPSHOT_UNSUPPORTED|OPTIONAL_PROTECTION_FAILED' "$OUTPUT"
 FINALIZE_JOB_RUNTIME
 grep -Fq 'SNAPSHOT_UNSUPPORTED target=lxc:230' "$LOG_FILE"
 reset_case; EXIT_ON_ERROR=false; run VM_BACKUP 0; no_backup; [[ "$UPDATE_WARNING" == false ]]
 grep -Fq 'Snapshots are not supported for VM 930' "$OUTPUT"
-grep -Fq 'Continuing without snapshot' "$OUTPUT"
-assert_before 'Snapshots are not supported for VM 930' 'Continuing without snapshot'
+grep -Fq 'Backups are disabled; continuing without snapshot' "$OUTPUT"
+assert_before 'Snapshots are not supported for VM 930' 'Backups are disabled; continuing without snapshot'
 ! grep -Eq 'SNAPSHOT_UNSUPPORTED|OPTIONAL_PROTECTION_FAILED' "$OUTPUT"
 FINALIZE_JOB_RUNTIME
 grep -Fq 'SNAPSHOT_UNSUPPORTED target=vm:930' "$LOG_FILE"
@@ -144,7 +207,7 @@ reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'; SNAPSHOT_LISTING
 run CONTAINER_BACKUP 0
 grep -Fq 'delete pct delsnapshot 230 Update_a' "$CALL_LOG"
 grep -Fq 'Done' "$OUTPUT"
-reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'; SNAPSHOT_LISTING=$'Update_a\nUpdate_b\nUpdate_c\nUpdate_d'; DELETE_RC=8
+reset_case; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'; SNAPSHOT_LISTING=$'Update_a\nUpdate_b\nUpdate_c\nUpdate_d'; DELETE_RC=8; EXIT_ON_ERROR=false
 run CONTAINER_BACKUP 0
 grep -Fq 'Could not delete old snapshot Update_a for LXC 230 (exit code 8)' "$OUTPUT"
 ! grep -Fq '✅' "$OUTPUT"
@@ -155,18 +218,84 @@ grep -Fq 'Could not list old snapshots for LXC 230 (exit code 9): storage listin
 ! grep -Fq 'Done' "$OUTPUT"
 grep -Fq 'SNAPSHOT_LIST_FAILED target=lxc:230 exit_code=9' <<<"${OPTIONAL_PROTECTION_DIAGNOSTICS[*]}"
 
-# The explicit LXC mount-point fallback and regular configured backups remain.
-reset_case; BACKUP_LXC_MP=true; MP_LINES=true; run CONTAINER_BACKUP 0; backup_count 1
-grep -Fq -- '--notes-template {{guestname}} - Ultimate-Updater' "$CALL_LOG"
-[[ "$UPDATE_WARNING" == false ]]
+# BACKUP=false is an absolute prohibition, including legacy opt-in values,
+# additional mount points, stop mode, and unsupported/failed snapshots.
+reset_case; BACKUP_LXC_MP=true; MP_LINES=true; run CONTAINER_BACKUP 0; no_backup
+! grep -q '^config-read ' "$CALL_LOG"
+grep -Fq 'Backups are disabled; continuing without snapshot' "$OUTPUT"
+reset_case; unset BACKUP_LXC_MP; MP_LINES=true; run CONTAINER_BACKUP 0; no_backup
+! grep -q '^config-read ' "$CALL_LOG"
+reset_case; SNAPSHOT=false; BACKUP_LXC_MP=true; MP_LINES=true; BACKUP_MODE=stop
+run CONTAINER_BACKUP 0; no_backup
+reset_case; SNAPSHOT_RC=17; SNAPSHOT_MESSAGE='snapshot task failed'; BACKUP_LXC_MP=true
+EXIT_ON_ERROR=false; run CONTAINER_BACKUP 0; no_backup
+grep -Fq 'Snapshot creation failed for LXC 230' "$OUTPUT"
+reset_case; BACKUP_LXC_MP=true
+if RUN_AUTHORIZED_VZDUMP lxc 230 pbs stop >"$OUTPUT" 2>&1; then exit 1; else [[ $? == 64 ]]; fi
+no_backup
+grep -Fq 'reason=backup_not_authorized' <<<"${OPTIONAL_PROTECTION_DIAGNOSTICS[*]}"
+reset_case; BACKUP_LXC_MP=true
+if RUN_AUTHORIZED_VZDUMP vm 930 pbs stop >"$OUTPUT" 2>&1; then exit 1; else [[ $? == 64 ]]; fi
+no_backup
+
+# The regular backup option authorizes exactly the selected mode. Missing mode
+# defaults to snapshot; invalid mode, identity or lifecycle state fails closed.
+reset_case; BACKUP=true; SNAPSHOT_RC=0; SNAPSHOT_MESSAGE='snapshot created'
+run CONTAINER_BACKUP 0; backup_count 1
+grep -q '^snapshot pct 230$' "$CALL_LOG"
+grep -Fq -- '--mode stop' "$CALL_LOG"
+reset_case; BACKUP=true; SNAPSHOT_RC=17; SNAPSHOT_MESSAGE='snapshot feature is not available'
+run CONTAINER_BACKUP 0; backup_count 1
 grep -Fq 'Snapshots are not supported for LXC 230' "$OUTPUT"
 grep -Fq 'Falling back to backup' "$OUTPUT"
-assert_before 'Snapshots are not supported for LXC 230' 'Falling back to backup'
-! grep -Fq 'Continuing without snapshot' "$OUTPUT"
+! grep -Eq 'SNAPSHOT_CREATE_FAILED|OPTIONAL_PROTECTION_FAILED' "$OUTPUT"
+reset_case; BACKUP=true; SNAPSHOT_RC=17; SNAPSHOT_MESSAGE='snapshot feature is not available'
+GUEST_LIFECYCLE_TARGET=930; GUEST_LIFECYCLE_KIND=vm
+run VM_BACKUP 0; backup_count 1
+grep -Fq 'Snapshots are not supported for VM 930' "$OUTPUT"
+grep -Fq 'Falling back to backup' "$OUTPUT"
 reset_case; BACKUP=true; run CONTAINER_BACKUP 0; backup_count 1
 grep -Fq 'Falling back to backup' "$OUTPUT"
+grep -Fq -- '--mode stop' "$CALL_LOG"
+reset_case; SNAPSHOT=false; BACKUP=true; MP_LINES=true
+MP_CONFIG_LINES='mp0: local-lvm:vm-230-disk-1,mp=/data'
+run CONTAINER_BACKUP 0; backup_count 1
+grep -Fq 'Proxmox will exclude one or more LXC mount points' "$OUTPUT"
+reset_case; SNAPSHOT=false; BACKUP=true; MP_LINES=true
+MP_CONFIG_LINES='mp0: local-lvm:vm-230-disk-1,mp=/data,backup=1'
+run CONTAINER_BACKUP 0; backup_count 1
+if grep -Fq 'Proxmox will exclude one or more LXC mount points' "$OUTPUT"; then
+  printf 'included volume mount point was incorrectly reported as excluded\n' >&2
+  exit 1
+fi
+reset_case; SNAPSHOT=false; BACKUP=true; MP_LINES=true
+MP_CONFIG_LINES='mp0: /srv/bind,mp=/data,backup=1'
+run CONTAINER_BACKUP 0; backup_count 1
+grep -Fq 'Proxmox will exclude one or more LXC mount points' "$OUTPUT"
 reset_case; BACKUP=true; run VM_BACKUP 0; backup_count 1
 grep -Fq 'Falling back to backup' "$OUTPUT"
+reset_case; SNAPSHOT=false; BACKUP=true; unset BACKUP_MODE
+run CONTAINER_BACKUP 0; backup_count 1; grep -Fq -- '--mode snapshot' "$CALL_LOG"
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_MODE=stop; GUEST_LIFECYCLE_TARGET=930
+GUEST_LIFECYCLE_KIND=vm; run VM_BACKUP 0; grep -Fq -- '--mode stop' "$CALL_LOG"
+for backup_kind in lxc vm; do
+  for backup_mode in snapshot suspend stop; do
+    reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_MODE="$backup_mode"
+    if [[ "$backup_kind" == lxc ]]; then
+      run CONTAINER_BACKUP 0
+    else
+      run VM_BACKUP 0
+    fi
+    backup_count 1
+    grep -Fq -- "--mode $backup_mode" "$CALL_LOG"
+  done
+done
+reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_MODE=unexpected
+run CONTAINER_BACKUP 64; no_backup
+reset_case; SNAPSHOT=false; BACKUP=true; LIFECYCLE_GUARD_RC=1
+run CONTAINER_BACKUP 1; no_backup
+reset_case; SNAPSHOT=false; BACKUP=true; FIXTURE_OWNER_NODE=node2
+run CONTAINER_BACKUP 46; no_backup
 
 # Actual snapshot errors are diagnosed, use configured fallbacks, and are
 # warnings when protection cannot be confirmed but continuation is enabled.
@@ -236,17 +365,49 @@ grep -Fq 'BACKUP_FAILED target=vm:930 exit_code=7' "$LOG_FILE"
 [[ -s "$WORK_DIR/package-update-vm" ]]
 reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_RC=7
 : > "$WORK_DIR/package-update-abort-vm"
-if VM_BACKUP > "$OUTPUT" 2>&1; then
-  printf 'simulated-package-update\n' > "$WORK_DIR/package-update-abort-vm"
-fi
+run VM_BACKUP 1
 grep -Fq 'Backup failed for VM 930 (exit code 7)' "$OUTPUT"
 ! grep -Eq 'BACKUP_FAILED|OPTIONAL_PROTECTION_FAILED' "$OUTPUT"
 FINALIZE_JOB_RUNTIME
 grep -Fq 'BACKUP_FAILED target=vm:930 exit_code=7' "$LOG_FILE"
 [[ ! -s "$WORK_DIR/package-update-abort-vm" ]]
 
-# No protection runs when both options are disabled. The explicit mount-point
-# option is only a fallback when a requested snapshot cannot be created.
+# stop-mode backup owns a resulting reboot even if vzdump reports failure.
+# Continue-after-errors is usable only if the independent post-action probe
+# proves the guest operational; unsafe or unknown states remain blocked.
+for backup_kind in lxc vm; do
+  reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_MODE=stop; BACKUP_RC=7
+  EXIT_ON_ERROR=false; GUEST_LIFECYCLE_ORIGINAL_STATE=running
+  if [[ "$backup_kind" == lxc ]]; then
+    run CONTAINER_BACKUP 0; backup_target=230
+  else
+    GUEST_LIFECYCLE_TARGET=930; GUEST_LIFECYCLE_KIND=vm
+    run VM_BACKUP 0; backup_target=930
+  fi
+  [[ "$GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART" == true ]]
+  POST_BACKUP_BOOT_MARKER=after-authorized-stop-backup
+  GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$backup_kind" "$backup_target" post_backup
+  [[ "$GUEST_LIFECYCLE_BOOT_MARKER" == after-authorized-stop-backup ]]
+  [[ "$GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART" == false ]]
+
+  reset_case; SNAPSHOT=false; BACKUP=true; BACKUP_MODE=stop; BACKUP_RC=7
+  EXIT_ON_ERROR=false; GUEST_LIFECYCLE_ORIGINAL_STATE=running
+  POST_BACKUP_PROBE_RC=41
+  if [[ "$backup_kind" == lxc ]]; then
+    run CONTAINER_BACKUP 0; backup_target=230
+  else
+    GUEST_LIFECYCLE_TARGET=930; GUEST_LIFECYCLE_KIND=vm
+    run VM_BACKUP 0; backup_target=930
+  fi
+  if GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$backup_kind" "$backup_target" post_backup; then
+    printf 'unsafe post-backup lifecycle was accepted for %s\n' "$backup_kind" >&2
+    exit 1
+  fi
+  [[ "$GUEST_LIFECYCLE_ERROR" == *'original=running;observed=unsafe:systemd:shutdown.target-active'* ]]
+done
+
+# No protection runs when both options are disabled. The retired mount-point
+# option is never consulted or treated as authorization.
 reset_case; SNAPSHOT=false; BACKUP=false; BACKUP_LXC_MP=true; MP_LINES=true
 run CONTAINER_BACKUP 0; no_backup; ! grep -q '^snapshot ' "$CALL_LOG"
 reset_case; SNAPSHOT=false; BACKUP=false; run VM_BACKUP 0
@@ -270,15 +431,30 @@ FIXTURE_PENDING=0; UPDATE_PENDING_BEFORE=(); RECORDED_STATUS=''
 RECORD_UPDATE_RESULT 930 success 0
 [[ "$RECORDED_STATUS" == completed_with_warnings ]]
 
-# Failure to inspect the configured LXC fallback is not mistaken for no mount.
-reset_case; BACKUP_LXC_MP=true; CONFIG_RC=5; EXIT_ON_ERROR=false
-run CONTAINER_BACKUP 0
-grep -Fq 'Could not inspect LXC mount points' "$OUTPUT"
-! grep -Fq 'LXC_MOUNTPOINT_FALLBACK_CHECK_FAILED' "$OUTPUT"
-FINALIZE_JOB_RUNTIME
-grep -Fq 'LXC_MOUNTPOINT_FALLBACK_CHECK_FAILED target=230 exit_code=5' "$LOG_FILE"
-[[ "${UPDATE_TARGET_OPTIONAL_WARNINGS[230]}" == true ]]
-reset_case; BACKUP_LXC_MP=true; CONFIG_RC=5; run CONTAINER_BACKUP 1
+# A legacy mount-point setting cannot trigger inspection or backup, even when
+# its former configuration probe would have failed.
+reset_case; BACKUP_LXC_MP=true; MP_LINES=true; CONFIG_RC=5; run CONTAINER_BACKUP 0; no_backup
+! grep -q '^config-read ' "$CALL_LOG"
+
+# Even a requested snapshot must not run when the canonical guest owner is
+# remote or cannot be resolved from this worker. This is a critical identity
+# guard, not an optional-protection error eligible for continue-after-errors.
+reset_case; FIXTURE_OWNER_NODE=node2
+if CONTAINER_BACKUP >"$OUTPUT" 2>&1; then
+  printf 'snapshot ran for a guest owned by another node\n' >&2; exit 1
+else
+  [[ "$?" -eq 41 ]]
+fi
+! grep -q '^snapshot ' "$CALL_LOG"
+[[ "$SAFETY_FAILURE" == true ]]
+reset_case; FIXTURE_RESOLVE_RC=46
+if CONTAINER_BACKUP >"$OUTPUT" 2>&1; then
+  printf 'snapshot ran without canonical guest identity\n' >&2; exit 1
+else
+  [[ "$?" -eq 41 ]]
+fi
+! grep -q '^snapshot ' "$CALL_LOG"
+[[ "$SAFETY_FAILURE" == true ]]
 
 # Storage selection failure is also a configured-backup failure and uses the
 # same continue/abort policy without pretending that a backup ran.
@@ -297,5 +473,6 @@ grep -Fq 'TEMP_STATE_DIR="${UU_TEMP_STATE_DIR:-$LOCAL_FILES/temp}"' "$ROOT_DIR/u
 grep -Fq '"$TEMP_STATE_DIR/var"' "$ROOT_DIR/update.sh"
 grep -Fq '"$LOCAL_FILES/exit/error.sh"' "$ROOT_DIR/ultimate-updater"
 grep -Fq '$remote_update_dir/exit/$(basename -- "$source")' "$ROOT_DIR/ultimate-updater"
+! grep -Eq '^[[:space:]]*BACKUP=true([[:space:]]|$)' "$ROOT_DIR/update.sh"
 
 printf 'snapshot/backup semantics tests: PASS (LXC/VM policy matrix)\n'

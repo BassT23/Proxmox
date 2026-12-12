@@ -83,15 +83,17 @@ only when running package maintainer scripts is explicitly desired.
 
 ## Snapshots and backups
 
-`SNAPSHOT`, `KEEP_SNAPSHOTS`, `BACKUP`, `BACKUP_MODE`, `BACKUP_LXC_MP`, and
-`BACKUP_STORAGE` control safety actions. Snapshot and backup are independent.
-`BACKUP_STORAGE` is a Proxmox storage ID, for example `pbs`, not a filesystem
-path or PBS datastore name. Leave it empty for automatic selection. An
-invalid or inactive ID is rejected. Unsupported snapshots are informational;
-actual snapshot and configured backup failures follow `EXIT_ON_ERROR` (the
-Web UI's **Continue after errors** setting). When enabled, guest updates
-continue and a successful package update is recorded with warnings. See
-[Backup and snapshots](backup-and-snapshots.md).
+`SNAPSHOT`, `KEEP_SNAPSHOTS`, `BACKUP`, `BACKUP_MODE`, and `BACKUP_STORAGE`
+control guest protection. Snapshot and backup are independent; only
+`BACKUP=true` authorizes backups. The retired `BACKUP_LXC_MP` option is
+ignored and removed during configuration merge without changing `BACKUP`.
+When `BACKUP_MODE` is absent it defaults to `snapshot`; explicitly saved modes
+are preserved. `BACKUP_STORAGE` is a Proxmox storage ID, for example `pbs`,
+not a filesystem path or PBS datastore name. Leave it empty for automatic
+selection. An invalid or inactive ID is rejected. Unsupported snapshots are
+informational; actual optional-protection failures follow `EXIT_ON_ERROR` (the
+Web UI's **Continue after errors** setting), but can never override an unsafe
+guest lifecycle state. See [Backup and snapshots](backup-and-snapshots.md).
 
 ## Notifications and logging
 

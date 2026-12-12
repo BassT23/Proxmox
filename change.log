@@ -4,6 +4,11 @@ Changelog:
 **Unreleased**
 
 Added:
+- Guest backups are authorized only by `BACKUP=true`; the retired implicit
+  LXC mount-point fallback is ignored and removed during configuration merge.
+  Missing backup mode now defaults to snapshot without changing explicitly
+  configured modes. Guest package mutations are gated on a verified operational
+  lifecycle before and after optional protection actions.
 - Cluster host-update handback now imports the completed member's validated
   package status, finishes its matching mutation reservation, and records the
   remote host job result against the canonical node identity.
@@ -48,6 +53,20 @@ Fixed:
 - Guest update-result checks now run once after the matching package-mutation
   reservation is completed, so the active mutation window cannot turn a
   successful LXC or VM package update into a rejected check and failed update.
+- Proxmox snapshot, snapshot-delete, backup, guest lifecycle, transfer, and
+  trim tasks now wait for their UPID to reach a verified terminal status;
+  failed or unverified tasks stop dependent work, and unresolved guest tasks
+  retain their package-mutation reservation.
+- Proxmox task submissions now have durable per-target records bound to the
+  guest identity, owner node, operation ID, task, and UPID. Unknown submissions
+  and interrupted workers remain blocked until a unique terminal task and a
+  safe guest state are verified; unrelated targets remain independent.
+- Explicit WebUI guest reboots now wait for the Proxmox task, then require a
+  changed guest boot marker and verified operational readiness before the job
+  is reported successful. Host reboot handling remains separate.
+- LXC lifecycle verification now uses the container's PID 1 starttime rather
+  than the host-shared kernel boot ID, so a container reboot can be distinguished
+  from an unchanged host boot.
 - System Overview, node groups, and global update confirmations now sum only
   current, reachable package observations. Known partial totals remain visible
   with completeness details, while categories without a valid observation stay

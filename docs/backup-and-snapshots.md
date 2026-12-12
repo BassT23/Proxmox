@@ -2,30 +2,41 @@
 
 [← Back to README](../README.md)
 
-Snapshots and backups are optional protection features and are independent.
-`SNAPSHOT=false` skips snapshot creation. A snapshot that the guest or storage
-does not support is informational and does not by itself fail or warn about a
-guest update. It does not automatically enable a backup. A backup is attempted
-only when `BACKUP=true` or, after a requested snapshot cannot be created, the
-explicit `BACKUP_LXC_MP=true` fallback applies to an LXC with configured
-mount points. Disabling both snapshot and backup does not start that fallback.
+Snapshots and backups are optional, independent protections. `SNAPSHOT=false`
+skips snapshot creation. Only `BACKUP=true` authorizes a `vzdump` backup;
+`BACKUP=false` is an absolute prohibition. Unsupported snapshots are
+informational and never enable a backup. Additional mount points and legacy
+`BACKUP_LXC_MP=true` values do not change this authorization.
 
-If snapshot creation is supported but actually fails, the updater records the
-failure and tries a configured backup fallback. If no replacement protection
-is available, the existing **Continue after errors** setting decides whether
-the guest update continues. A configured backup failure is also reported:
-with Continue after errors enabled, the update continues and a successful
-package update is recorded as completed with warnings; with it disabled, the
-guest update is aborted. Backup failures do not silently enable another
-protection method. No backup is started when backups and applicable explicit
-fallbacks are disabled.
+When a snapshot is unsupported, the update continues without treating that
+fact as an error or warning. If a snapshot operation actually fails, the
+failure is recorded and an explicitly configured backup is still considered.
+Without such a backup, **Continue after errors** decides whether the update
+may proceed. A configured backup failure is also reported: with Continue after
+errors enabled, the update may continue only if the guest is subsequently
+verified operational; a successful package update is then recorded with
+warnings. With it disabled, the update is aborted. Regardless of this setting,
+an uncertain, stopping, suspended, or unexpectedly stopped guest is never
+allowed to proceed into package mutation.
 
 Relevant settings include:
 
 - `SNAPSHOT` and `KEEP_SNAPSHOTS`
-- `BACKUP` and `BACKUP_MODE`
-- `BACKUP_LXC_MP`
-- `BACKUP_STORAGE`
+- `BACKUP`, `BACKUP_MODE`, and `BACKUP_STORAGE`
+
+The obsolete `BACKUP_LXC_MP` option has been retired. Existing values are
+ignored immediately and are removed from `update.conf` during the normal
+configuration merge; the pre-migration configuration copy is retained by the
+updater as a `.bak.<timestamp>` file. No backup setting is automatically
+enabled during migration.
+
+When omitted, `BACKUP_MODE` defaults to `snapshot`; explicitly saved modes are
+preserved. Supported modes are `snapshot`, `suspend`, and `stop`. The selected
+mode can affect service availability: `snapshot` minimizes downtime but may
+briefly interrupt a guest; `suspend` can temporarily suspend it; `stop` shuts
+down a running guest during backup. Proxmox behavior varies with guest type
+and storage. This is not a zero-downtime guarantee. Additional bind/device
+mounts may be excluded by Proxmox and are not separately copied by the updater.
 
 `BACKUP_STORAGE` is a Proxmox Storage ID, not a filesystem path, PBS
 datastore name, or mount point. Discover active backup-capable IDs with:

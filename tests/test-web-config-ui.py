@@ -167,16 +167,22 @@ for title in (
     "Backup & safety", "Notifications",
 ):
     assert f"'{title}':" in page, title
-assert "Backup mode is limited to stop, suspend, or snapshot." in page
 assert "Backup storage expects a Proxmox storage ID" in page
 assert "const fieldHelpContent=" in page
 assert "An unsupported snapshot is informational and does not by itself count as an error or warning." in page
-assert "Unsupported snapshots are informational; actual snapshot or configured backup errors follow Continue after errors." in page
-assert "if no replacement protection is available, Continue after errors controls whether the update proceeds." in page
-assert "a successful update is then marked completed with warnings." in page
-assert "The explicit LXC mount-point fallback is considered only when a requested snapshot cannot be created" in page
-assert "A backup may take significantly longer depending on guest size and storage." in page
-assert "This is the backup mode and is separate from the Ultimate Updater Snapshot option." in page
+assert "Only Create backups authorizes a backup" in page
+assert "BACKUP_LXC_MP" not in page
+assert "when no backup is enabled, Continue after errors controls whether an actual snapshot failure allows the update to proceed." in page
+assert "input.value=current||'snapshot'" in page
+assert "input.disabled=!enabled" in page
+assert "for(const input of form.querySelectorAll('[data-key]'))" in page
+assert "configuredGuestBackupWarning" in page
+assert "Minimizes downtime. Short guest interruptions may occur." in page
+assert "Warning: The guest may be temporarily suspended during backup." in page
+assert "Warning: Running guests will be shut down during backup." in page
+assert "BACKUP_LXC_MP" not in server.CONFIG_KEYS
+assert server.config_value_map('BACKUP="false"\n')['BACKUP_MODE'] == 'snapshot'
+assert "This is separate from the Ultimate Updater Snapshot option." in page
 assert "caption.appendChild(createHelpControl(configLabels[key]||key,fieldHelpContent[key]))" in page
 assert "Internet check defaults to command ping and address google.com." in page
 assert "SSH port default: 22." in page

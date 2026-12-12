@@ -153,6 +153,7 @@ source "$SOURCE_DIR/baseline-functions.sh"
 source "$SOURCE_DIR/retry-functions.sh"
 source "$SOURCE_DIR/guest-internet-functions.sh"
 source "$SOURCE_DIR/update-container.sh"
+GUEST_LIFECYCLE_PROBE() { printf 'UU_GUEST_READY|linux-non-systemd|fixture-boot\n'; }
 
 UPDATE_CONTAINER 928
 

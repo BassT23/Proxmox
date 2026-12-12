@@ -23,6 +23,9 @@ for function_name in \
   CAPTURE_GUEST_UPDATE_BASELINE \
   REFRESH_GUEST_PACKAGE_BASELINE \
   QUEUE_GUEST_POST_UPDATE_CHECK \
+  GUEST_LIFECYCLE_BEGIN GUEST_LIFECYCLE_ASSERT_OPERATIONAL \
+  GUEST_LIFECYCLE_ABORT_UPDATE GUEST_LIFECYCLE_MUTATION_GUARD \
+  GUEST_LIFECYCLE_MAY_RESTORE_STOPPED \
   CONTAINER_UPDATE_START \
   UPDATE_CONTAINER UPDATE_VM UPDATE_VM_QEMU; do
   extract_function "$function_name"
@@ -134,6 +137,7 @@ run_case() {
     [[ "$3" == true && "$1" == 1200 && "$2" == ccontainer ]]
   }
   UPDATE_GUEST_INTERNET_RETRY() { return 0; }
+  GUEST_LIFECYCLE_PROBE() { printf 'UU_GUEST_READY|linux-non-systemd|fixture-boot\n'; }
   CONTAINER_BACKUP() { return 0; }
   VM_BACKUP() { return 0; }
   DPKG_REPAIR_PREPARE() { return 0; }
@@ -370,11 +374,14 @@ run_case vm ssh pkg node2 2
 run_case vm qga pkg node3 2
 
 # Exercise the full stopped-LXC lifecycle and production APK updater together.
+# The updater owns the index refresh, then captures one fresh baseline; the
+# baseline check must not perform a redundant second APK index refresh.
 run_case lxc pct apk node3 2 none true
 stopped_events="$WORK_DIR/lxc-pct-apk-node3-2-none-true/events"
-grep -Fq 'check index refresh' "$stopped_events"
-grep -Fq 'apk_index_refreshed=false' "$stopped_events"
+! grep -Fq 'check index refresh' "$stopped_events"
+! grep -Fq 'apk_index_refreshed=false' "$stopped_events"
 grep -Fq 'apk_index_refreshed=true' "$stopped_events"
+[[ $(grep -c '^baseline ' "$stopped_events") -eq 1 ]]
 stopped_baseline_line=$(grep -n '^baseline ' "$stopped_events" | tail -n1 | cut -d: -f1)
 stopped_install_line=$(grep -n 'apk upgrade' "$stopped_events" | head -n1 | cut -d: -f1)
 [[ -n "$stopped_baseline_line" && -n "$stopped_install_line" &&

@@ -75,9 +75,9 @@ unset APT_REFRESH_RC
 # invocation even when the status-record writer itself succeeds.
 sed -n '/^CHECK_HOST_ITSELF () {/,/^}/p' "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/check-host-function.sh"
 source "$WORK_DIR/check-host-function.sh"
-HOSTNAME=node-fixture
+printf -v HOSTNAME '%s' 'node-fixture'
 # shellcheck disable=SC2034 # Read by the extracted CHECK_HOST_ITSELF fixture.
-STATUS_MODEL_NODE=node-fixture
+printf -v STATUS_MODEL_NODE '%s' 'node-fixture'
 STATUS_MODEL_CAPTURE_TARGET_GENERATION() { :; }
 READ_APT_UPDATE_COUNTS() {
   APT_CHECK_FAILURE_REASON=APT_REFRESH_FAILED

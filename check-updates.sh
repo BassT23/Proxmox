@@ -168,8 +168,36 @@ except Exception:
     encoded=$(base64 -w0 "$script") || return 1
     printf 'printf %%s %q | base64 -d | sh -s -- %q' "$encoded" "$manager"
   }
-  RUN_PROXMOX_COMMAND() { if [[ "${DEBUG:-false}" == true ]]; then "$@"; else "$@" >/dev/null 2>&1; fi; }
-  RUN_PROXMOX_CAPTURE() { local rc; PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1); rc=$?; [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]] && printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"; return "$rc"; }
+  PROXMOX_TASK_RUNTIME_UNAVAILABLE_FOR() {
+    local arg
+    case "${1:-}:${2:-}" in
+      pct:snapshot|pct:delsnapshot|pct:start|pct:shutdown|pct:stop|pct:reboot|pct:push|pct:fstrim|qm:snapshot|qm:delsnapshot|qm:start|qm:shutdown|qm:stop|qm:reboot|qm:suspend|qm:resume|vzdump:*) return 0 ;;
+      ssh:*) return 0 ;;
+    esac
+    for arg in "$@"; do
+      [[ "$arg" =~ ^(pct|qm)[[:space:]]+(snapshot|delsnapshot|start|shutdown|stop|reboot|suspend|resume|push|fstrim)[[:space:]]+[0-9]{1,9}([[:space:]]|$) ]] && return 0
+      [[ "$arg" =~ ^vzdump[[:space:]]+[0-9]{1,9}([[:space:]]|$) ]] && return 0
+    done
+    return 1
+  }
+  RUN_PROXMOX_COMMAND() {
+    if PROXMOX_TASK_RUNTIME_UNAVAILABLE_FOR "$@"; then
+      printf 'Proxmox task synchronization helper is unavailable; refusing an unverified task.\n' >&2
+      return 78
+    fi
+    if [[ "${DEBUG:-false}" == true ]]; then "$@"; else "$@" >/dev/null 2>&1; fi
+  }
+  RUN_PROXMOX_CAPTURE() {
+    local rc
+    if PROXMOX_TASK_RUNTIME_UNAVAILABLE_FOR "$@"; then
+      PROXMOX_CAPTURE_OUTPUT='Proxmox task synchronization helper is unavailable; refusing an unverified task.'
+      printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT" >&2
+      return 78
+    fi
+    PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1); rc=$?
+    [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]] && printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"
+    return "$rc"
+  }
 fi
 
 # Preserve compatibility with older installations that do not yet have the
@@ -1494,7 +1522,7 @@ HOST_KERNEL_REBOOT_REQUIRED () {
 # Container Check Start
 CONTAINER_CHECK_START () {
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
-  local lifecycle_failure=0 lifecycle_message resolved_guest_name
+  local lifecycle_failure=0 lifecycle_message resolved_guest_name lifecycle_probe lifecycle_marker=""
   # Get the list of containers
   CONTAINERS=$(pct list | tail -n +2 | cut -f1 -d' ')
   if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && declare -f TARGET_SELECTION_ALLOWS >/dev/null 2>&1; then
@@ -1530,39 +1558,30 @@ CONTAINER_CHECK_START () {
       if [[ "$STATUS" == "status: stopped" && "${INITIAL_INVENTORY:-false}" == true ]]; then
         STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked STOPPED_READ_ONLY "LXC $CONTAINER is stopped; initial inventory did not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       elif [[ "$STATUS" == "status: stopped" ]]; then
+        lifecycle_failure=0; lifecycle_message=""; lifecycle_marker=""
         if [[ "$STOPPED" != true ]]; then
           STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked STOPPED_READ_ONLY \
             "LXC $CONTAINER is stopped; configured check does not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
           continue
         fi
-        # Start the container
-        RUN_PROXMOX_COMMAND pct start "$CONTAINER"
-        if WAIT_FOR_BOOTUP_LXC; then
-          if ! CHECK_CONTAINER "$CONTAINER"; then
-            CHECK_FAILURE=1
-          fi
-        else
-          echo -e "${RD}Skipping LXC $CONTAINER because it did not become reachable${CL}"
+        if ! RUN_PROXMOX_COMMAND pct start "$CONTAINER"; then
+          CHECK_RECORD_LIFECYCLE_FAILURE lxc "$CONTAINER" "Could not start LXC $CONTAINER for check"
+          continue
         fi
-        # Restore the original stopped state and propagate failures instead of
-        # presenting a successful check with a changed guest lifecycle.
-        if ! RUN_PROXMOX_COMMAND pct shutdown "$CONTAINER" --timeout 60 --forceStop 1; then
+        if WAIT_FOR_BOOTUP_LXC && lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE lxc "$CONTAINER"); then
+          lifecycle_marker="${lifecycle_probe##*|}"
+          if ! CHECK_CONTAINER "$CONTAINER"; then CHECK_FAILURE=1; fi
+        else
           lifecycle_failure=1
-          lifecycle_message="Could not restore stopped state for LXC $CONTAINER"
-          echo -e "${RD}LXC $CONTAINER lifecycle restore failed; check is not successful${CL}"
-        elif [[ "$(timeout 10 pct status "$CONTAINER" 2>/dev/null)" != "status: stopped" ]]; then
+          lifecycle_message="LXC $CONTAINER did not reach a verified operational state; no package check or lifecycle restore was attempted"
+        fi
+        if [[ "$lifecycle_failure" == 0 ]] &&
+          ! CHECK_RESTORE_STOPPED_GUEST lxc "$CONTAINER" "$lifecycle_marker"; then
           lifecycle_failure=1
-          lifecycle_message="LXC $CONTAINER did not return to stopped state"
-          echo -e "${RD}$lifecycle_message${CL}"
+          lifecycle_message="LXC $CONTAINER changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted"
         fi
         if [[ "$lifecycle_failure" -ne 0 ]]; then
-          STATUS_MODEL_GUEST_NAME="$CONTAINER"
-          if declare -f cluster_target_guest_name >/dev/null 2>&1; then
-            resolved_guest_name=$(cluster_target_guest_name "$CONTAINER" 2>/dev/null || true)
-            [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
-          fi
-          STATUS_MODEL_RECORD "$CONTAINER" lxc pct true "" "" "null" "null" error LIFECYCLE_RESTORE_FAILED "$lifecycle_message" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
-          CHECK_FAILURE=1
+          CHECK_RECORD_LIFECYCLE_FAILURE lxc "$CONTAINER" "$lifecycle_message"
         fi
       elif [[ "$STATUS" == "status: running" ]]; then
         if [[ "$RUNNING" == true ]]; then
@@ -1824,6 +1843,151 @@ CHECK_CONTAINER () {
 # Single-target checks use the same lifecycle contract as check-all.  This is
 # also executed on the owner node by the remote-check wrapper, so every pct
 # command below runs in the correct Proxmox context.
+CHECK_GUEST_LIFECYCLE_SSH_PROBE() {
+  local target="$1" script="$2" profile="$LOCAL_FILES/VMs/$1" ip="" user=root port=22 state=3 quoted
+  if [[ -f "$profile" ]]; then
+    ip=$(awk -F'"' '/^IP=/ {print $2; exit}' "$profile")
+    user=$(awk -F'"' '/^USER=/ {print $2; exit}' "$profile")
+    port=$(awk -F'"' '/^SSH_VM_PORT=/ {print $2; exit}' "$profile")
+    user="${user:-root}"; port="${port:-22}"
+  fi
+  if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
+    if INTERNAL_SSH_TARGET_STATE vm "$target"; then state=0; else state=$?; fi
+    case "$state" in 0|3) ;; 1) return 3 ;; *) return 2 ;; esac
+  fi
+  if [[ "$state" == 0 ]]; then
+    INTERNAL_SSH_RESOLVE_VM "$target" "$ip" "$user" "$port" || return 2
+    [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 3
+    ip="${INTERNAL_SSH_HOST:-$ip}"; user="${INTERNAL_SSH_USER:-$user}"; port="${INTERNAL_SSH_PORT:-$port}"
+    INTERNAL_SSH_USE_IDENTITY
+  elif [[ -z "$ip" ]]; then
+    return 3
+  elif declare -F INTERNAL_SSH_RESOLVE_VM >/dev/null 2>&1; then
+    INTERNAL_SSH_RESOLVE_VM "$target" "$ip" "$user" "$port" || return 2
+    [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 3
+    ip="${INTERNAL_SSH_HOST:-$ip}"; user="${INTERNAL_SSH_USER:-$user}"; port="${INTERNAL_SSH_PORT:-$port}"
+    INTERNAL_SSH_USE_IDENTITY
+  fi
+  printf -v quoted "'${script//\'/\'\\\'\'}'"
+  RUN_SSH_COMMAND "$ip" "$port" "$user" "sh -c $quoted"
+}
+
+CHECK_GUEST_LIFECYCLE_PROBE() {
+  local kind="$1" target="$2" status="" output="" rc=0 script powershell_probe encoded qga_rc=1
+  local is_windows=false ssh_configured=false ssh_state=1
+  script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || return 44
+  if [[ "$kind" == lxc ]]; then
+    status=$(timeout 10 pct status "$target" 2>/dev/null) || return 44
+    [[ "$status" == 'status: running' ]] || return 41
+    output=$(timeout 15 pct exec "$target" -- sh -c "$script" 2>&1) || rc=$?
+  elif [[ "$kind" == vm ]]; then
+    status=$(timeout 10 qm status "$target" 2>/dev/null) || return 44
+    [[ "$status" == 'status: running' ]] || return 41
+    if VM_IS_WINDOWS "$target"; then
+      is_windows=true
+      powershell_probe='$ErrorActionPreference="Stop"; $os=Get-CimInstance Win32_OperatingSystem; if (-not $os) { exit 44 }; $boot=$os.LastBootUpTime.ToUniversalTime().Ticks; try { $event=Get-WinEvent -FilterHashtable @{LogName="System"; Id=1074; StartTime=$os.LastBootUpTime} -MaxEvents 1 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound") { $event=$null } else { exit 44 } }; if ($event) { Write-Output "UU_GUEST_UNSAFE|windows|shutdown-requested"; exit 41 }; Write-Output "UU_GUEST_READY|windows|$boot"'
+      encoded=$(printf '%s' "$powershell_probe" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())') || return 44
+    fi
+    [[ -f "$LOCAL_FILES/VMs/$target" ]] && ssh_configured=true
+    if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
+      if INTERNAL_SSH_TARGET_STATE vm "$target"; then
+        ssh_state=0
+        ssh_configured=true
+      else
+        ssh_state=$?
+        case "$ssh_state" in
+          1) ssh_configured=false ;;
+          3) ;;
+          *) return 44 ;;
+        esac
+      fi
+    fi
+    if [[ "$ssh_configured" == true ]]; then
+      if [[ "${is_windows:-false}" == true ]]; then
+        output=$(CHECK_GUEST_LIFECYCLE_SSH_PROBE "$target" "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded") || rc=$?
+      else
+        output=$(CHECK_GUEST_LIFECYCLE_SSH_PROBE "$target" "$script") || rc=$?
+      fi
+    else
+      timeout 5 qm agent "$target" ping >/dev/null 2>&1 && qga_rc=0
+      [[ "$qga_rc" -eq 0 ]] || return 44
+      if [[ "${is_windows:-false}" == true ]]; then
+        QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- powershell.exe -NoLogo -NoProfile \
+          -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded"
+      else
+        QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- sh -c "$script"
+      fi
+      if [[ "$QEMU_EXEC_TRANSPORT_RC" == 0 ]]; then
+        output="$QEMU_EXEC_STDOUT${QEMU_EXEC_STDERR:+$'\n'$QEMU_EXEC_STDERR}"
+        rc="${QEMU_EXEC_EXITCODE:-1}"
+      else
+        output="$QEMU_EXEC_OUTPUT"; rc="$QEMU_EXEC_TRANSPORT_RC"
+      fi
+    fi
+  else
+    return 2
+  fi
+  [[ -n "$output" ]] && printf '%s\n' "$output"
+  [[ "$rc" -eq 0 ]] || { [[ "$rc" == 41 ]] && return 41; return 44; }
+  grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
+  if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
+    local marker="${output##*|}"
+    PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" \
+      "" \
+      "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" "$marker" || {
+        printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=guest_state_or_task_unverified\n' \
+          "$kind" "$target" >&2
+        return 44
+      }
+  fi
+  return 0
+}
+
+CHECK_RESTORE_STOPPED_GUEST() {
+  local kind="$1" target="$2" expected_marker="$3" observed state attempt
+  [[ -n "$expected_marker" ]] || return 44
+  observed=$(CHECK_GUEST_LIFECYCLE_PROBE "$kind" "$target") || return 41
+  [[ "${observed##*|}" == "$expected_marker" ]] || return 41
+  if [[ "$kind" == lxc ]]; then
+    RUN_PROXMOX_COMMAND pct shutdown "$target" --timeout 60 || return 1
+    for attempt in {1..12}; do
+      state=$(timeout 10 pct status "$target" 2>/dev/null) || return 1
+      if [[ "$state" == 'status: stopped' ]]; then
+        PROXMOX_TASK_GUARD_RECONCILE lxc "$target" \
+          "" \
+          "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" stopped || return 44
+        return 0
+      fi
+      [[ "$state" == 'status: running' ]] || return 1
+      sleep 5
+    done
+  else
+    RUN_PROXMOX_COMMAND qm shutdown "$target" --timeout 60 || return 1
+    for attempt in {1..12}; do
+      state=$(timeout 10 qm status "$target" 2>/dev/null) || return 1
+      if [[ "$state" == 'status: stopped' ]]; then
+        PROXMOX_TASK_GUARD_RECONCILE vm "$target" \
+          "" \
+          "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" stopped || return 44
+        return 0
+      fi
+      [[ "$state" == 'status: running' ]] || return 1
+      sleep 5
+    done
+  fi
+  return 1
+}
+
+CHECK_RECORD_LIFECYCLE_FAILURE() {
+  local kind="$1" target="$2" message="$3" transport=pct
+  [[ "$kind" != vm ]] || transport=qga
+  CHECK_FAILURE=1
+  STATUS_MODEL_RECORD "$target" "$kind" "$transport" true "" "" "null" "null" \
+    error LIFECYCLE_RESTORE_FAILED "$message" "${STATUS_MODEL_NODE:-$HOSTNAME}" "${STATUS_MODEL_GUEST_NAME:-$target}"
+  printf '⚠ %s\n' "$message" >&2
+  return 1
+}
+
 CHECK_SINGLE_CONTAINER () {
   local target="$1" status check_rc=0 lifecycle_failure=0 lifecycle_message resolved_guest_name
   CONTAINER="$target"
@@ -1862,18 +2026,17 @@ CHECK_SINGLE_CONTAINER () {
       CHECK_CONTAINER_FAILURE "Could not start LXC $target for check"
       return 1
     fi
-    if WAIT_FOR_BOOTUP_LXC; then
+    if WAIT_FOR_BOOTUP_LXC && lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE lxc "$target"); then
+      lifecycle_marker="${lifecycle_probe##*|}"
       CHECK_CONTAINER "$target" || check_rc=$?
     else
-      CHECK_CONTAINER_FAILURE "LXC $target did not become reachable after start"
-      check_rc=$?
+      lifecycle_failure=1
+      lifecycle_message="LXC $target did not reach a verified operational state; no package check or lifecycle restore was attempted"
     fi
-    if ! RUN_PROXMOX_CAPTURE pct shutdown "$target" --timeout 60 --forceStop 1; then
+    if [[ "$lifecycle_failure" == 0 ]] &&
+      ! CHECK_RESTORE_STOPPED_GUEST lxc "$target" "$lifecycle_marker"; then
       lifecycle_failure=1
-      lifecycle_message="Could not restore stopped state for LXC $target"
-    elif [[ "$(timeout 10 pct status "$target" 2>/dev/null)" != "status: stopped" ]]; then
-      lifecycle_failure=1
-      lifecycle_message="LXC $target did not return to stopped state"
+      lifecycle_message="LXC $target changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted"
     fi
     if [[ "$lifecycle_failure" -ne 0 ]]; then
       STATUS_MODEL_GUEST_NAME="$target"
@@ -1881,9 +2044,7 @@ CHECK_SINGLE_CONTAINER () {
         resolved_guest_name=$(cluster_target_guest_name "$target" 2>/dev/null || true)
         [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
       fi
-      STATUS_MODEL_RECORD "$target" lxc pct true "" "" "null" "null" \
-        error LIFECYCLE_RESTORE_FAILED "$lifecycle_message" \
-        "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+      CHECK_RECORD_LIFECYCLE_FAILURE lxc "$target" "$lifecycle_message"
       return 1
     fi
     return "$check_rc"
@@ -1998,6 +2159,7 @@ VM_CHECK_START () {
 # independently of the check result.
 CHECK_VM_LIFECYCLE () {
   local target="$1" status check_rc=0 lifecycle_failure=0 lifecycle_message="" resolved_guest_name
+  local lifecycle_probe lifecycle_marker="" paused_marker="" ssh_configured=false ssh_state=3
   STATUS_MODEL_GUEST_NAME="$target"
   if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
     STATUS_MODEL_CAPTURE_TARGET_GENERATION "$target" || true
@@ -2052,22 +2214,45 @@ CHECK_VM_LIFECYCLE () {
       STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error LIFECYCLE_START_FAILED "Could not start VM $VM for check" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       return 1
     fi
-    if [[ -f "$LOCAL_FILES/VMs/$VM" ]]; then
+    [[ -f "$LOCAL_FILES/VMs/$VM" ]] && ssh_configured=true
+    if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
+      if INTERNAL_SSH_TARGET_STATE vm "$VM"; then
+        ssh_state=0; ssh_configured=true
+      else
+        ssh_state=$?
+        case "$ssh_state" in 1) ssh_configured=false ;; 3) ;; *) lifecycle_failure=1; lifecycle_message="Internal SSH identity for VM $VM could not be verified" ;; esac
+      fi
+    fi
+    if [[ "$lifecycle_failure" == 1 ]]; then
+      check_rc=1
+    elif [[ "$ssh_configured" == true ]]; then
       sleep "$SSH_START_DELAY_TIME"
-      CHECK_VM "$VM" || check_rc=$?
+      if lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
+        lifecycle_marker="${lifecycle_probe##*|}"
+        CHECK_VM "$VM" || check_rc=$?
+      else
+        lifecycle_failure=1
+        lifecycle_message="VM $VM did not reach a verified operational state after start; package check was skipped"
+      fi
     elif WAIT_FOR_QGA; then
-      CHECK_VM "$VM" || check_rc=$?
+      if lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
+        lifecycle_marker="${lifecycle_probe##*|}"
+        CHECK_VM "$VM" || check_rc=$?
+      else
+        lifecycle_failure=1
+        lifecycle_message="VM $VM did not reach a verified operational state after start; package check was skipped"
+      fi
     else
       echo -e "${RD}Skipping VM $VM because QEMU Guest Agent is not ready${CL}"
       STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" offline QGA_NOT_READY "QEMU Guest Agent was not ready"
       check_rc=1
+      lifecycle_failure=1
+      lifecycle_message="VM $VM readiness was not verified after start; it was not shut down by the check"
     fi
-    if ! RUN_PROXMOX_COMMAND qm stop "$VM"; then
+    if [[ "$lifecycle_failure" == 0 ]] &&
+      ! CHECK_RESTORE_STOPPED_GUEST vm "$VM" "$lifecycle_marker"; then
       lifecycle_failure=1
-      lifecycle_message="Could not restore stopped state for VM $VM"
-    elif [[ "$(timeout 10 qm status "$VM" 2>/dev/null)" != "status: stopped" ]]; then
-      lifecycle_failure=1
-      lifecycle_message="VM $VM did not return to stopped state"
+      lifecycle_message="VM $VM changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted"
     fi
   elif [[ "$STATUS" == "status: paused" ]]; then
     if [[ "$PAUSED_VM" != true ]]; then
@@ -2079,13 +2264,26 @@ CHECK_VM_LIFECYCLE () {
       return 1
     fi
     sleep "$SSH_START_DELAY_TIME"
-    CHECK_VM "$VM" || check_rc=$?
-    if ! RUN_PROXMOX_COMMAND qm suspend "$VM"; then
+    if lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
+      paused_marker="${lifecycle_probe##*|}"
+      CHECK_VM "$VM" || check_rc=$?
+      if lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE vm "$VM") &&
+        [[ "${lifecycle_probe##*|}" == "$paused_marker" ]] &&
+        [[ "$(timeout 10 qm status "$VM" 2>/dev/null)" == "status: running" ]]; then
+        if ! RUN_PROXMOX_COMMAND qm suspend "$VM"; then
+          lifecycle_failure=1
+          lifecycle_message="Could not restore paused state for VM $VM"
+        elif [[ "$(timeout 10 qm status "$VM" 2>/dev/null)" != "status: paused" ]]; then
+          lifecycle_failure=1
+          lifecycle_message="VM $VM did not return to paused state"
+        fi
+      else
+        lifecycle_failure=1
+        lifecycle_message="VM $VM changed lifecycle or was not operational after check; it was not suspended by the check"
+      fi
+    else
       lifecycle_failure=1
-      lifecycle_message="Could not restore paused state for VM $VM"
-    elif [[ "$(timeout 10 qm status "$VM" 2>/dev/null)" != "status: paused" ]]; then
-      lifecycle_failure=1
-      lifecycle_message="VM $VM did not return to paused state"
+      lifecycle_message="VM $VM did not reach a verified operational state after resume; package check was skipped"
     fi
   elif [[ "$STATUS" == "status: running" ]]; then
     if [[ "${UU_EXPLICIT_TARGET_CHECK:-false}" == true || "$RUNNING_VM" == true ]]; then
@@ -2934,6 +3132,7 @@ OUTPUT_TO_FILE () {
 # Exit
 # shellcheck disable=SC2329
 EXIT () {
+  declare -F PROXMOX_TASK_CLEANUP_TEMP_FILES >/dev/null 2>&1 && PROXMOX_TASK_CLEANUP_TEMP_FILES
   if [[ "$RDU" != true && "$RICM" != true ]]; then
     # Close and drain the run-local tee before publishing or removing its
     # private output directory, including notification-deferred workers.

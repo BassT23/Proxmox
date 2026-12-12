@@ -21,6 +21,12 @@ REBOOT_CALLS="$2/reboots"
 FAILURE_FILE="$2/reboot-failure"
 : > "$REBOOT_CALLS"
 RUN_PROXMOX_COMMAND() { printf '%s\n' "$*" >> "$REBOOT_CALLS"; return "${REBOOT_RC:-0}"; }
+GUEST_LIFECYCLE_KIND=vm GUEST_LIFECYCLE_TARGET=986 GUEST_LIFECYCLE_BOOT_MARKER=before-reboot
+WAIT_FOR_GUEST_REBOOT() {
+  printf 'readiness:%s:%s\n' "$1" "$2" >> "$REBOOT_CALLS"
+  GUEST_LIFECYCLE_ERROR=readiness_fixture_failure
+  return "${REBOOT_READY_RC:-0}"
+}
 ERROR() { return 0; }
 STATUS_MODEL_REBOOT_FAILURE() { printf '%s\n' "$*" >> "$FAILURE_FILE"; }
 
@@ -34,7 +40,7 @@ JSON
 # A fresh successful update may request exactly one supported guest reboot.
 write_status success 2026-10-17T10:01:00Z true
 AUTO_REBOOT_GUEST vm 986 false
-[[ "$(cat "$REBOOT_CALLS")" == 'qm reboot 986' ]]
+[[ "$(cat "$REBOOT_CALLS")" == $'qm reboot 986\nreadiness:vm:986' ]]
 
 # API updates are denied even when the global setting is true.
 : > "$REBOOT_CALLS"
@@ -64,6 +70,20 @@ rc=$?
 set -e
 [[ $rc -eq 7 ]]
 [[ "$(cat "$REBOOT_CALLS")" == 'pct reboot 986' ]]
+
+# A successful PVE task is not reported as a successful reboot until the guest
+# returns with a new verified boot identity.
+write_status success 2026-10-17T10:01:00Z true
+: > "$REBOOT_CALLS"
+if REBOOT_READY_RC=44 AUTO_REBOOT_GUEST vm 986 false; then
+  echo 'reboot succeeded without verified guest readiness' >&2
+  exit 1
+else
+  rc=$?
+fi
+[[ "$rc" -eq 44 ]]
+[[ "$(cat "$REBOOT_CALLS")" == $'qm reboot 986\nreadiness:vm:986' ]]
+grep -Fq 'readiness_fixture_failure' "$FAILURE_FILE"
 
 printf 'reboot-if-needed decision tests: PASS\n'
 EOF

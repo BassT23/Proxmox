@@ -109,6 +109,19 @@ CONFIG_MERGE_SET_SCHEMA_VERSION () {
   mv -f "$temp" "$file"
 }
 
+CONFIG_MERGE_REMOVE_BACKUP_LXC_MP () {
+  local file="$1" mode temp
+  grep -Eq '^[[:space:]]*BACKUP_LXC_MP[[:space:]]*=' "$file" || return 0
+  mode=$(stat -c '%a' "$file" 2>/dev/null || printf '640')
+  temp=$(mktemp "${file}.backup-migration.XXXXXX") || return 1
+  if ! awk '! /^[[:space:]]*BACKUP_LXC_MP[[:space:]]*=/' "$file" > "$temp" ||
+    ! chmod "$mode" "$temp" || ! mv -f -- "$temp" "$file"; then
+    rm -f -- "$temp"
+    return 1
+  fi
+  return 0
+}
+
 MERGE_UPDATE_CONFIG () {
   local user_config="$1" default_config="$2" requested_branch="${3:-}"
   local lock_file temp backup key user_keys mode
@@ -212,6 +225,16 @@ MERGE_UPDATE_CONFIG () {
       }
     fi
   fi
+
+  # BACKUP_LXC_MP used to trigger an implicit mount-point backup. It is now
+  # ignored by the runtime and removed from the staged, atomic config update;
+  # only BACKUP=true authorizes vzdump. The pre-merge backup below preserves
+  # the previous file for administrators who need to inspect legacy values.
+  CONFIG_MERGE_REMOVE_BACKUP_LXC_MP "$temp" || {
+    rm -f "$temp" "$user_keys" "$user_config.merge-source"
+    exec {lock_fd}>&-
+    return 1
+  }
 
   # VERSION is the configuration schema version, not a user preference.
   # Advance it to the validated target defaults after all missing assignments

@@ -31,7 +31,14 @@ FUNCTIONS="$WORK_DIR/production-functions.sh"
 extract_function MARK_PACKAGE_DATA_INVALIDATED "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function REQUIRE_PACKAGE_DATA_INVALIDATION "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function MARK_PACKAGE_DATA_MUTATION_COMPLETE "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function CLEAR_PACKAGE_MUTATION_RESERVATIONS "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function RECORD_UPDATE_RESULT "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_BEGIN "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_PROBE_OBSERVATION "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_ABORT_UPDATE "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_MUTATION_GUARD "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_MAY_RESTORE_STOPPED "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_range 'CAPTURE_POST_UPDATE_STATUS() {' 'CONTAINER_BACKUP () {' "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function UPDATE_CHECK "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_range 'CONTAINER_UPDATE_START () {' '# Container Update' "$ROOT_DIR/update.sh" "$FUNCTIONS"
@@ -84,6 +91,7 @@ CHECK_RC=${5:-0}
 VM_TRANSPORT=${6:-qga}
 API_ACTION=${7:-update}
 SINGLE_MODE=${8:-true}
+BACKUP_FAILURE_LIFECYCLE=${9:-false}
 LOCAL_FILES="$WORK_DIR/local"
 TEMP_STATE_DIR="$WORK_DIR/temp"
 CHECK_OUTPUT_FILE="$LOCAL_FILES/check-output"
@@ -107,6 +115,10 @@ UPDATE_FAILURE=false UPDATE_WARNING=false UPDATE_WARNING_REAL=false
 UPDATE_RESULT_RECORDED=false UPDATE_RESULT_TARGET=""
 UPDATE_POST_CHECK_PENDING_TARGET="" POST_UPDATE_STATUS_CAPTURE_RC=0
 SAFETY_FAILURE=false ERROR_CODE="" ERROR_MSG=""
+GUEST_LIFECYCLE_TARGET="" GUEST_LIFECYCLE_KIND="" GUEST_LIFECYCLE_ORIGINAL_STATE=""
+GUEST_LIFECYCLE_STARTED_BY_JOB=false GUEST_LIFECYCLE_BOOT_MARKER=""
+GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false GUEST_LIFECYCLE_ERROR=""
+GUEST_LIFECYCLE_ABORTED_TARGET=""
 SINGLE_UPDATE=$SINGLE_MODE ONLY=110 EXCLUDED=""
 [[ "$SINGLE_UPDATE" == true ]] || ONLY=""
 STOPPED_CONTAINER=true RUNNING_CONTAINER=true STOPPED_VM=true RUNNING_VM=true
@@ -164,11 +176,32 @@ guest_id_matches() { [[ " $1 " == *" $2 "* ]]; }
 ERROR() {
   UPDATE_FAILURE=true
   printf 'error code=%s message=%s\n' "$ERROR_CODE" "$ERROR_MSG" >> "$EVENTS"
-  [[ -n "${ID:-}" ]] && RECORD_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" || true
+  if [[ -n "${ID:-}" && "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" == "${ID:-}" ]]; then
+    RECORD_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" "" "" "" \
+      LIFECYCLE_UNSAFE_STATE "${GUEST_LIFECYCLE_ERROR:-lifecycle_unverified}" || true
+  elif [[ -n "${ID:-}" ]]; then
+    RECORD_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" || true
+  fi
   return 0
 }
+GUEST_LIFECYCLE_PROBE() {
+  local kind=$1 target=$2 state=${FIXTURE_LIFECYCLE_STATE:-ready}
+  if [[ "$state" == unsafe ]]; then
+    printf 'UU_GUEST_UNSAFE|systemd|shutdown.target-active\n'
+    return 41
+  fi
+  printf 'UU_GUEST_READY|systemd|%s\n' "${FIXTURE_BOOT_MARKER:-fixture-boot}"
+}
 UPDATE_GUEST_INTERNET_RETRY() { return 0; }
-CONTAINER_BACKUP() { printf 'lxc-backup-gate\n' >> "$EVENTS"; return 0; }
+CONTAINER_BACKUP() {
+  printf 'lxc-backup-gate\n' >> "$EVENTS"
+  if [[ "$BACKUP_FAILURE_LIFECYCLE" == true ]]; then
+    printf 'backup-failed\n' >> "$EVENTS"
+    FIXTURE_LIFECYCLE_STATE=unsafe
+    return "${BACKUP_FAILURE_RETURN:-0}"
+  fi
+  return 0
+}
 VM_BACKUP() { printf 'vm-backup-gate\n' >> "$EVENTS"; return 0; }
 SCRIPT_ONLY_ENABLED() { return 1; }
 EFFECTIVE_HEADLESS() { return 0; }
@@ -265,7 +298,13 @@ case "$TARGET_KIND" in
       # production UPDATE_CONTAINER body and outer reservation/finalization.
       :
     fi
-    CONTAINER_UPDATE_START
+    if [[ "$BACKUP_FAILURE_LIFECYCLE" == true ]]; then
+      set +e
+      CONTAINER_UPDATE_START
+      set -e
+    else
+      CONTAINER_UPDATE_START
+    fi
     ;;
   vm)
     if [[ "$LIFECYCLE" == stopped ]]; then
@@ -278,6 +317,36 @@ esac
 printf 'update-failure=%s\n' "$UPDATE_FAILURE" >> "$EVENTS"
 
 if [[ "$CHECK_RC" -eq 0 ]]; then
+  if [[ "$BACKUP_FAILURE_LIFECYCLE" == true ]]; then
+    [[ "$UPDATE_FAILURE" == true ]]
+    python3 - "$STATUS_MODEL_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    record = next(row for row in json.load(source)["targets"] if row["id"] == "110")
+assert record["package_mutation_in_progress"] is False
+assert record["package_data_invalidated"] is True
+PY
+    grep -Fq 'Critical guest lifecycle failure' "$WORK_DIR/harness-output"
+    grep -Fq 'Manual intervention is required to verify or restore the guest' "$WORK_DIR/harness-output"
+    ! grep -Eq '^(package-command|qga-command|qga-durable|extras|trim)' "$EVENTS"
+    python3 - "$STATUS_MODEL_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    record = next(row for row in json.load(source)["targets"] if row["id"] == "110")
+assert record["last_update"]["status"] == "failed"
+assert record["last_update"]["lifecycle_error"]["code"] == "LIFECYCLE_UNSAFE_STATE"
+message = record["last_update"]["lifecycle_error"]["message"]
+assert "original=running" in message, message
+assert "observed=unsafe:systemd:shutdown.target-active" in message, message
+assert record["error"] == record["last_update"]["lifecycle_error"]
+PY
+    notification=$(STATUS_MODEL_RENDER_NOTIFICATION "$STATUS_MODEL_FILE" update)
+    grep -Fq 'original=running;observed=unsafe:systemd:shutdown.target-active' <<< "$notification" || {
+      printf 'lifecycle failure was missing from update notification: %s\n' "$notification" >&2
+      exit 1
+    }
+    exit 0
+  fi
   [[ "$(grep -c '^check target=110 ' "$CHECK_LOG")" -eq 1 ]]
   grep -Fxq 'check target=110 kind=ccontainer mutation_active=false' "$CHECK_LOG" 2>/dev/null ||
     grep -Fxq 'check target=110 kind=cvm mutation_active=false' "$CHECK_LOG"
@@ -373,7 +442,8 @@ fi
 run_case() {
   local kind=$1 lifecycle=$2 welcome=$3 check_rc=${4:-0} fail_package=${5:-false}
   local transport=${6:-qga} api_action=${7:-update} single_mode=${8:-true}
-  local case_dir="$WORK_DIR/${kind}-${lifecycle}-${welcome}-${check_rc}-${fail_package}-${transport}-${api_action:-cli}-${single_mode}"
+  local backup_failure=${9:-false}
+  local case_dir="$WORK_DIR/${kind}-${lifecycle}-${welcome}-${check_rc}-${fail_package}-${transport}-${api_action:-cli}-${single_mode}-${backup_failure}"
   mkdir -p "$case_dir/local" "$case_dir/temp"
   cp "$WORK_DIR/check-updates.sh" "$case_dir/check-updates.sh"
   cp "$FUNCTIONS" "$case_dir/production-functions.sh"
@@ -383,8 +453,9 @@ run_case() {
   chmod 750 "$case_dir/harness.sh"
   set +e
     WELCOME_SCREEN="$welcome" FAIL_PACKAGE_COMMAND="$fail_package" \
+    BACKUP_FAILURE_RETURN="${BACKUP_FAILURE_RETURN:-0}" \
     bash "$case_dir/harness.sh" "$ROOT_DIR" "$case_dir" "$kind" "$lifecycle" "$check_rc" \
-      "$transport" "$api_action" "$single_mode" \
+      "$transport" "$api_action" "$single_mode" "$backup_failure" \
     >"$case_dir/harness-output" 2>&1
   rc=$?
   set -e
@@ -414,7 +485,10 @@ PY
     grep -Fxq 'check target=110 kind=ccontainer mutation_active=false' "$case_dir/check.log"
   fi
   if [[ "$welcome" == false ]]; then
-    ! grep -Fq 'Check Status for Welcome-Screen' "$case_dir/harness-output"
+    if grep -Fq 'Check Status for Welcome-Screen' "$case_dir/harness-output"; then
+      printf 'Welcome-Screen check ran while disabled\n' >&2
+      return 1
+    fi
   fi
 }
 
@@ -428,6 +502,8 @@ run_case lxc running false 0 false qga "" true
 run_case lxc running false 0 false qga update false
 run_case lxc running true 17 false
 run_case lxc running true 0 true
+BACKUP_FAILURE_RETURN=0 run_case lxc running true 0 false qga update true true
+BACKUP_FAILURE_RETURN=1 run_case lxc running true 0 false qga update true true
 
 # A reservation-completion failure must not trigger the post-check. This is a
 # local safety fixture around the production finalizer; it never touches a

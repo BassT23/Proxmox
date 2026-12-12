@@ -125,16 +125,13 @@ EXCLUDE=""
 SNAPSHOT="true"
 KEEP_SNAPSHOTS="3"
 BACKUP="false"
-# On some setups, snapshot is not possible if mount points are used
-# If you want to make a backup instead of a snapshot, set this to true
-BACKUP_LXC_MP="true"
 # Backup Mode
 # Choose the mode for the backup: "stop", "suspend", or "snapshot".
-# "stop" = Stops the VM/CT (Highest consistency, causes downtime). NOT compatible with HA.
-# "suspend" = Suspends the VM/CT (Good consistency, minimal downtime). Compatible with HA.
-# "snapshot" = Live backup (Lowest consistency, no downtime). Requires supported storage (e.g., LVM-Thin, ZFS, Ceph).
-# Default: stop
-BACKUP_MODE="stop"
+# "stop" = Stops a running guest during backup and causes downtime; consider HA behavior.
+# "suspend" = May temporarily suspend the guest during backup.
+# "snapshot" = Minimizes downtime, but short guest interruptions may occur and behavior depends on guest/storage.
+# Default: snapshot
+BACKUP_MODE="snapshot"
 # Proxmox storage ID for full VM/LXC backups.
 # Find valid backup storages with: pvesm status -content backup
 # Example: BACKUP_STORAGE="pbs"

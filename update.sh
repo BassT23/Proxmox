@@ -79,8 +79,36 @@ else
   RUN_LOCAL_COMMAND() { "$@"; }
   RUN_PCT_COMMAND() { local target_id="$1"; shift; pct exec "$target_id" -- "$@"; }
   RUN_SSH_COMMAND() { local host="$1" port="$2" user="$3"; shift 3; ssh -q -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$user@$host" "$@"; }
-  RUN_PROXMOX_COMMAND() { if [[ "${DEBUG:-false}" == true ]]; then "$@"; else "$@" >/dev/null 2>&1; fi; }
-  RUN_PROXMOX_CAPTURE() { local rc; PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1); rc=$?; [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]] && printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"; return "$rc"; }
+  PROXMOX_TASK_RUNTIME_UNAVAILABLE_FOR() {
+    local arg
+    case "${1:-}:${2:-}" in
+      pct:snapshot|pct:delsnapshot|pct:start|pct:shutdown|pct:stop|pct:reboot|pct:push|pct:fstrim|qm:snapshot|qm:delsnapshot|qm:start|qm:shutdown|qm:stop|qm:reboot|qm:suspend|qm:resume|vzdump:*) return 0 ;;
+      ssh:*) return 0 ;;
+    esac
+    for arg in "$@"; do
+      [[ "$arg" =~ ^(pct|qm)[[:space:]]+(snapshot|delsnapshot|start|shutdown|stop|reboot|suspend|resume|push|fstrim)[[:space:]]+[0-9]{1,9}([[:space:]]|$) ]] && return 0
+      [[ "$arg" =~ ^vzdump[[:space:]]+[0-9]{1,9}([[:space:]]|$) ]] && return 0
+    done
+    return 1
+  }
+  RUN_PROXMOX_COMMAND() {
+    if PROXMOX_TASK_RUNTIME_UNAVAILABLE_FOR "$@"; then
+      printf 'Proxmox task synchronization helper is unavailable; refusing an unverified task.\n' >&2
+      return 78
+    fi
+    if [[ "${DEBUG:-false}" == true ]]; then "$@"; else "$@" >/dev/null 2>&1; fi
+  }
+  RUN_PROXMOX_CAPTURE() {
+    local rc
+    if PROXMOX_TASK_RUNTIME_UNAVAILABLE_FOR "$@"; then
+      PROXMOX_CAPTURE_OUTPUT='Proxmox task synchronization helper is unavailable; refusing an unverified task.'
+      printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT" >&2
+      return 78
+    fi
+    PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1); rc=$?
+    [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]] && printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"
+    return "$rc"
+  }
 fi
 
 # Older installations may not have target-runtime.sh yet.  Keep the shared
@@ -104,6 +132,10 @@ fi
 # fds; headless runs capture and replay combined output for the job log.
 RUN_UPDATE_COMMAND() {
   local rc
+  if declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 &&
+    ! GUEST_LIFECYCLE_MUTATION_GUARD; then
+    return 41
+  fi
   UPDATE_STEP_OUTPUT=""
   if EFFECTIVE_HEADLESS; then
     UPDATE_STEP_OUTPUT=$("$@" 2>&1)
@@ -527,13 +559,273 @@ REFRESH_GUEST_PACKAGE_BASELINE() {
 RESTORE_STOPPED_LXC() {
   local target="$1"
   RUN_PROXMOX_COMMAND pct shutdown "$target" || return 1
-  [[ "$(timeout 10 pct status "$target" 2>/dev/null)" == "status: stopped" ]]
+  [[ "$(timeout 10 pct status "$target" 2>/dev/null)" == "status: stopped" ]] || return 1
+  PROXMOX_TASK_GUARD_RECONCILE lxc "$target" \
+    "${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-}}" \
+    "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" stopped
 }
 
 RESTORE_STOPPED_VM() {
   local target="$1"
   RUN_PROXMOX_COMMAND qm shutdown "$target" || return 1
-  [[ "$(timeout 10 qm status "$target" 2>/dev/null)" == "status: stopped" ]]
+  [[ "$(timeout 10 qm status "$target" 2>/dev/null)" == "status: stopped" ]] || return 1
+  PROXMOX_TASK_GUARD_RECONCILE vm "$target" \
+    "${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-}}" \
+    "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" stopped
+}
+
+GUEST_LIFECYCLE_TARGET=""
+GUEST_LIFECYCLE_KIND=""
+GUEST_LIFECYCLE_ORIGINAL_STATE=""
+GUEST_LIFECYCLE_STARTED_BY_JOB=false
+GUEST_LIFECYCLE_BOOT_MARKER=""
+GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
+GUEST_LIFECYCLE_ERROR=""
+GUEST_LIFECYCLE_ABORTED_TARGET=""
+
+GUEST_LIFECYCLE_VM_SSH_COMMAND() {
+  local target="$1" command_text="$2" ssh_state=3 quoted_command windows_command="${3:-false}"
+  local profile="$LOCAL_FILES/VMs/$target"
+  IP=""; USER=root; SSH_VM_PORT=22
+  if [[ -f "$profile" ]]; then
+    IP=$(awk -F'"' '/^IP=/ {print $2; exit}' "$profile")
+    USER=$(awk -F'"' '/^USER=/ {print $2; exit}' "$profile")
+    USER="${USER:-root}"
+    SSH_VM_PORT=$(awk -F'"' '/^SSH_VM_PORT=/ {print $2; exit}' "$profile")
+    SSH_VM_PORT="${SSH_VM_PORT:-22}"
+  fi
+  if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
+    if INTERNAL_SSH_TARGET_STATE vm "$target"; then ssh_state=0; else ssh_state=$?; fi
+    case "$ssh_state" in 0|3) ;; 1) return 3 ;; *) return 2 ;; esac
+  fi
+  if [[ "$ssh_state" == 0 ]]; then
+    INTERNAL_SSH_RESOLVE_VM "$target" "${IP:-}" "${USER:-root}" "${SSH_VM_PORT:-22}" || return 2
+    [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 3
+    IP="${INTERNAL_SSH_HOST:-${IP:-}}"
+    USER="${INTERNAL_SSH_USER:-${USER:-root}}"
+    SSH_VM_PORT="${INTERNAL_SSH_PORT:-${SSH_VM_PORT:-22}}"
+    INTERNAL_SSH_USE_IDENTITY
+  elif [[ -n "$IP" ]]; then
+    if declare -F INTERNAL_SSH_RESOLVE_VM >/dev/null 2>&1; then
+      INTERNAL_SSH_RESOLVE_VM "$target" "$IP" "$USER" "$SSH_VM_PORT" || return 2
+      [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 3
+      IP="${INTERNAL_SSH_HOST:-$IP}"
+      USER="${INTERNAL_SSH_USER:-$USER}"
+      SSH_VM_PORT="${INTERNAL_SSH_PORT:-$SSH_VM_PORT}"
+      INTERNAL_SSH_USE_IDENTITY
+    fi
+  else
+    return 3
+  fi
+  # POSIX single-quote escaping works with the remote login shell and does not
+  # rely on Bash-only $'...' quoting for the multiline probe script.
+  if [[ "$windows_command" == true ]]; then
+    RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" \
+      "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $command_text"
+  else
+    printf -v quoted_command "'${command_text//\'/\'\\\'\'}'"
+    RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "sh -c $quoted_command"
+  fi
+}
+
+GUEST_LIFECYCLE_PROBE() {
+  local kind="$1" target="$2" status="" output="" rc=0 script qga_rc=1 is_windows=false powershell_probe encoded
+  script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || return 44
+  case "$kind" in
+    lxc)
+      status=$(timeout 10 pct status "$target" 2>/dev/null) || return 44
+      [[ "$status" == "status: running" ]] || { printf 'UU_GUEST_UNSAFE|proxmox|%s\n' "${status:-status-unavailable}"; return 41; }
+      output=$(timeout 15 pct exec "$target" -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c "$script" 2>&1) || rc=$?
+      ;;
+    vm)
+      status=$(timeout 10 qm status "$target" 2>/dev/null) || return 44
+      [[ "$status" == "status: running" ]] || { printf 'UU_GUEST_UNSAFE|proxmox|%s\n' "${status:-status-unavailable}"; return 41; }
+      if VM_IS_WINDOWS "$target"; then
+        is_windows=true
+        powershell_probe='$ErrorActionPreference="Stop"; $os=Get-CimInstance Win32_OperatingSystem; if (-not $os) { exit 44 }; $boot=$os.LastBootUpTime.ToUniversalTime().Ticks; try { $event=Get-WinEvent -FilterHashtable @{LogName="System"; Id=1074; StartTime=$os.LastBootUpTime} -MaxEvents 1 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound") { $event=$null } else { exit 44 } }; if ($event) { Write-Output "UU_GUEST_UNSAFE|windows|shutdown-requested"; exit 41 }; Write-Output "UU_GUEST_READY|windows|$boot"'
+        encoded=$(printf '%s' "$powershell_probe" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())') || return 44
+      fi
+      timeout 5 qm agent "$target" ping >/dev/null 2>&1 && qga_rc=0
+      if [[ "$qga_rc" -eq 0 ]]; then
+        if [[ "$is_windows" == true ]]; then
+          QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- powershell.exe -NoLogo -NoProfile \
+            -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded"
+        else
+          QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- sh -c "$script"
+        fi
+        if [[ "$QEMU_EXEC_TRANSPORT_RC" == 0 ]]; then
+          output="$QEMU_EXEC_STDOUT${QEMU_EXEC_STDERR:+$'\n'$QEMU_EXEC_STDERR}"
+          rc="${QEMU_EXEC_EXITCODE:-1}"
+        else
+          output="$QEMU_EXEC_OUTPUT"; rc="$QEMU_EXEC_TRANSPORT_RC"
+        fi
+      elif [[ "$is_windows" == true ]]; then
+        output=$(GUEST_LIFECYCLE_VM_SSH_COMMAND "$target" "$encoded" true) || rc=$?
+      else
+        output=$(GUEST_LIFECYCLE_VM_SSH_COMMAND "$target" "$script") || rc=$?
+      fi
+      ;;
+    *) return 2 ;;
+  esac
+  [[ -n "$output" ]] && printf '%s\n' "$output"
+  if [[ "$rc" -ne 0 ]]; then
+    [[ "$rc" == 41 ]] && return 41
+    return 44
+  fi
+  grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
+  return 0
+}
+
+GUEST_LIFECYCLE_BEGIN() {
+  local kind="$1" target="$2" original_state="${3:-running}" started_by_job="${4:-false}" probe rc attempts=1 max_attempts=1
+  GUEST_LIFECYCLE_TARGET="$target"
+  GUEST_LIFECYCLE_KIND="$kind"
+  GUEST_LIFECYCLE_ORIGINAL_STATE="$original_state"
+  GUEST_LIFECYCLE_STARTED_BY_JOB="$started_by_job"
+  GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
+  GUEST_LIFECYCLE_BOOT_MARKER=""
+  GUEST_LIFECYCLE_ERROR=""
+  GUEST_LIFECYCLE_ABORTED_TARGET=""
+  if [[ "$started_by_job" == true ]]; then
+    max_attempts=90
+  fi
+  while (( attempts <= max_attempts )); do
+    if probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target"); then
+      break
+    else
+      rc=$?
+      if [[ "$rc" == 41 || "$attempts" -eq "$max_attempts" ]]; then
+        local observation
+        observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
+        GUEST_LIFECYCLE_ERROR="initial_probe_failed:$rc;original=$original_state;observed=$observation"
+        return "$rc"
+      fi
+      sleep 2
+      attempts=$((attempts + 1))
+    fi
+  done
+  GUEST_LIFECYCLE_BOOT_MARKER="${probe##*|}"
+  [[ -n "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]] || { GUEST_LIFECYCLE_ERROR=boot_marker_missing; return 44; }
+  return 0
+}
+
+GUEST_LIFECYCLE_PROBE_OBSERVATION() {
+  local probe_output="${1:-}" observation
+  observation=$(printf '%s\n' "$probe_output" | awk -F'|' '
+    /^UU_GUEST_(UNSAFE|UNKNOWN)\|[[:alnum:]_.-]+\|/ {
+      class=$1
+      sub(/^UU_GUEST_/, "", class)
+      reason=$3
+      gsub(/[^[:alnum:]_.:-]/, "_", reason)
+      print tolower(class ":" $2 ":" reason)
+      exit
+    }
+  ')
+  printf '%s' "${observation:-unverified}"
+}
+
+GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
+  local kind="$1" target="$2" stage="${3:-update}" probe rc marker observation
+  if declare -F PROXMOX_TASK_TARGET_UNVERIFIED >/dev/null 2>&1 &&
+    PROXMOX_TASK_TARGET_UNVERIFIED "$kind" "$target"; then
+    GUEST_LIFECYCLE_ERROR="${stage}_proxmox_task_unverified:${PROXMOX_TASK_UNVERIFIED_TARGETS[$kind:$target]}"
+    printf '❌ Proxmox task completion is unverified for %s %s; refusing further guest operations.\n' \
+      "${kind^^}" "$target" >&2
+    return 44
+  fi
+  probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target") || {
+    rc=$?
+    observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
+    GUEST_LIFECYCLE_ERROR="${stage}_probe_failed:$rc;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=$observation"
+    printf '❌ Guest operational state could not be verified for %s %s (%s).\n' "${kind^^}" "$target" "$GUEST_LIFECYCLE_ERROR" >&2
+    return "$rc"
+  }
+  marker="${probe##*|}"
+  if [[ "$marker" != "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]]; then
+    if [[ "${GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART:-false}" == true &&
+      "${BACKUP:-false}" == true && "${BACKUP_MODE:-snapshot}" == stop ]]; then
+      # Proxmox stop-mode backups explicitly shut down and restart a running
+      # guest. Adopt the verified post-backup boot identity only after the
+      # guest has returned to an operational state.
+      GUEST_LIFECYCLE_BOOT_MARKER="$marker"
+      GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
+    else
+      GUEST_LIFECYCLE_ERROR="${stage}_boot_identity_changed;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=ready_with_new_boot_identity"
+      printf '❌ Guest lifecycle changed during %s for %s %s; refusing package mutation.\n' \
+        "$stage" "${kind^^}" "$target" >&2
+      return 41
+    fi
+  else
+    GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
+  fi
+  if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
+    if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" \
+      "${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-}}" \
+      "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" "$marker"; then
+      GUEST_LIFECYCLE_ERROR="${stage}_proxmox_task_reconciliation_unverified"
+      printf '❌ A previous Proxmox task for %s %s is not fully reconciled; refusing further guest operations.\n' \
+        "${kind^^}" "$target" >&2
+      return 44
+    fi
+  fi
+  return 0
+}
+
+GUEST_LIFECYCLE_ABORT_UPDATE() {
+  local kind="$1" target="$2" detail="${3:-lifecycle_unverified}"
+  local display_kind="$kind"
+  [[ "$kind" == lxc ]] && display_kind=LXC
+  [[ "$kind" == vm ]] && display_kind=VM
+  UPDATE_FAILURE=true
+  SAFETY_FAILURE=true
+  GUEST_LIFECYCLE_ABORTED_TARGET="$target"
+  ERROR_CODE=1
+  ID="$target"
+  NAME="${display_kind} $target"
+  ERROR_MSG="Critical guest lifecycle failure: $detail. No further guest mutation was allowed. Manual intervention is required to verify or restore the guest."
+  printf '🛑 Update aborted for safety reasons: %s\n' "$ERROR_MSG" >&2
+  RECORD_UPDATE_RESULT "$target" failed 1 "" "" "" LIFECYCLE_UNSAFE_STATE "$GUEST_LIFECYCLE_ERROR" || true
+  ERROR
+  return 1
+}
+
+GUEST_LIFECYCLE_MUTATION_GUARD() {
+  local kind target
+  if [[ "${CCONTAINER:-false}" == true && "${CONTAINER:-}" =~ ^[0-9]+$ ]]; then
+    kind=lxc; target="$CONTAINER"
+  elif [[ "${CVM:-false}" == true && "${VM:-}" =~ ^[0-9]+$ ]]; then
+    kind=vm; target="$VM"
+  else
+    return 0
+  fi
+  [[ "${GUEST_LIFECYCLE_KIND:-}" == "$kind" && "${GUEST_LIFECYCLE_TARGET:-}" == "$target" &&
+    -n "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]] || {
+      GUEST_LIFECYCLE_ERROR=operation_context_missing
+      printf '🛑 Guest lifecycle context is missing for %s %s; refusing mutation.\n' "${kind^^}" "$target" >&2
+      GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR"
+      return 1
+    }
+  GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$kind" "$target" before_mutation || {
+    GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR"
+    return 1
+  }
+  return 0
+}
+
+GUEST_LIFECYCLE_MAY_RESTORE_STOPPED() {
+  local kind="$1" target="$2" probe rc marker
+  [[ "${GUEST_LIFECYCLE_KIND:-}" == "$kind" && "${GUEST_LIFECYCLE_TARGET:-}" == "$target" &&
+    "${GUEST_LIFECYCLE_ORIGINAL_STATE:-}" == stopped && "${GUEST_LIFECYCLE_STARTED_BY_JOB:-false}" == true ]] || {
+      GUEST_LIFECYCLE_ERROR=restore_not_owned_by_job
+      return 1
+    }
+  probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target") || { rc=$?; GUEST_LIFECYCLE_ERROR="restore_probe_failed:$rc"; return 1; }
+  marker="${probe##*|}"
+  [[ "$marker" == "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]] || {
+    GUEST_LIFECYCLE_ERROR=restore_boot_identity_changed
+    return 1
+  }
+  return 0
 }
 
 # All update result writes go through this wrapper.  It keeps the old
@@ -633,6 +925,23 @@ PROXMOX_USER_DIAGNOSTIC() {
   fi | tr '\r\n' ' ' | cut -c1-300
 }
 
+LXC_BACKUP_EXCLUDED_MOUNTPOINT_NOTICE() {
+  local target="$1"
+  # Proxmox excludes bind/device mount points, and volume mount points unless
+  # their config explicitly sets backup=1. Never copy those paths ourselves.
+  if pct config "$target" 2>/dev/null | awk -F': ' '
+    /^mp[0-9]+:[[:space:]]*/ {
+      specification=$2
+      source=specification
+      sub(/,.*/, "", source)
+      if (source ~ /^\// || ("," specification ",") !~ /,backup=1,/) excluded=1
+    }
+    END { exit excluded ? 0 : 1 }
+  '; then
+    printf 'ℹ Proxmox will exclude one or more LXC mount points from this backup; bind/device mounts are not copied separately.\n'
+  fi
+}
+
 CLEAN_OLD_SNAPSHOTS() {
   local kind="$1" target="$2" keep="$3" command listing listing_rc list snapshot delete_rc detail
   local cleanup_failed=false
@@ -653,11 +962,18 @@ CLEAN_OLD_SNAPSHOTS() {
           "SNAPSHOT_DELETE_FAILED target=$kind:$target snapshot=Update$snapshot exit_code=$delete_rc"
         printf '⚠ Could not delete old snapshot Update%s for %s %s (exit code %s).\n' \
           "$snapshot" "${kind^^}" "$target" "$delete_rc" >&2
+        if declare -F PROXMOX_TASK_TARGET_UNVERIFIED >/dev/null 2>&1 &&
+          PROXMOX_TASK_TARGET_UNVERIFIED "$kind" "$target"; then
+          printf 'Proxmox task completion is unverified; no further snapshot cleanup will be attempted for %s %s.\n' \
+            "${kind^^}" "$target" >&2
+          return 1
+        fi
         cleanup_failed=true
       fi
     done
     if [[ "$cleanup_failed" == true ]]; then
       echo -e "⚠${OR:-} Old snapshot cleanup completed with errors${CL:-}"
+      OPTIONAL_PROTECTION_FAILURE "$target" "$kind" snapshot_cleanup_failed || return 1
     else
       echo -e "✅${GN:-} Done${CL:-}"
     fi
@@ -672,26 +988,152 @@ CLEAN_OLD_SNAPSHOTS() {
   return 0
 }
 
+GUEST_PROTECTION_TARGET_GUARD() {
+  local kind="$1" target="$2" expected_kind=container owner_node local_node
+  [[ "$target" =~ ^[0-9]{1,9}$ && ( "$kind" == lxc || "$kind" == vm ) ]] || return 46
+  declare -F cluster_target_resolve >/dev/null 2>&1 || return 46
+  cluster_target_resolve "$target" || return 46
+  [[ "$kind" != vm ]] || expected_kind=vm
+  [[ "$CLUSTER_TARGET_KIND" == "$expected_kind" && -n "$CLUSTER_TARGET_NODE" ]] || return 46
+  if [[ -n "${UU_API_EXPECTED_TARGET_NODE:-}" &&
+    "${UU_API_EXPECTED_TARGET_NODE,,}" != "${CLUSTER_TARGET_NODE,,}" ]]; then
+    return 46
+  fi
+  owner_node="$CLUSTER_TARGET_NODE"
+  local_node=$(cluster_target_local_node 2>/dev/null) || return 46
+  [[ -n "$local_node" && "${owner_node,,}" == "${local_node,,}" ]] || return 46
+  [[ "${GUEST_LIFECYCLE_TARGET:-}" == "$target" &&
+    "${GUEST_LIFECYCLE_KIND:-}" == "$kind" ]] || return 46
+  GUEST_LIFECYCLE_MUTATION_GUARD || return 41
+}
+
+RUN_AUTHORIZED_VZDUMP() {
+  local kind="$1" target="$2" storage="$3" mode="$4" expected_kind guest_status owner_node local_node
+  local -a vzdump_args=()
+  # Final authorization guard: every actual vzdump call must pass this
+  # identity/authorization check, irrespective of how its caller was reached.
+  [[ "${BACKUP:-false}" == true ]] || {
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=backup_not_authorized"
+    return 64
+  }
+  [[ "$target" =~ ^[0-9]{1,9}$ && ( "$kind" == lxc || "$kind" == vm ) ]] || return 46
+  case "$mode" in snapshot|suspend|stop) ;; *) return 64 ;; esac
+  declare -F cluster_target_resolve >/dev/null 2>&1 || return 46
+  cluster_target_resolve "$target" || return 46
+  expected_kind=container
+  [[ "$kind" != vm ]] || expected_kind=vm
+  [[ "$CLUSTER_TARGET_KIND" == "$expected_kind" && -n "$CLUSTER_TARGET_NODE" ]] || return 46
+  if [[ -n "${UU_API_EXPECTED_TARGET_NODE:-}" &&
+    "${UU_API_EXPECTED_TARGET_NODE,,}" != "${CLUSTER_TARGET_NODE,,}" ]]; then
+    return 46
+  fi
+  owner_node="$CLUSTER_TARGET_NODE"
+  local_node=$(cluster_target_local_node 2>/dev/null) || return 46
+  [[ -n "$local_node" && "${owner_node,,}" == "${local_node,,}" ]] || return 46
+  case "$kind" in
+    lxc) guest_status=$(timeout 10 pct status "$target" 2>/dev/null) || return 1 ;;
+    vm) guest_status=$(timeout 10 qm status "$target" 2>/dev/null) || return 1 ;;
+  esac
+  [[ "$guest_status" == "status: running" ]] || return 1
+  declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 || return 46
+  [[ "${GUEST_LIFECYCLE_TARGET:-}" == "$target" && "${GUEST_LIFECYCLE_KIND:-}" == "$kind" ]] || return 46
+  GUEST_LIFECYCLE_MUTATION_GUARD || return 41
+  # A stop-mode vzdump may stop and restart the guest even when the backup
+  # ultimately reports failure. Record ownership before invoking it so the
+  # post-action probe can distinguish that authorized lifecycle transition
+  # from an unrelated external reboot. Readiness is still required afterward.
+  if [[ "$mode" == stop && "${GUEST_LIFECYCLE_ORIGINAL_STATE:-}" == running ]]; then
+    GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=true
+  fi
+  vzdump_args=(vzdump "$target" --mode "$mode")
+  [[ "$kind" != lxc ]] || vzdump_args+=(--notes-template "{{guestname}} - Ultimate-Updater")
+  vzdump_args+=(--storage "$storage" --compress zstd)
+  RUN_PROXMOX_COMMAND "${vzdump_args[@]}"
+}
+
 RUN_CONFIGURED_GUEST_BACKUP() {
   local kind="$1" target="$2" storage mode backup_rc display_kind="$1"
   case "$kind" in lxc) display_kind=LXC ;; vm) display_kind=VM ;; esac
+  # BACKUP is the sole authorization for every vzdump invocation. Keep this
+  # guard immediately adjacent to the command so legacy settings or future
+  # callers cannot silently turn another protection option into a backup.
+  if [[ "${BACKUP:-false}" != true ]]; then
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=backup_not_authorized"
+    printf 'Backup was not started for %s %s because Create backups is disabled.\n' "$display_kind" "$target" >&2
+    return 64
+  fi
+  if [[ ! "$target" =~ ^[0-9]{1,9}$ || ( "$kind" != lxc && "$kind" != vm ) ]]; then
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=invalid_target"
+    printf 'Backup was not started: guest identity is invalid.\n' >&2
+    return 46
+  fi
+  mode=${BACKUP_MODE:-snapshot}
+  case "$mode" in snapshot|suspend|stop) ;; *)
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=invalid_backup_mode"
+    printf 'Backup was not started for %s %s: unsupported backup mode.\n' "$display_kind" "$target" >&2
+    return 64
+    ;;
+  esac
+  if ! declare -F cluster_target_resolve >/dev/null 2>&1 ||
+    ! cluster_target_resolve "$target" ||
+    { [[ "$kind" == lxc && "$CLUSTER_TARGET_KIND" != container ]] ||
+      [[ "$kind" == vm && "$CLUSTER_TARGET_KIND" != vm ]]; }; then
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=identity_unverified"
+    printf 'Backup was not started for %s %s: canonical guest identity could not be verified.\n' \
+      "$display_kind" "$target" >&2
+    return 46
+  fi
+  if [[ -n "${UU_API_EXPECTED_TARGET_NODE:-}" &&
+    "${UU_API_EXPECTED_TARGET_NODE,,}" != "${CLUSTER_TARGET_NODE,,}" ]]; then
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=node_identity_mismatch"
+    printf 'Backup was not started for %s %s: the canonical node identity changed.\n' "$display_kind" "$target" >&2
+    return 46
+  fi
+  local owner_node="$CLUSTER_TARGET_NODE" local_node=""
+  local_node=$(cluster_target_local_node 2>/dev/null) || {
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=local_node_unresolved"
+    printf 'Backup was not started for %s %s: the executing Proxmox node could not be verified.\n' \
+      "$display_kind" "$target" >&2
+    return 46
+  }
+  if [[ "${owner_node,,}" != "${local_node,,}" ]]; then
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=wrong_owner_node"
+    printf 'Backup was not started for %s %s: this is not the guest owner node.\n' "$display_kind" "$target" >&2
+    return 46
+  fi
+  local guest_status
+  case "$kind" in
+    lxc) guest_status=$(timeout 10 pct status "$target" 2>/dev/null) || guest_status="" ;;
+    vm) guest_status=$(timeout 10 qm status "$target" 2>/dev/null) || guest_status="" ;;
+  esac
+  if [[ "$guest_status" != "status: running" ]]; then
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=guest_not_running"
+    printf 'Backup was not started for %s %s: the guest is not confirmed running.\n' "$display_kind" "$target" >&2
+    return 1
+  fi
   if ! storage=$(GET_BACKUP_STORAGE); then
     OPTIONAL_PROTECTION_FAILURE "$target" "$kind" backup_storage_unavailable || return 1
     return 0
   fi
-  mode=${BACKUP_MODE:-stop}
-  echo -e "💾${OR:-} Creating configured backup for $display_kind $target${CL:-}"
+  if [[ "$mode" == stop ]]; then
+    echo -e "💾${OR:-} Creating backup for $display_kind $target (stop mode)${CL:-}"
+    echo -e "⚠${OR:-} Guest will be temporarily shut down${CL:-}"
+  elif [[ "$mode" == suspend ]]; then
+    echo -e "💾${OR:-} Creating backup for $display_kind $target (suspend mode)${CL:-}"
+    echo -e "⚠${OR:-} Guest may be temporarily suspended${CL:-}"
+  else
+    echo -e "💾${OR:-} Creating backup for $display_kind $target (snapshot mode)${CL:-}"
+    echo -e "ℹ${OR:-} Backup downtime depends on guest type and Proxmox storage behavior${CL:-}"
+  fi
   if [[ "$kind" == lxc ]]; then
-    if RUN_PROXMOX_COMMAND vzdump "$target" --mode "$mode" \
-      --notes-template "{{guestname}} - Ultimate-Updater" --storage "$storage" --compress zstd; then
+    if RUN_AUTHORIZED_VZDUMP "$kind" "$target" "$storage" "$mode"; then
       echo -e "✅${GN:-} Backup created for LXC $target.${CL:-}"
       return 0
     else
       backup_rc=$?
     fi
   else
-    if RUN_PROXMOX_COMMAND vzdump "$target" --mode "$mode" \
-      --storage "$storage" --compress zstd; then
+    if RUN_AUTHORIZED_VZDUMP "$kind" "$target" "$storage" "$mode"; then
       echo -e "✅${GN:-} Backup created for VM $target.${CL:-}"
       return 0
     else
@@ -905,6 +1347,15 @@ MARK_PACKAGE_DATA_MUTATION_COMPLETE() {
     target_node="${UU_API_EXPECTED_TARGET_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}}"
   fi
   local key="$target_id|$target_type|$target_node"
+  if declare -F PROXMOX_TASK_TARGET_UNVERIFIED >/dev/null 2>&1 &&
+    [[ "$target_type" == lxc || "$target_type" == vm ]] &&
+    PROXMOX_TASK_TARGET_UNVERIFIED "$target_type" "$target_id"; then
+    UPDATE_FAILURE=true
+    SAFETY_FAILURE=true
+    printf 'Package mutation reservation retained for %s %s: Proxmox task completion is unverified (%s).\n' \
+      "${target_type^^}" "$target_id" "${PROXMOX_TASK_UNVERIFIED_TARGETS[$target_type:$target_id]}" >&2
+    return 1
+  fi
   declare -p PACKAGE_MUTATION_OPERATIONS >/dev/null 2>&1 || declare -gA PACKAGE_MUTATION_OPERATIONS=()
   if [[ -z "$operation_id" && -n "${PACKAGE_MUTATION_OPERATIONS[$key]+set}" ]]; then
     operation_id="${PACKAGE_MUTATION_OPERATIONS[$key]}"
@@ -1080,6 +1531,9 @@ DPKG_REPAIR_RUN_QGA() {
 DPKG_REPAIR_PREPARE() {
   local key="$1" label="$2" runner="$3" audit_output audit_rc
   shift 3
+  if [[ "$key" == lxc:* || "$key" == vm:* ]]; then
+    GUEST_LIFECYCLE_MUTATION_GUARD || return 41
+  fi
   DPKG_REPAIR_ERROR=""
   [[ "${APT_AUTO_REPAIR_DPKG:-false}" == true ]] || return 0
   [[ -n "${DPKG_REPAIR_CHECKED[$key]+set}" ]] && return 0
@@ -1808,11 +2262,11 @@ READ_CONFIG () {
   KEEP_SNAPSHOT="${KEEP_SNAPSHOT:-$(awk -F'"' '/^KEEP_SNAPSHOT=/ {print $2}' "$CONFIG_FILE")}"
   KEEP_SNAPSHOT="${KEEP_SNAPSHOT:-3}"
   BACKUP=$(awk -F'"' '/^BACKUP=/ {print $2}' "$CONFIG_FILE")
-  BACKUP_LXC_MP=$(awk -F'"' '/^BACKUP_LXC_MP=/ {print $2}' "$CONFIG_FILE")
   BACKUP_MODE=$(awk -F'"' '/^BACKUP_MODE=/ {print $2}' "$CONFIG_FILE")
   BACKUP_STORAGE=$(awk -F'"' '/^BACKUP_STORAGE=/ {print $2}' "$CONFIG_FILE")
-  BACKUP_LXC_MP="${BACKUP_LXC_MP:-true}"
-  BACKUP_MODE="${BACKUP_MODE:-stop}"
+  # Old BACKUP_LXC_MP values are intentionally ignored. Only BACKUP=true
+  # authorizes a vzdump operation.
+  BACKUP_MODE="${BACKUP_MODE:-snapshot}"
   BACKUP_STORAGE="${BACKUP_STORAGE-}"
   LXC_START_DELAY=$(awk -F'"' '/^LXC_START_DELAY=/ {print $2}' "$CONFIG_FILE")
   LXC_START_DELAY="${LXC_START_DELAY:-5}"
@@ -2106,15 +2560,35 @@ CONTAINER_BACKUP () {
   local backup_requested="$BACKUP" snapshot_state=not_requested
 
   if [[ "$snapshot_requested" == true ]]; then
+    if GUEST_PROTECTION_TARGET_GUARD lxc "$CONTAINER"; then
+      :
+    else
+      snapshot_rc=$?
+      GUEST_LIFECYCLE_ERROR="pre_snapshot_guard_failed:$snapshot_rc"
+      GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR"
+      return 41
+    fi
     if RUN_PROXMOX_CAPTURE pct snapshot "$CONTAINER" "Update_$(date '+%Y%m%d_%H%M%S')"; then
+      if ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL lxc "$CONTAINER" after_snapshot; then
+        GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR"
+        return 41
+      fi
       snapshot_state=created
       echo -e "✅${GN:-} Snapshot created${CL:-}"
       echo -e "ℹ ${GN:-} Delete old snapshots${CL:-}"
-      CLEAN_OLD_SNAPSHOTS lxc "$CONTAINER" "$KEEP_SNAPSHOT"
+      CLEAN_OLD_SNAPSHOTS lxc "$CONTAINER" "$KEEP_SNAPSHOT" || return $?
     else
       snapshot_rc=$?
       snapshot_output="${PROXMOX_CAPTURE_OUTPUT:-}"
       snapshot_detail=$(PROXMOX_USER_DIAGNOSTIC "$snapshot_output")
+      if declare -F PROXMOX_TASK_TARGET_UNVERIFIED >/dev/null 2>&1 &&
+        PROXMOX_TASK_TARGET_UNVERIFIED lxc "$CONTAINER"; then
+        GUEST_LIFECYCLE_ERROR="snapshot_task_completion_unverified:${PROXMOX_TASK_UNVERIFIED_TARGETS[lxc:$CONTAINER]}"
+        GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR"
+        return 41
+      fi
+      [[ -n "$snapshot_detail" || -z "${PROXMOX_TASK_LAST_DIAGNOSTIC:-}" ]] ||
+        snapshot_detail="$PROXMOX_TASK_LAST_DIAGNOSTIC"
       if SNAPSHOT_OUTPUT_IS_UNSUPPORTED "$snapshot_output"; then
         snapshot_state=unsupported
         LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
@@ -2129,22 +2603,6 @@ CONTAINER_BACKUP () {
         MARK_OPTIONAL_PROTECTION_WARNING "$CONTAINER" || return 1
       fi
 
-      if [[ "$backup_requested" != true && "$BACKUP_LXC_MP" == true ]]; then
-        local config_output config_rc
-        if config_output=$(pct config "$CONTAINER" 2>&1); then
-          if grep -q '^mp' <<< "$config_output"; then
-            backup_requested=true
-          fi
-        else
-          config_rc=$?
-          LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
-            "LXC_MOUNTPOINT_FALLBACK_CHECK_FAILED target=$CONTAINER exit_code=$config_rc"
-          echo -e "❌${RD:-} Could not inspect LXC mount points for the configured backup fallback (exit code $config_rc).${CL:-}" >&2
-          OPTIONAL_PROTECTION_FAILURE "$CONTAINER" lxc mountpoint_fallback_check_failed || return 1
-          return 0
-        fi
-      fi
-
       if [[ "$backup_requested" != true ]] && ! SNAPSHOT_OUTPUT_IS_UNSUPPORTED "$snapshot_output"; then
         OPTIONAL_PROTECTION_FAILURE "$CONTAINER" lxc snapshot_failed_without_backup || return 1
         return 0
@@ -2156,13 +2614,14 @@ CONTAINER_BACKUP () {
     if [[ "$backup_requested" == true ]]; then
       echo -e "💾${OR:-} Falling back to backup${CL:-}"
     else
-      echo -e "⏩${OR:-} Continuing without snapshot${CL:-}"
+      echo -e "⏩${OR:-} Backups are disabled; continuing without snapshot${CL:-}"
     fi
   elif [[ "$snapshot_state" == failed && "$backup_requested" == true ]]; then
     echo -e "💾${OR:-} Falling back to backup${CL:-}"
   fi
 
   if [[ "$backup_requested" == true ]]; then
+    LXC_BACKUP_EXCLUDED_MOUNTPOINT_NOTICE "$CONTAINER"
     RUN_CONFIGURED_GUEST_BACKUP lxc "$CONTAINER"
   elif [[ "$snapshot_requested" != true ]]; then
     echo -e "⏩${OR:-} Snapshot and backup are disabled; skipping protection.${CL:-}"
@@ -2173,15 +2632,35 @@ VM_BACKUP () {
   local backup_requested="$BACKUP" snapshot_state=not_requested
 
   if [[ "$snapshot_requested" == true ]]; then
+    if GUEST_PROTECTION_TARGET_GUARD vm "$VM"; then
+      :
+    else
+      snapshot_rc=$?
+      GUEST_LIFECYCLE_ERROR="pre_snapshot_guard_failed:$snapshot_rc"
+      GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+      return 41
+    fi
     if RUN_PROXMOX_CAPTURE qm snapshot "$VM" "Update_$(date '+%Y%m%d_%H%M%S')"; then
+      if ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL vm "$VM" after_snapshot; then
+        GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+        return 41
+      fi
       snapshot_state=created
       echo -e "✅${GN:-} Snapshot created${CL:-}"
       echo -e "ℹ ${GN:-} Delete old snapshot(s)${CL:-}"
-      CLEAN_OLD_SNAPSHOTS vm "$VM" "$KEEP_SNAPSHOT"
+      CLEAN_OLD_SNAPSHOTS vm "$VM" "$KEEP_SNAPSHOT" || return $?
     else
       snapshot_rc=$?
       snapshot_output="${PROXMOX_CAPTURE_OUTPUT:-}"
       snapshot_detail=$(PROXMOX_USER_DIAGNOSTIC "$snapshot_output")
+      if declare -F PROXMOX_TASK_TARGET_UNVERIFIED >/dev/null 2>&1 &&
+        PROXMOX_TASK_TARGET_UNVERIFIED vm "$VM"; then
+        GUEST_LIFECYCLE_ERROR="snapshot_task_completion_unverified:${PROXMOX_TASK_UNVERIFIED_TARGETS[vm:$VM]}"
+        GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+        return 41
+      fi
+      [[ -n "$snapshot_detail" || -z "${PROXMOX_TASK_LAST_DIAGNOSTIC:-}" ]] ||
+        snapshot_detail="$PROXMOX_TASK_LAST_DIAGNOSTIC"
       if SNAPSHOT_OUTPUT_IS_UNSUPPORTED "$snapshot_output"; then
         snapshot_state=unsupported
         LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
@@ -2206,7 +2685,7 @@ VM_BACKUP () {
     if [[ "$backup_requested" == true ]]; then
       echo -e "💾${OR:-} Falling back to backup${CL:-}"
     else
-      echo -e "⏩${OR:-} Continuing without snapshot${CL:-}"
+      echo -e "⏩${OR:-} Backups are disabled; continuing without snapshot${CL:-}"
     fi
   elif [[ "$snapshot_state" == failed && "$backup_requested" == true ]]; then
     echo -e "💾${OR:-} Falling back to backup${CL:-}"
@@ -2226,7 +2705,14 @@ USER_SCRIPTS () {
     USER_SCRIPTS_LS=$(ls $USER_SCRIPTS/"$CONTAINER")
     pct exec "$CONTAINER" -- bash -c "mkdir -p $LOCAL_FILES/user-scripts"
     for SCRIPT in $USER_SCRIPTS_LS; do
-      RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- "$USER_SCRIPTS"/"$CONTAINER"/"$SCRIPT" "$LOCAL_FILES"/user-scripts/"$SCRIPT"
+      if RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- "$USER_SCRIPTS"/"$CONTAINER"/"$SCRIPT" "$LOCAL_FILES"/user-scripts/"$SCRIPT"; then
+        :
+      else
+        local transfer_rc=$?
+        printf 'Could not transfer user script %s to LXC %s (exit code %s).\n' \
+          "$SCRIPT" "$CONTAINER" "$transfer_rc" >&2
+        return "$transfer_rc"
+      fi
       pct exec "$CONTAINER" -- bash -c "chmod +x $LOCAL_FILES/user-scripts/$SCRIPT && \
                                         $LOCAL_FILES/user-scripts/$SCRIPT"
     done
@@ -2615,8 +3101,20 @@ EXTRAS () {
     echo -e "\n${OR:-}--- Searching for extra updates ---${CL:-}"
     if [[ "$SSH_CONNECTION" != true ]]; then
       pct exec "$CONTAINER" -- bash -c "mkdir -p $LOCAL_FILES/"
-      RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- $LOCAL_FILES/update-extras.sh $LOCAL_FILES/update-extras.sh
-      RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- $LOCAL_FILES/update.conf $LOCAL_FILES/update.conf
+      if RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- "$LOCAL_FILES/update-extras.sh" "$LOCAL_FILES/update-extras.sh"; then
+        :
+      else
+        extra_rc=$?
+        printf 'Could not transfer the extra-update helper to LXC %s (exit code %s).\n' "$CONTAINER" "$extra_rc" >&2
+        return "$extra_rc"
+      fi
+      if RUN_PROXMOX_COMMAND pct push "$CONTAINER" -- "$LOCAL_FILES/update.conf" "$LOCAL_FILES/update.conf"; then
+        :
+      else
+        extra_rc=$?
+        printf 'Could not transfer the extra-update configuration to LXC %s (exit code %s).\n' "$CONTAINER" "$extra_rc" >&2
+        return "$extra_rc"
+      fi
       pct exec "$CONTAINER" -- bash -c "LOCAL_FILES='$LOCAL_FILES' chmod +x '$LOCAL_FILES/update-extras.sh' && \
                                         LOCAL_FILES='$LOCAL_FILES' '$LOCAL_FILES/update-extras.sh'; \
                                         extra_rc=\$?; rm -rf '$LOCAL_FILES'; exit \$extra_rc"
@@ -2652,6 +3150,7 @@ EXTRAS () {
 # targets are attempted and the overall run remains failed when disabled.
 RUN_GUEST_EXTRA_UPDATES() {
   local target="$1" extra_rc
+  GUEST_LIFECYCLE_MUTATION_GUARD || return 41
   if EXTRAS; then
     return 0
   else
@@ -2672,6 +3171,7 @@ RUN_GUEST_EXTRA_UPDATES() {
 # Trim Filesystem
 TRIM_FILESYSTEM() {
   if [[ "$INCLUDE_FSTRIM" == true ]]; then
+    GUEST_LIFECYCLE_MUTATION_GUARD || return 41
     local ROOT_FS
     ROOT_FS=$(df -Th "/" | awk 'NR==2 {print $2}')
     local LVS
@@ -2679,7 +3179,25 @@ TRIM_FILESYSTEM() {
     if [[ ${#LVS[@]} -gt 0 ]] && [[ "$ROOT_FS" == "ext4" ]]; then
       echo -e "${OR:-}--- Trimming filesystem ---${CL:-}"
       echo -e "${RD:-}Data before trim: ${LVS[*]}%${CL:-}"
-      RUN_PROXMOX_COMMAND pct fstrim "$CONTAINER" --ignore-mountpoints "$FSTRIM_WITH_MOUNTPOINT"
+      if RUN_PROXMOX_COMMAND pct fstrim "$CONTAINER" --ignore-mountpoints "$FSTRIM_WITH_MOUNTPOINT"; then
+        :
+      else
+        local trim_rc=$?
+        LOG_OPTIONAL_PROTECTION_DIAGNOSTIC \
+          "FSTRIM_TASK_FAILED target=lxc:$CONTAINER exit_code=$trim_rc state=${PROXMOX_TASK_LAST_STATE:-unknown}"
+        if declare -F PROXMOX_TASK_TARGET_UNVERIFIED >/dev/null 2>&1 &&
+          PROXMOX_TASK_TARGET_UNVERIFIED lxc "$CONTAINER"; then
+          GUEST_LIFECYCLE_ERROR="fstrim_task_completion_unverified:${PROXMOX_TASK_UNVERIFIED_TARGETS[lxc:$CONTAINER]}"
+          GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR"
+          return 41
+        fi
+        MARK_OPTIONAL_PROTECTION_WARNING "$CONTAINER" || return 1
+        if [[ "${EXIT_ON_ERROR:-true}" != false ]]; then
+          UPDATE_FAILURE=true
+          UPDATE_ABORT_AFTER_CURRENT_TARGET=true
+        fi
+        return 0
+      fi
       local LVS_AFTER
       mapfile -t LVS_AFTER < <(lvs | awk -F '[[:space:]]+' 'NR>1 && (/Data%|'"vm-$CONTAINER"'/) {gsub(/%/, "", $7); print $7}')
       echo -e "${GN:-}Data after trim: ${LVS_AFTER[*]}%${CL:-}\n"
@@ -2696,8 +3214,6 @@ DIST_UPGRADE () {
     echo -e "${OR:-}✅ Debian 12 detected, want to upgrade to Debian 13?${CL:-}"
     read -p "Type [Y/y] for yes - anything else will skip: " -r
     if [[ $REPLY =~ ^[Yy]$ ]]; then
-      SNAPSHOT=
-      BACKUP=true
       echo
       if ! CONTAINER_BACKUP; then
         SAFETY_FAILURE=true
@@ -2705,6 +3221,10 @@ DIST_UPGRADE () {
         ID=$CONTAINER
         ERROR_MSG="Configured snapshot/backup protection failed; distribution upgrade aborted"
         ERROR
+        return 1
+      fi
+      if ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL lxc "$CONTAINER" after_protection; then
+        GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR"
         return 1
       fi
       if ! DPKG_REPAIR_PREPARE "lxc:$CONTAINER" "LXC $CONTAINER" DPKG_REPAIR_RUN_LXC "$CONTAINER"; then
@@ -2715,6 +3235,7 @@ DIST_UPGRADE () {
         ERROR
         return 1
       fi
+      GUEST_LIFECYCLE_MUTATION_GUARD || return 1
       echo -e "${GR:-}⏩ Upgrade to Debian 13 (Trixie) now:${CL:-}"
       echo -e "${OR:-}--- Enable stop on error ---\n${CL:-}"
       set -e
@@ -2877,8 +3398,58 @@ AUTO_REBOOT_GUEST() {
       STATUS_MODEL_REBOOT_FAILURE "$target" "$reboot_rc" "$message" || true
     return "$reboot_rc"
   fi
-  echo -e "${GN:-}Automatic reboot requested for $target.${CL:-}"
+  if WAIT_FOR_GUEST_REBOOT "$kind" "$target"; then
+    :
+  else
+    reboot_rc=$?
+    message="Automatic reboot task completed, but guest readiness after reboot could not be verified for $target${GUEST_LIFECYCLE_ERROR:+ ($GUEST_LIFECYCLE_ERROR)}"
+    ERROR_CODE="${reboot_rc:-1}"
+    ID="$target"
+    NAME="${NAME:-$target}"
+    ERROR_MSG="$message"
+    ERROR
+    declare -f STATUS_MODEL_REBOOT_FAILURE >/dev/null 2>&1 &&
+      STATUS_MODEL_REBOOT_FAILURE "$target" "${ERROR_CODE:-1}" "$message" || true
+    return "${ERROR_CODE:-1}"
+  fi
+  echo -e "${GN:-}Automatic reboot completed; guest is operational again.${CL:-}"
   return 0
+}
+
+WAIT_FOR_GUEST_REBOOT() {
+  local kind="$1" target="$2" probe rc marker initial_marker="${GUEST_LIFECYCLE_BOOT_MARKER:-}"
+  local wait_limit="${UU_GUEST_REBOOT_WAIT_TIMEOUT:-600}" poll_interval="${UU_GUEST_REBOOT_POLL_INTERVAL:-2}"
+  local started now elapsed
+  [[ -n "$initial_marker" && "${GUEST_LIFECYCLE_KIND:-}" == "$kind" &&
+    "${GUEST_LIFECYCLE_TARGET:-}" == "$target" ]] || {
+      GUEST_LIFECYCLE_ERROR=reboot_lifecycle_context_missing
+      return 1
+    }
+  [[ "$wait_limit" =~ ^[0-9]+$ ]] || wait_limit=600
+  [[ "$poll_interval" =~ ^[0-9]+([.][0-9]+)?$ ]] || poll_interval=2
+  started=$(date +%s) || started=$SECONDS
+  while :; do
+    if probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target"); then
+      marker="${probe##*|}"
+      if [[ -n "$marker" && "$marker" != "$initial_marker" ]]; then
+        GUEST_LIFECYCLE_BOOT_MARKER="$marker"
+        return 0
+      fi
+    else
+      rc=$?
+      [[ "$rc" == 41 || "$rc" == 44 ]] || {
+        GUEST_LIFECYCLE_ERROR="reboot_probe_failed:$rc"
+        return "$rc"
+      }
+    fi
+    now=$(date +%s) || now=$SECONDS
+    elapsed=$((now - started))
+    if (( elapsed >= wait_limit )); then
+      GUEST_LIFECYCLE_ERROR="reboot_not_observed_with_new_boot_identity;elapsed=$elapsed"
+      return 1
+    fi
+    sleep "$poll_interval"
+  done
 }
 
 # Wait for bootup / reboot
@@ -2963,6 +3534,10 @@ fi
 # Run a QEMU command once, display its output, and return the guest exit code.
 # A non-zero transport status is returned unchanged.
 RUN_QEMU_COMMAND () {
+  if declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 &&
+    ! GUEST_LIFECYCLE_MUTATION_GUARD; then
+    return 41
+  fi
   QEMU_GUEST_EXEC "$@"
   if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
     [[ -n "$QEMU_EXEC_OUTPUT" ]] && printf '%s\n' "$QEMU_EXEC_OUTPUT"
@@ -2977,6 +3552,10 @@ RUN_QEMU_COMMAND () {
 }
 
 RUN_QEMU_DURABLE () {
+  if declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 &&
+    ! GUEST_LIFECYCLE_MUTATION_GUARD; then
+    return 41
+  fi
   QEMU_GUEST_EXEC_DURABLE "$@"
   if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
     [[ -n "$QEMU_EXEC_OUTPUT" ]] && printf '%s\n' "$QEMU_EXEC_OUTPUT"
@@ -3536,7 +4115,7 @@ UPDATE_HOST_ITSELF () {
 
 # Container Update Start
 CONTAINER_UPDATE_START () {
-  local mutation_completed
+  local mutation_completed lifecycle_rc
   [[ "${UPDATE_ABORT_AFTER_CURRENT_TARGET:-false}" == true ]] && return 0
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
   # Get the list of containers
@@ -3596,51 +4175,62 @@ CONTAINER_UPDATE_START () {
           continue
         fi
         # Start the container
-        WILL_STOP="true"
         echo -e " ▶${GN:-} Starting LXC ${BL:-}$CONTAINER ${CL:-}"
-        RUN_PROXMOX_COMMAND pct start "$CONTAINER"
+        if ! RUN_PROXMOX_COMMAND pct start "$CONTAINER"; then
+          UPDATE_FAILURE=true
+          ERROR_CODE=1; ID=$CONTAINER; NAME="LXC $CONTAINER"
+          ERROR_MSG="Could not start LXC $CONTAINER for update"
+          ERROR
+          MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc || UPDATE_FAILURE=true
+          continue
+        fi
+        WILL_STOP="true"
         echo -e "⏳${GN:-} Waiting for LXC ${BL:-}$CONTAINER${CL:-}${GN:-} to start ${CL:-}"
 #        sleep "$LXC_START_DELAY"
         if WAIT_FOR_BOOTUP_LXC; then
           SINGLE_TARGET_EXECUTED=true
-          if declare -F CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE >/dev/null 2>&1 &&
-            ! CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE "$CONTAINER" lxc; then
-            ERROR_CODE=96
-            ID=$CONTAINER
-            NAME="LXC $CONTAINER"
-            ERROR_MSG="PENDING_BEFORE_UNAVAILABLE: fresh package baseline could not be collected after starting LXC $CONTAINER"
-            RECORD_UPDATE_RESULT "$CONTAINER" failed 96 || true
-            ERROR
-          else
+          if GUEST_LIFECYCLE_BEGIN lxc "$CONTAINER" stopped true; then
             UPDATE_CONTAINER "$CONTAINER"
+            if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$CONTAINER" ]] &&
+              ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL lxc "$CONTAINER" after_update; then
+              GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
+            fi
+          else
+            lifecycle_rc=$?
+            GUEST_LIFECYCLE_ERROR="post_start_probe_failed:$lifecycle_rc"
+            GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
           fi
           mutation_completed=true
           if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc; then
             UPDATE_FAILURE=true
             mutation_completed=false
           fi
-          FINALIZE_GUEST_POST_UPDATE_STATUS "$CONTAINER" ccontainer "$mutation_completed" || UPDATE_FAILURE=true
+          if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$CONTAINER" ]]; then
+            FINALIZE_GUEST_POST_UPDATE_STATUS "$CONTAINER" ccontainer "$mutation_completed" || UPDATE_FAILURE=true
+          fi
           CCONTAINER=""
         else
           ERROR_CODE=$?
           ID=$CONTAINER
           NAME="LXC $CONTAINER"
-          ERROR_MSG="LXC $CONTAINER did not become reachable after the boot wait timeout"
-          ERROR
+          ERROR_MSG="LXC $CONTAINER did not become reachable after the boot wait timeout; refusing update"
+          GUEST_LIFECYCLE_ERROR=lxc_start_readiness_timeout
+          GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
+          MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc || UPDATE_FAILURE=true
         fi
-        # Stop the container
-        echo -e "⏹ ${GN:-} Shutting down LXC ${BL:-}$CONTAINER ${CL:-}\n\n"
-        if declare -F RESTORE_STOPPED_LXC >/dev/null 2>&1; then
+        if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$CONTAINER" ]] &&
+          GUEST_LIFECYCLE_MAY_RESTORE_STOPPED lxc "$CONTAINER"; then
+          echo -e "⏹ ${GN:-} Shutting down LXC ${BL:-}$CONTAINER ${CL:-}\n\n"
           if ! RESTORE_STOPPED_LXC "$CONTAINER"; then
-            UPDATE_FAILURE=true
-            ERROR_CODE=1
-            ID=$CONTAINER
-            NAME="LXC $CONTAINER"
-            ERROR_MSG="LXC $CONTAINER did not return to stopped state after update"
-            ERROR
+            UPDATE_FAILURE=true; ERROR_CODE=1; ID=$CONTAINER; NAME="LXC $CONTAINER"
+            GUEST_LIFECYCLE_ERROR=lxc_restore_stopped_failed
+            GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
           fi
         else
-          RUN_PROXMOX_COMMAND pct shutdown "$CONTAINER" &
+          if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$CONTAINER" ]]; then
+            GUEST_LIFECYCLE_ERROR="${GUEST_LIFECYCLE_ERROR:-lxc_restore_not_safe}"
+            GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
+          fi
         fi
         WILL_STOP="false"
       elif [[ "$STATUS" == "status: stopped" && "$STOPPED_CONTAINER" != true ]]; then
@@ -3659,13 +4249,19 @@ CONTAINER_UPDATE_START () {
         fi
         SINGLE_TARGET_EXECUTED=true
         UPDATE_CONTAINER "$CONTAINER"
+        if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$CONTAINER" ]] &&
+          ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL lxc "$CONTAINER" after_update; then
+          GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
+        fi
         mutation_completed=true
         if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc; then
           UPDATE_FAILURE=true
           mutation_completed=false
         fi
-        FINALIZE_GUEST_POST_UPDATE_STATUS "$CONTAINER" ccontainer "$mutation_completed" || UPDATE_FAILURE=true
-        AUTO_REBOOT_GUEST lxc "$CONTAINER" false || UPDATE_FAILURE=true
+        if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$CONTAINER" ]]; then
+          FINALIZE_GUEST_POST_UPDATE_STATUS "$CONTAINER" ccontainer "$mutation_completed" || UPDATE_FAILURE=true
+          AUTO_REBOOT_GUEST lxc "$CONTAINER" false || UPDATE_FAILURE=true
+        fi
         CCONTAINER=""
       elif [[ "$STATUS" == "status: running" && "$RUNNING_CONTAINER" != true ]]; then
         echo -e "⏩${BL:-} Skipped LXC $CONTAINER because running containers are disabled${CL:-}\n\n"
@@ -3683,6 +4279,7 @@ CONTAINER_UPDATE_START () {
 
 # Container Update
 UPDATE_CONTAINER () {
+  local lifecycle_rc protection_rc=0
   CONTAINER=$1
   UPDATE_POST_CHECK_PENDING_TARGET=""
   CCONTAINER="true"
@@ -3696,6 +4293,16 @@ UPDATE_CONTAINER () {
     UPDATE_TARGET_CAPABILITY_GUARD "$CONTAINER" lxc
     local capability_rc=$?
     [[ "$capability_rc" -eq 0 ]] || { CCONTAINER=""; return "$capability_rc"; }
+  fi
+  if [[ "${GUEST_LIFECYCLE_KIND:-}" != lxc || "${GUEST_LIFECYCLE_TARGET:-}" != "$CONTAINER" ||
+    -z "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]]; then
+    GUEST_LIFECYCLE_BEGIN lxc "$CONTAINER" running false || {
+      lifecycle_rc=$?
+      GUEST_LIFECYCLE_ERROR="initial_probe_failed:$lifecycle_rc"
+      GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR"
+      CCONTAINER=""
+      return 1
+    }
   fi
   NAME=$(pct exec "$CONTAINER" hostname)
   API_UPDATE_REJECT_UNSAFE_SCRIPT_PATH "$CONTAINER" lxc "$OS" || return $?
@@ -3727,17 +4334,25 @@ UPDATE_CONTAINER () {
   # Backup
   if [[ "$CHECK_DIST" != true ]]; then
     echo -e "💾${OR:-} Start Snapshot and/or Backup${CL:-}"
-    if ! CONTAINER_BACKUP; then
+    CONTAINER_BACKUP || protection_rc=$?
+    if ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL lxc "$CONTAINER" after_protection; then
+      GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR"
+      CCONTAINER=""
+      return 1
+    fi
+    if [[ "$protection_rc" -ne 0 ]]; then
       SAFETY_FAILURE=true
       ERROR_CODE=1
       ID=$CONTAINER
       ERROR_MSG="Configured snapshot/backup protection failed; LXC update aborted"
       ERROR
+      CCONTAINER=""
       return 1
     fi
     echo
   fi
   if SCRIPT_ONLY_ENABLED "$CONTAINER"; then
+    GUEST_LIFECYCLE_MUTATION_GUARD || { CCONTAINER=""; return 1; }
     SCRIPT_ONLY_LXC || {
       ERROR_CODE=$?
       ID=$CONTAINER
@@ -3838,7 +4453,7 @@ UPDATE_CONTAINER () {
       RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get autoclean -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       RUN_GUEST_EXTRA_UPDATES "$CONTAINER"
-      TRIM_FILESYSTEM
+      TRIM_FILESYSTEM || return $?
       QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ fedora ]]; then
     echo -e "\n${OR:-}--- DNF UPGRATE ---${CL:-}"
@@ -3850,7 +4465,7 @@ UPDATE_CONTAINER () {
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "dnf -y autoremove" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
     RUN_GUEST_EXTRA_UPDATES "$CONTAINER"
-    TRIM_FILESYSTEM
+    TRIM_FILESYSTEM || return $?
     QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ archlinux ]]; then
     echo -e "${OR:-}--- PACMAN UPDATE ---${CL:-}"
@@ -3861,7 +4476,7 @@ UPDATE_CONTAINER () {
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$PACMAN_ENVIRONMENT pacman -Su --noconfirm" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
     RUN_GUEST_EXTRA_UPDATES "$CONTAINER"
-    TRIM_FILESYSTEM
+    TRIM_FILESYSTEM || return $?
     QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ alpine ]]; then
     echo -e "${OR:-}--- APK UPDATE ---${CL:-}"
@@ -3879,7 +4494,7 @@ UPDATE_CONTAINER () {
     RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "yum -y update" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
     RUN_GUEST_EXTRA_UPDATES "$CONTAINER"
-    TRIM_FILESYSTEM
+    TRIM_FILESYSTEM || return $?
     QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   else
     echo -e "${OR:-}The system could not be idetified.${CL:-}"
@@ -3898,7 +4513,7 @@ UPDATE_CONTAINER () {
 
 # VM Update Start
 VM_UPDATE_START () {
-  local mutation_completed
+  local mutation_completed lifecycle_rc
   [[ "${UPDATE_ABORT_AFTER_CURRENT_TARGET:-false}" == true ]] && return 0
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
   local vm_internal_ssh_state
@@ -3982,42 +4597,49 @@ VM_UPDATE_START () {
             continue
           fi
           # Start the VM
-          WILL_STOP="true"
           echo -e " ▶${GN:-} Starting VM${BL:-} $VM ${CL:-}"
-          RUN_PROXMOX_COMMAND qm start "$VM"
+          if ! RUN_PROXMOX_COMMAND qm start "$VM"; then
+            UPDATE_FAILURE=true
+            ERROR_CODE=1; ID=$VM; NAME="VM $VM"
+            ERROR_MSG="Could not start VM $VM for update"
+            ERROR
+            MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm || UPDATE_FAILURE=true
+            continue
+          fi
+          WILL_STOP="true"
           START_WAITING="true"
           SINGLE_TARGET_EXECUTED=true
-          if declare -F CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE >/dev/null 2>&1 &&
-            ! CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE "$VM" vm; then
-            ERROR_CODE=96
-            ID=$VM
-            NAME="VM $VM"
-            ERROR_MSG="PENDING_BEFORE_UNAVAILABLE: fresh package baseline could not be collected after starting VM $VM"
-            RECORD_UPDATE_RESULT "$VM" failed 96 || true
-            ERROR
-          else
+          if GUEST_LIFECYCLE_BEGIN vm "$VM" stopped true; then
             UPDATE_VM "$VM"
+          else
+            lifecycle_rc=$?
+            GUEST_LIFECYCLE_ERROR="post_start_probe_failed:$lifecycle_rc"
+            GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR" || true
+          fi
+          if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$VM" ]] &&
+            ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL vm "$VM" after_update; then
+            GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR" || true
           fi
           mutation_completed=true
           if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm; then
             UPDATE_FAILURE=true
             mutation_completed=false
           fi
-          FINALIZE_GUEST_POST_UPDATE_STATUS "$VM" cvm "$mutation_completed" || UPDATE_FAILURE=true
+          if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$VM" ]]; then
+            FINALIZE_GUEST_POST_UPDATE_STATUS "$VM" cvm "$mutation_completed" || UPDATE_FAILURE=true
+          fi
           CVM=""
-          # Stop the VM
-          echo -e "⏹ ${GN:-} Shutting down VM${BL:-} $VM ${CL:-}\n\n"
-          if declare -F RESTORE_STOPPED_VM >/dev/null 2>&1; then
+          if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$VM" ]] &&
+            GUEST_LIFECYCLE_MAY_RESTORE_STOPPED vm "$VM"; then
+            echo -e "⏹ ${GN:-} Shutting down VM${BL:-} $VM ${CL:-}\n\n"
             if ! RESTORE_STOPPED_VM "$VM"; then
-              UPDATE_FAILURE=true
-              ERROR_CODE=1
-              ID=$VM
-              NAME="VM $VM"
-              ERROR_MSG="VM $VM did not return to stopped state after update"
-              ERROR
+              UPDATE_FAILURE=true; ERROR_CODE=1; ID=$VM; NAME="VM $VM"
+              GUEST_LIFECYCLE_ERROR=vm_restore_stopped_failed
+              GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR" || true
             fi
-          else
-            RUN_PROXMOX_COMMAND qm shutdown "$VM" &
+          elif [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$VM" ]]; then
+            GUEST_LIFECYCLE_ERROR="${GUEST_LIFECYCLE_ERROR:-vm_restore_not_safe}"
+            GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR" || true
           fi
           WILL_STOP="false"
           START_WAITING="false"
@@ -4040,13 +4662,19 @@ VM_UPDATE_START () {
         fi
         SINGLE_TARGET_EXECUTED=true
         UPDATE_VM "$VM"
+        if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$VM" ]] &&
+          ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL vm "$VM" after_update; then
+          GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR" || true
+        fi
         mutation_completed=true
         if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm; then
           UPDATE_FAILURE=true
           mutation_completed=false
         fi
-        FINALIZE_GUEST_POST_UPDATE_STATUS "$VM" cvm "$mutation_completed" || UPDATE_FAILURE=true
-        AUTO_REBOOT_GUEST vm "$VM" false || UPDATE_FAILURE=true
+        if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$VM" ]]; then
+          FINALIZE_GUEST_POST_UPDATE_STATUS "$VM" cvm "$mutation_completed" || UPDATE_FAILURE=true
+          AUTO_REBOOT_GUEST vm "$VM" false || UPDATE_FAILURE=true
+        fi
         CVM=""
       elif [[ "$STATUS" == "status: running" && "$RUNNING_VM" != true ]]; then
         echo -e "⏩${BL:-} Skipped VM $VM because running VMs are disabled${CL:-}\n\n"
@@ -4109,7 +4737,7 @@ VM_REFRESH_PENDING_BEFORE() {
 }
 
 UPDATE_VM () {
-  local ssh_profile_configured=false internal_ssh_state=3 api_os_hint=""
+  local ssh_profile_configured=false internal_ssh_state=3 api_os_hint="" lifecycle_rc protection_rc=0
   VM=$1
   UPDATE_POST_CHECK_PENDING_TARGET=""
   NAME=$(qm config "$VM" | grep 'name:' | sed 's/name:\s*//')
@@ -4136,20 +4764,50 @@ UPDATE_VM () {
     CVM=""
     return 0
   fi
+  if [[ "${GUEST_LIFECYCLE_KIND:-}" != vm || "${GUEST_LIFECYCLE_TARGET:-}" != "$VM" ||
+    -z "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]]; then
+    GUEST_LIFECYCLE_BEGIN vm "$VM" running false || {
+      lifecycle_rc=$?
+      GUEST_LIFECYCLE_ERROR="initial_probe_failed:$lifecycle_rc"
+      GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+      CVM=""
+      return 1
+    }
+  fi
+  if [[ "${GUEST_LIFECYCLE_STARTED_BY_JOB:-false}" == true ]] &&
+    declare -F CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE >/dev/null 2>&1 &&
+    ! CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE "$VM" vm; then
+    ERROR_CODE=96
+    ID=$VM
+    NAME="VM $VM"
+    ERROR_MSG="PENDING_BEFORE_UNAVAILABLE: fresh package baseline could not be collected after starting VM $VM"
+    RECORD_UPDATE_RESULT "$VM" failed 96 || true
+    ERROR
+    CVM=""
+    return 96
+  fi
   REQUIRE_PACKAGE_DATA_INVALIDATION || return 1
   MARK_PACKAGE_DATA_INVALIDATED "$VM" vm || return $?
   # Backup
   echo -e "💾${OR:-} Start Snapshot and/or Backup${CL:-}"
-  if ! VM_BACKUP; then
+  VM_BACKUP || protection_rc=$?
+  if ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL vm "$VM" after_protection; then
+    GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+    CVM=""
+    return 1
+  fi
+  if [[ "$protection_rc" -ne 0 ]]; then
     SAFETY_FAILURE=true
     ERROR_CODE=1
     ID=$VM
     ERROR_MSG="Configured snapshot/backup protection failed; VM update aborted"
     ERROR
+    CVM=""
     return 1
   fi
   echo
   if SCRIPT_ONLY_ENABLED "$VM"; then
+    GUEST_LIFECYCLE_MUTATION_GUARD || { CVM=""; return 1; }
     SCRIPT_ONLY_VM || {
       ERROR_CODE=$?
       ID=$VM
@@ -4514,6 +5172,10 @@ UPDATE_VM_QEMU_WINDOWS () {
   local status_read_retries=0
   local windows_transport="${WINDOWS_UPDATE_TRANSPORT:-qga}"
 
+  if [[ "${WINDOWS_UPDATE_STATUS_ONLY:-false}" != true ]]; then
+    GUEST_LIFECYCLE_MUTATION_GUARD || return 41
+  fi
+
   WINDOWS_UPDATE_EXEC() {
     local mode="$1" output rc=0
     shift
@@ -4783,8 +5445,14 @@ CLEAN_LOGFILE () {
 ERROR () {
   UPDATE_FAILURE=true
   if [[ "${WINDOWS_UPDATE_UNRESOLVED:-false}" != true &&
+    "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" == "${ID:-}" &&
+    "${GUEST_LIFECYCLE_ERROR:-}" != "" ]] &&
+    declare -F STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
+    STATUS_MODEL_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" "" "" "" "" \
+      LIFECYCLE_UNSAFE_STATE "$ERROR_MSG" || true
+  elif [[ "${WINDOWS_UPDATE_UNRESOLVED:-false}" != true &&
     "${CCONTAINER:-}" == true && "${ID:-}" =~ ^[0-9]+$ ]] &&
-    declare -f STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
+    declare -F STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
     STATUS_MODEL_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" || true
   fi
   echo -e "$ID : $NAME" | tee -a "$ERROR_LOG_FILE" >/dev/null 2>&1
@@ -4901,9 +5569,45 @@ fi
 
 # Exit
 # shellcheck disable=SC2329
+GUEST_LIFECYCLE_FINALIZE_ON_EXIT() {
+  local kind target
+  [[ "${WILL_STOP:-false}" == true ]] || return 0
+  if [[ "${CCONTAINER:-false}" == true && "${CONTAINER:-}" =~ ^[0-9]+$ ]]; then
+    kind=lxc; target="$CONTAINER"
+  elif [[ "${CVM:-false}" == true && "${VM:-}" =~ ^[0-9]+$ ]]; then
+    kind=vm; target="$VM"
+  else
+    GUEST_LIFECYCLE_ERROR=exit_target_identity_missing
+    return 1
+  fi
+  [[ "${GUEST_LIFECYCLE_STARTED_BY_JOB:-false}" == true &&
+    "${GUEST_LIFECYCLE_ORIGINAL_STATE:-}" == stopped &&
+    "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$target" ]] || {
+      GUEST_LIFECYCLE_ERROR=exit_restore_not_proven_safe
+      GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR" || true
+      return 1
+    }
+  if ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$kind" "$target" exit_finalization ||
+    ! GUEST_LIFECYCLE_MAY_RESTORE_STOPPED "$kind" "$target"; then
+    GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "${GUEST_LIFECYCLE_ERROR:-exit_lifecycle_unverified}" || true
+    return 1
+  fi
+  case "$kind" in
+    lxc) RESTORE_STOPPED_LXC "$target" || { GUEST_LIFECYCLE_ERROR=exit_lxc_restore_failed; GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR" || true; return 1; } ;;
+    vm) RESTORE_STOPPED_VM "$target" || { GUEST_LIFECYCLE_ERROR=exit_vm_restore_failed; GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR" || true; return 1; } ;;
+  esac
+  WILL_STOP=false
+  START_WAITING=false
+  return 0
+}
+
 EXIT () {
   EXIT_CODE=$?
   local warning_rc="${UPDATE_WARNING_RC:-10}" remote_output_temp remote_output_move
+  declare -F PROXMOX_TASK_CLEANUP_TEMP_FILES >/dev/null 2>&1 && PROXMOX_TASK_CLEANUP_TEMP_FILES
+  if [[ "${WILL_STOP:-false}" == true ]] && ! GUEST_LIFECYCLE_FINALIZE_ON_EXIT; then
+    EXIT_CODE=1
+  fi
   if declare -f CLEAR_PACKAGE_MUTATION_RESERVATIONS >/dev/null 2>&1; then
     CLEAR_PACKAGE_MUTATION_RESERVATIONS
   fi

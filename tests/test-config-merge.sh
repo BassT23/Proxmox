@@ -131,4 +131,37 @@ if MIGRATE_REBOOT_IF_NEEDED "$WORK_DIR/reboot-symlink.conf" >/dev/null 2>"$WORK_
   exit 1
 fi
 
+# Retiring BACKUP_LXC_MP is a one-way authorization migration: old true values
+# are removed from the merged config, the old config is retained as a backup,
+# and BACKUP=false remains false.
+cat > "$WORK_DIR/backup-default.conf" <<'EOF'
+VERSION="2.1"
+BACKUP="false"
+BACKUP_MODE="snapshot"
+BACKUP_STORAGE=""
+EOF
+cat > "$WORK_DIR/backup-user.conf" <<'EOF'
+VERSION="2.0"
+BACKUP="false"
+BACKUP_MODE="stop"
+BACKUP_LXC_MP=true
+CUSTOM_SETTING="preserved"
+EOF
+chmod 640 "$WORK_DIR/backup-user.conf"
+assert_clean_command MERGE_UPDATE_CONFIG "$WORK_DIR/backup-user.conf" "$WORK_DIR/backup-default.conf"
+if grep -q '^BACKUP_LXC_MP=' "$WORK_DIR/backup-user.conf"; then
+  printf 'retired BACKUP_LXC_MP key survived config migration\n' >&2
+  exit 1
+fi
+grep -Fqx 'BACKUP="false"' "$WORK_DIR/backup-user.conf"
+grep -Fqx 'BACKUP_MODE="stop"' "$WORK_DIR/backup-user.conf"
+grep -Fqx 'CUSTOM_SETTING="preserved"' "$WORK_DIR/backup-user.conf"
+[[ "$(stat -c '%a' "$WORK_DIR/backup-user.conf")" == 640 ]]
+shopt -s nullglob
+backup_copies=("$WORK_DIR"/backup-user.conf.bak.*)
+shopt -u nullglob
+[[ ${#backup_copies[@]} -eq 1 ]]
+grep -Fqx 'BACKUP_LXC_MP=true' "${backup_copies[0]}"
+grep -Fqx 'BACKUP="false"' "${backup_copies[0]}"
+
 echo 'config merge tests: PASS'
