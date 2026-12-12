@@ -1,8 +1,737 @@
 #!/bin/bash
 
 # Small shared runtime helpers for the Target -> Transport -> Updater split.
-# These wrappers only select an existing transport; they do not add retries,
-# lifecycle handling, authentication, or update policy.
+# Proxmox task wrappers preserve streaming output while verifying asynchronous
+# task completion through the read-only task-status API.
+
+declare -gA PROXMOX_TASK_UNVERIFIED_TARGETS=()
+declare -ga PROXMOX_TASK_TEMP_FILES=()
+PROXMOX_TASK_LAST_STATE=""
+PROXMOX_TASK_LAST_EXITSTATUS=""
+PROXMOX_TASK_LAST_UPID=""
+PROXMOX_TASK_LAST_DIAGNOSTIC=""
+PROXMOX_TASK_GUARD_DIR="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}"
+PROXMOX_TASK_GUARD_FILE=""
+PROXMOX_TASK_GUARD_OPERATION_ID=""
+PROXMOX_TASK_GUARD_OWNER_NODE=""
+PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
+PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=""
+PROXMOX_TASK_GUARD_TARGET_KIND=""
+
+PROXMOX_TASK_GUARD_PREPARE() {
+  local kind="$1" target="$2" verb="$3" owner operation original_state="unknown" original_boot_marker="" status=""
+  owner="${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}"
+  [[ -n "$owner" ]] || owner=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+  [[ "$owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ && "$target" =~ ^[0-9]{1,9}$ ]] || return 1
+  operation="${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-${UU_JOB_OPERATION_ID:-}}}"
+  [[ "$operation" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ]] ||
+    operation="uu-op-$(date -u '+%Y%m%dT%H%M%S%N')-${BASHPID:-$$}-${RANDOM:-0}"
+  UU_PROXMOX_TASK_OPERATION_ID="$operation"
+  export UU_PROXMOX_TASK_OPERATION_ID
+  if [[ "${GUEST_LIFECYCLE_KIND:-}" == "$kind" && "${GUEST_LIFECYCLE_TARGET:-}" == "$target" &&
+    -n "${GUEST_LIFECYCLE_ORIGINAL_STATE:-}" ]]; then
+    original_state="$GUEST_LIFECYCLE_ORIGINAL_STATE"
+    original_boot_marker="${UU_PROXMOX_TASK_ORIGINAL_BOOT_MARKER:-${GUEST_LIFECYCLE_BOOT_MARKER:-}}"
+  else
+    case "$kind" in
+      lxc) status=$(timeout 5 pct status "$target" 2>/dev/null) || status= ;;
+      vm) status=$(timeout 5 qm status "$target" 2>/dev/null) || status= ;;
+      guest)
+        status=$(timeout 5 pct status "$target" 2>/dev/null) && kind=lxc || status=
+        if [[ -z "$status" ]]; then status=$(timeout 5 qm status "$target" 2>/dev/null) && kind=vm || status=; fi
+        ;;
+    esac
+    case "$status" in 'status: running') original_state=running ;; 'status: stopped') original_state=stopped ;; esac
+  fi
+  [[ "$original_state" == running || "$original_state" == stopped || "$original_state" == unknown ]] || original_state=unknown
+  PROXMOX_TASK_GUARD_DIR="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}"
+  PROXMOX_TASK_GUARD_FILE="$PROXMOX_TASK_GUARD_DIR/target-$target.json"
+  PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
+  PROXMOX_TASK_GUARD_OWNER_NODE="$owner"
+  PROXMOX_TASK_GUARD_ORIGINAL_STATE="$original_state"
+  PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER="$original_boot_marker"
+  PROXMOX_TASK_GUARD_TARGET_KIND="$kind"
+  export UU_PROXMOX_TASK_GUARD_FILE="$PROXMOX_TASK_GUARD_FILE"
+  export UU_PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
+  export UU_PROXMOX_TASK_GUARD_OWNER_NODE="$owner"
+  export UU_PROXMOX_TASK_GUARD_ORIGINAL_STATE="$original_state"
+  PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" submitting "" ""
+}
+
+PROXMOX_TASK_GUARD_WRITE() {
+  local kind="$1" target="$2" verb="$3" state="$4" upid="${5:-}" exitstatus="${6:-}"
+  python3 - "$PROXMOX_TASK_GUARD_DIR" "$PROXMOX_TASK_GUARD_FILE" \
+    "$kind" "$target" "$verb" "$state" "$upid" "$exitstatus" \
+    "$PROXMOX_TASK_GUARD_OWNER_NODE" "$PROXMOX_TASK_GUARD_OPERATION_ID" \
+    "$PROXMOX_TASK_GUARD_ORIGINAL_STATE" "$PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER" <<'PY'
+import fcntl
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import hashlib
+from datetime import datetime, timezone
+
+directory, path, kind, target, verb, state, upid, exitstatus, node, operation, original, original_boot_marker = sys.argv[1:]
+if (not re.fullmatch(r"(?:lxc|vm|guest)", kind) or
+    not re.fullmatch(r"[0-9]{1,9}", target) or
+    not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", verb) or
+    not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", node) or
+    not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation) or
+    state not in {"submitting", "task-running", "task-completed", "task-failed", "submission-unknown"} or
+    original not in {"running", "stopped", "unknown"} or
+    (original_boot_marker and not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", original_boot_marker))):
+    raise SystemExit(2)
+os.makedirs(directory, mode=0o700, exist_ok=True)
+directory_stat = os.lstat(directory)
+if not os.path.isdir(directory) or os.path.islink(directory) or directory_stat.st_uid != os.geteuid():
+    raise SystemExit(8)
+os.chmod(directory, 0o700)
+lock_path = path + ".lock"
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+with os.fdopen(lock_fd, "a", encoding="utf-8") as lock:
+    os.fchmod(lock.fileno(), 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    current = None
+    try:
+        guard_fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(guard_fd, encoding="utf-8") as source:
+            current = json.load(source)
+        if not isinstance(current, dict):
+            raise ValueError("task guard is not an object")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        raise SystemExit(3)
+    if current:
+        identity = (current.get("target_id"), current.get("owner_node"))
+        if identity != (target, node):
+            raise SystemExit(4)
+        if current.get("operation_id") != operation:
+            if current.get("verification_state") != "guest-ready":
+                raise SystemExit(5)
+        elif current.get("state") in {"submitting", "submission-unknown", "task-running"}:
+            # The only legal transition from a just-persisted submission is
+            # recording its UPID/unknown outcome. A second submission for the
+            # same target and operation is rejected.
+            allowed = (
+                current.get("state") == "submitting" and state in {"task-running", "submission-unknown"}
+            ) or (
+                current.get("state") == "task-running" and state in {
+                    "task-running", "task-completed", "task-failed", "submission-unknown"
+                }
+            ) or (
+                current.get("state") == "submission-unknown" and bool(upid) and
+                state in {"task-running", "task-completed", "task-failed"}
+            )
+            if (not allowed or (current.get("upid") and upid and current.get("upid") != upid)):
+                raise SystemExit(6)
+        elif current.get("state") in {"task-completed", "task-failed"}:
+            lifecycle_verbs = {"start", "shutdown", "stop", "reboot", "suspend", "resume", "vzdump"}
+            if current.get("verb") in lifecycle_verbs and current.get("verification_state") != "guest-ready":
+                raise SystemExit(7)
+    if current and state == "submitting" and current.get("state") in {"task-completed", "task-failed"}:
+        history_dir = os.path.join(directory, "history")
+        os.makedirs(history_dir, mode=0o700, exist_ok=True)
+        history_stat = os.lstat(history_dir)
+        if os.path.islink(history_dir) or not os.path.isdir(history_dir) or history_stat.st_uid != os.geteuid():
+            raise SystemExit(9)
+        os.chmod(history_dir, 0o700)
+        digest = hashlib.sha256(str(current.get("upid") or current.get("started_at", "")).encode()).hexdigest()[:16]
+        history_path = os.path.join(history_dir, f"target-{target}-{current.get('started_epoch', 0)}-{digest}.json")
+        if not os.path.exists(history_path):
+            history_fd, history_tmp = tempfile.mkstemp(prefix=".task-history-", dir=history_dir)
+            try:
+                os.fchmod(history_fd, 0o600)
+                with os.fdopen(history_fd, "w", encoding="utf-8") as history_file:
+                    json.dump(current, history_file, separators=(",", ":"), sort_keys=True)
+                    history_file.write("\n")
+                    history_file.flush()
+                    os.fsync(history_file.fileno())
+                os.replace(history_tmp, history_path)
+            finally:
+                try: os.unlink(history_tmp)
+                except FileNotFoundError: pass
+    stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    if current and current.get("operation_id") == operation:
+        if original == "unknown":
+            original = str(current.get("original_guest_state") or "unknown")
+        if not original_boot_marker:
+            original_boot_marker = str(current.get("original_boot_marker") or "")
+    record = {
+        "schema_version": 1,
+        "target_id": target,
+        "target_identity": f"{kind}:{target}@{node}",
+        "target_type": kind,
+        "owner_node": node,
+        "operation_id": operation,
+        "upid": upid or None,
+        "task_type": verb,
+        "verb": verb,
+        "original_guest_state": original,
+        "original_boot_marker": original_boot_marker[:256] or None,
+        "started_at": (current.get("started_at") if current and current.get("operation_id") == operation
+                       and current.get("state") in {"submitting", "submission-unknown", "task-running"} else stamp),
+        "started_epoch": (current.get("started_epoch") if current and current.get("operation_id") == operation
+                          and current.get("state") in {"submitting", "submission-unknown", "task-running"} else int(time.time())),
+        "updated_at": stamp,
+        "verification_state": "pending",
+        "state": state,
+        "exitstatus": exitstatus or None,
+    }
+    fd, temporary = tempfile.mkstemp(prefix=".task-guard-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(record, output, separators=(",", ":"), sort_keys=True)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        dirfd = os.open(directory, os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+PY
+}
+
+PROXMOX_TASK_GUARD_RECONCILE() {
+  local kind="$1" target="$2" operation="${3:-${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-}}}"
+  local owner="${4:-${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}}" marker="${5:-}"
+  local path="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}/target-$target.json"
+  local record state upid verb start_epoch exitstatus guard_kind guard_target guard_owner guard_operation
+  local raw node recovery
+  [[ -f "$path" ]] || return 0
+record=$(python3 - "$path" <<'PY'
+import json, os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, encoding="utf-8") as source:
+        record = json.load(source)
+    fields = ("target_type", "target_id", "owner_node", "operation_id", "state", "upid", "verb", "started_epoch", "exitstatus")
+    if not isinstance(record, dict) or any(key not in record for key in fields):
+        raise ValueError("incomplete guard")
+    values = [record[key] for key in fields]
+    for value in values:
+        if value is None: value = ""
+        if not isinstance(value, (str, int)) or any(char in str(value) for char in ("\t", "\n", "\x1f")):
+            raise ValueError("invalid field")
+    print("\x1f".join("" if value is None else str(value) for value in values))
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+PY
+) || return 1
+  IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus <<< "$record"
+  [[ "$guard_kind" == "$kind" && "$guard_target" == "$target" &&
+    "$guard_owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
+    "$guard_operation" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ &&
+    "$state" =~ ^(submitting|submission-unknown|task-running|task-completed|task-failed)$ ]] || return 1
+  [[ -z "$owner" || "$owner" == "$guard_owner" ]] || return 1
+  [[ -z "$operation" || "$operation" == "$guard_operation" ]] || return 1
+  owner="$guard_owner"
+  operation="$guard_operation"
+  [[ "$marker" =~ ^[A-Za-z0-9._:-]{1,256}$ ]] || return 1
+  local status_file="${UU_STATUS_MODEL_FILE:-${STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}}"
+  if [[ -e "$status_file" ]]; then
+    python3 - "$status_file" "$target" "$kind" "$owner" "$operation" <<'PY' || return 1
+import json, re, sys
+path, target, kind, owner, operation = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        payload=json.load(source)
+    targets=payload.get("targets") if isinstance(payload,dict) else None
+    if not isinstance(targets,list): raise ValueError()
+    matches=[item for item in targets if isinstance(item,dict) and str(item.get("id")) == target]
+    if len(matches) > 1: raise ValueError()
+    if matches:
+        record=matches[0]
+        if record.get("type") not in (kind, "guest") or record.get("node") != owner: raise ValueError()
+        active=record.get("package_mutation_in_progress", False)
+        if type(active) is not bool: raise ValueError()
+        if active and record.get("package_mutation_operation_id") != operation: raise ValueError()
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+PY
+  fi
+
+  # A worker may have died after PVE accepted a command but before the
+  # UPID reached its output stream. Recover only one uniquely matching task
+  # for this exact owner, guest, task class, and persisted start time.
+  if [[ -z "$upid" || "$state" == submitting || "$state" == submission-unknown || "$state" == task-running ]]; then
+    if [[ -z "$upid" ]]; then
+      raw=$(timeout "${UU_PROXMOX_TASK_QUERY_TIMEOUT:-15}" \
+        pvesh get "/nodes/$owner/tasks" --vmid "$target" --since "$start_epoch" \
+        --output-format json 2>&1) || return 1
+      recovery=$(python3 -c '
+import json, sys
+target, start_epoch, verb = sys.argv[1:]
+try:
+    payload=json.loads(sys.stdin.read())
+    tasks=payload.get("data", payload)
+    if not isinstance(tasks, list): raise ValueError()
+    matches=[]
+    for item in tasks:
+        if not isinstance(item, dict): continue
+        task_id=str(item.get("id", ""))
+        task_type=str(item.get("type", "")).lower()
+        upid=item.get("upid")
+        if (task_id != target or not isinstance(upid, str) or not upid.startswith("UPID:") or
+            verb.lower() not in task_type or int(item.get("starttime", 0)) < int(start_epoch)):
+            continue
+        matches.append(item)
+    if len(matches) != 1: raise ValueError("task match is absent or ambiguous")
+    task=matches[0]
+    if task.get("status") != "stopped" or not isinstance(task.get("exitstatus"), str) or not task.get("exitstatus"):
+        raise ValueError("matching task is not verifiably terminal")
+    print(task["upid"] + "\t" + task["exitstatus"])
+except Exception:
+    raise SystemExit(1)
+' "$target" "$start_epoch" "$verb" <<< "$raw") || return 1
+      exitstatus="${recovery#*$'\t'}"
+      upid="${recovery%%$'\t'*}"
+      PROXMOX_TASK_GUARD_DIR="$(dirname -- "$path")"
+      PROXMOX_TASK_GUARD_FILE="$path"
+      PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
+      PROXMOX_TASK_GUARD_OWNER_NODE="$owner"
+      PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
+      PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=""
+      PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" task-running "$upid" "" || return 1
+    else
+      exitstatus=""
+    fi
+    PROXMOX_TASK_EXTRACT_UPID "$upid" || return 1
+    node="$PROXMOX_TASK_EXTRACTED_NODE"
+    [[ "${node,,}" == "${owner,,}" ]] || return 1
+    if [[ -z "$exitstatus" ]]; then
+      PROXMOX_TASK_STATUS_READ "$node" "$upid" || return 1
+      [[ "$PROXMOX_TASK_STATUS_STATE" == stopped && -n "$PROXMOX_TASK_STATUS_EXIT" ]] || return 1
+      exitstatus="$PROXMOX_TASK_STATUS_EXIT"
+    fi
+    PROXMOX_TASK_TARGET_NO_COMPETING_TASKS "$owner" "$target" "$upid" || return 1
+    PROXMOX_TASK_GUARD_DIR="$(dirname -- "$path")"
+    PROXMOX_TASK_GUARD_FILE="$path"
+    PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
+    PROXMOX_TASK_GUARD_OWNER_NODE="$owner"
+    PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
+    [[ "$exitstatus" == OK ]] && state=task-completed || state=task-failed
+    PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" "$state" "$upid" "$exitstatus" || return 1
+  fi
+  PROXMOX_TASK_TARGET_NO_COMPETING_TASKS "$owner" "$target" "$upid" || return 1
+  python3 - "$path" "$kind" "$target" "$owner" "$operation" "$marker" <<'PY'
+import fcntl
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+path, kind, target, owner, operation, marker = sys.argv[1:]
+try:
+    lock = open(path + ".lock", "a", encoding="utf-8")
+except OSError:
+    raise SystemExit(1)
+with lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="utf-8") as source:
+            record = json.load(source)
+    except (OSError, ValueError):
+        raise SystemExit(1)
+    if (not isinstance(record, dict) or record.get("target_id") != target or
+        record.get("target_type") != kind or record.get("owner_node") != owner or
+        record.get("operation_id") != operation or
+        record.get("state") not in {"task-completed", "task-failed"}):
+        raise SystemExit(1)
+    if (record.get("state") == "task-completed" and
+        record.get("verb") in {"reboot", "vzreboot", "qmreboot"} and record.get("original_boot_marker")):
+        if marker == record["original_boot_marker"]:
+            raise SystemExit(1)
+    record["verification_state"] = "guest-ready"
+    record["guest_boot_marker"] = marker[:256]
+    record["verified_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    fd, temporary = tempfile.mkstemp(prefix=".task-guard-", dir=os.path.dirname(path))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(record, output, separators=(",", ":"), sort_keys=True)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        dirfd = os.open(os.path.dirname(path), os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+PY
+}
+
+PROXMOX_TASK_GUARD_CLEAR_NOT_STARTED() {
+  local target="$1" operation="$2"
+  local path="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}/target-$target.json"
+  python3 - "$path" "$target" "$operation" <<'PY'
+import fcntl
+import json
+import os
+import sys
+
+path, target, operation = sys.argv[1:]
+try:
+    lock = open(path + ".lock", "a", encoding="utf-8")
+except OSError:
+    raise SystemExit(1)
+with lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        with open(path, encoding="utf-8") as source:
+            record = json.load(source)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    except (OSError, ValueError):
+        raise SystemExit(1)
+    if (not isinstance(record, dict) or record.get("target_id") != target or
+        record.get("operation_id") != operation or record.get("state") != "submitting" or record.get("upid")):
+        raise SystemExit(1)
+    os.unlink(path)
+PY
+}
+
+PROXMOX_TASK_TARGET_NO_COMPETING_TASKS() {
+  local node="$1" target="$2" allowed_upid="${3:-}" raw
+  raw=$(timeout "${UU_PROXMOX_TASK_QUERY_TIMEOUT:-15}" \
+    pvesh get "/nodes/$node/tasks" --vmid "$target" --output-format json 2>&1) || return 1
+  python3 -c '
+import json, sys
+allowed = sys.argv[1]
+try:
+    payload = json.loads(sys.stdin.read())
+    tasks = payload.get("data", payload)
+    if not isinstance(tasks, list): raise ValueError()
+    for task in tasks:
+        if not isinstance(task, dict): raise ValueError()
+        if task.get("status") == "running" and task.get("upid") != allowed:
+            raise ValueError("a competing task is running")
+except Exception:
+    raise SystemExit(1)
+' "$allowed_upid" <<< "$raw"
+}
+
+PROXMOX_TASK_CONTEXT() {
+  local arg target
+  PROXMOX_TASK_REQUIRED=false
+  PROXMOX_TASK_KIND=""
+  PROXMOX_TASK_TARGET=""
+  PROXMOX_TASK_VERB=""
+
+  # Direct Proxmox CLI invocations.
+  if [[ "${1:-}" == pct || "${1:-}" == qm ]]; then
+    case "${2:-}" in
+      snapshot|delsnapshot|start|shutdown|stop|reboot|suspend|resume|push|fstrim)
+        target="${3:-}"
+        [[ "$target" =~ ^[0-9]{1,9}$ ]] || return 1
+        PROXMOX_TASK_REQUIRED=true
+        [[ "$1" != qm ]] || PROXMOX_TASK_KIND=vm
+        [[ "$1" != pct ]] || PROXMOX_TASK_KIND=lxc
+        PROXMOX_TASK_TARGET="$target"
+        PROXMOX_TASK_VERB="$2"
+        return 0
+        ;;
+    esac
+  elif [[ "${1:-}" == vzdump && "${2:-}" =~ ^[0-9]{1,9}$ ]]; then
+    PROXMOX_TASK_REQUIRED=true
+    PROXMOX_TASK_KIND=guest
+    PROXMOX_TASK_TARGET="$2"
+    PROXMOX_TASK_VERB=vzdump
+    return 0
+  fi
+
+  # Remote reboot dispatches use the same task waiter. Only recognize an
+  # entire shell command argument with a fixed executable/verb/VMID prefix;
+  # arbitrary SSH text is never evaluated by this parser.
+  for arg in "$@"; do
+    if [[ "$arg" =~ ^(pct|qm)[[:space:]]+(snapshot|delsnapshot|start|shutdown|stop|reboot|suspend|resume|push|fstrim)[[:space:]]+([0-9]{1,9})([[:space:]]|$) ]]; then
+      PROXMOX_TASK_REQUIRED=true
+      [[ "${BASH_REMATCH[1]}" != qm ]] || PROXMOX_TASK_KIND=vm
+      [[ "${BASH_REMATCH[1]}" != pct ]] || PROXMOX_TASK_KIND=lxc
+      PROXMOX_TASK_VERB="${BASH_REMATCH[2]}"
+      PROXMOX_TASK_TARGET="${BASH_REMATCH[3]}"
+      return 0
+    fi
+    if [[ "$arg" =~ ^vzdump[[:space:]]+([0-9]{1,9})([[:space:]]|$) ]]; then
+      PROXMOX_TASK_REQUIRED=true
+      PROXMOX_TASK_KIND=guest
+      PROXMOX_TASK_TARGET="${BASH_REMATCH[1]}"
+      PROXMOX_TASK_VERB=vzdump
+      return 0
+    fi
+  done
+  return 1
+}
+
+PROXMOX_TASK_EXTRACT_UPID() {
+  local line="${1:-}"
+  local upid_re='(UPID:([A-Za-z0-9][A-Za-z0-9.-]*):[[:xdigit:]]+:[[:xdigit:]]+:[[:xdigit:]]+:[[:alnum:]_-]+:[^:[:space:]]*:[A-Za-z0-9_.@+-]+:)'
+  PROXMOX_TASK_EXTRACTED_UPID=""
+  PROXMOX_TASK_EXTRACTED_NODE=""
+  if [[ "$line" =~ $upid_re ]]; then
+    PROXMOX_TASK_EXTRACTED_UPID="${BASH_REMATCH[1]}"
+    PROXMOX_TASK_EXTRACTED_NODE="${BASH_REMATCH[2]}"
+    return 0
+  fi
+  return 1
+}
+
+PROXMOX_TASK_SAFE_TEXT() {
+  printf '%s' "${1:-}" | LC_ALL=C tr -cd '[:print:]' | cut -c1-512
+}
+
+PROXMOX_TASK_NEW_TEMP_FILE() {
+  local directory="${UU_JOB_WORK_DIR:-${TMPDIR:-/tmp}}" path
+  [[ -d "$directory" && -w "$directory" ]] || directory="${TMPDIR:-/tmp}"
+  [[ -d "$directory" && -w "$directory" ]] || directory=/tmp
+  path=$(mktemp "$directory/.uu-proxmox-task.XXXXXXXX") || return 1
+  PROXMOX_TASK_TEMP_FILES+=("$path")
+  PROXMOX_TASK_TEMP_FILE_PATH="$path"
+}
+
+PROXMOX_TASK_REMOVE_TEMP_FILE() {
+  local path="${1:-}" index
+  [[ -n "$path" ]] || return 0
+  rm -f -- "$path" || return 1
+  for index in "${!PROXMOX_TASK_TEMP_FILES[@]}"; do
+    if [[ "${PROXMOX_TASK_TEMP_FILES[$index]}" == "$path" ]]; then
+      unset 'PROXMOX_TASK_TEMP_FILES[index]'
+    fi
+  done
+}
+
+PROXMOX_TASK_CLEANUP_TEMP_FILES() {
+  local path
+  for path in "${PROXMOX_TASK_TEMP_FILES[@]}"; do
+    [[ -n "$path" ]] && rm -f -- "$path" || true
+  done
+  PROXMOX_TASK_TEMP_FILES=()
+}
+
+PROXMOX_TASK_TARGET_UNVERIFIED() {
+  local kind="${1:-}" target="${2:-}"
+  [[ -n "${PROXMOX_TASK_UNVERIFIED_TARGETS[$kind:$target]-}" ]]
+}
+
+PROXMOX_TASK_MARK_UNVERIFIED() {
+  local kind="${1:-}" target="${2:-}" reason="${3:-task_status_unverified}"
+  [[ -n "$kind" && -n "$target" ]] || return 2
+  PROXMOX_TASK_UNVERIFIED_TARGETS["$kind:$target"]="$reason"
+  if [[ "$kind" == guest ]]; then
+    # vzdump is shared by LXC and VM. Proxmox VMIDs are unique across both
+    # guest types, so retain the unresolved state for either lifecycle path.
+    PROXMOX_TASK_UNVERIFIED_TARGETS["lxc:$target"]="$reason"
+    PROXMOX_TASK_UNVERIFIED_TARGETS["vm:$target"]="$reason"
+  fi
+}
+
+PROXMOX_TASK_STREAM_FILTER() {
+  local upid_file="$1" debug="${2:-false}" line="" char delimiter
+  while IFS= read -r -N 1 char; do
+    delimiter=""
+    if [[ "$char" == $'\n' || "$char" == $'\r' ]]; then
+      delimiter="$char"
+    else
+      line+="$char"
+      continue
+    fi
+    if PROXMOX_TASK_EXTRACT_UPID "$line"; then
+      printf '%s\n' "$PROXMOX_TASK_EXTRACTED_UPID" >> "$upid_file" || return 1
+      if [[ "${PROXMOX_TASK_EXTRACTED_NODE,,}" != "${PROXMOX_TASK_GUARD_OWNER_NODE,,}" ]]; then
+        PROXMOX_TASK_GUARD_WRITE "$PROXMOX_TASK_GUARD_TARGET_KIND" "$PROXMOX_TASK_TARGET" \
+          "$PROXMOX_TASK_VERB" submission-unknown "$PROXMOX_TASK_EXTRACTED_UPID" "owner_node_mismatch" || true
+        return 1
+      fi
+      PROXMOX_TASK_GUARD_WRITE "$PROXMOX_TASK_GUARD_TARGET_KIND" "$PROXMOX_TASK_TARGET" \
+        "$PROXMOX_TASK_VERB" task-running "$PROXMOX_TASK_EXTRACTED_UPID" "" || return 1
+      if [[ "$debug" == true ]]; then printf '%s\n' "$line" || return 1; fi
+    elif [[ "$debug" == true ]]; then
+      printf '%s%s' "$line" "$delimiter" || return 1
+    elif ! PROXMOX_TASK_OUTPUT_IS_NOISE "$line"; then
+      printf '%s%s' "$line" "$delimiter" || return 1
+    fi
+    line=""
+  done
+  [[ -z "$line" ]] || {
+    if PROXMOX_TASK_EXTRACT_UPID "$line"; then
+      printf '%s\n' "$PROXMOX_TASK_EXTRACTED_UPID" >> "$upid_file" || return 1
+      if [[ "${PROXMOX_TASK_EXTRACTED_NODE,,}" != "${PROXMOX_TASK_GUARD_OWNER_NODE,,}" ]]; then
+        PROXMOX_TASK_GUARD_WRITE "$PROXMOX_TASK_GUARD_TARGET_KIND" "$PROXMOX_TASK_TARGET" \
+          "$PROXMOX_TASK_VERB" submission-unknown "$PROXMOX_TASK_EXTRACTED_UPID" "owner_node_mismatch" || true
+        return 1
+      fi
+      PROXMOX_TASK_GUARD_WRITE "$PROXMOX_TASK_GUARD_TARGET_KIND" "$PROXMOX_TASK_TARGET" \
+        "$PROXMOX_TASK_VERB" task-running "$PROXMOX_TASK_EXTRACTED_UPID" "" || return 1
+      [[ "$debug" != true ]] || printf '%s\n' "$line" || return 1
+    elif [[ "$debug" == true ]] || ! PROXMOX_TASK_OUTPUT_IS_NOISE "$line"; then
+      printf '%s' "$line" || return 1
+    fi
+  }
+}
+
+PROXMOX_TASK_STATUS_READ() {
+  local node="$1" upid="$2" raw parsed
+  raw=$(timeout "${UU_PROXMOX_TASK_QUERY_TIMEOUT:-15}" \
+    pvesh get "/nodes/$node/tasks/$upid/status" --output-format json 2>&1) || {
+      PROXMOX_TASK_STATUS_STATE=unknown
+      PROXMOX_TASK_STATUS_EXIT=""
+      PROXMOX_TASK_STATUS_ERROR="$raw"
+      return 1
+    }
+  parsed=$(python3 -c '
+import json, sys
+try:
+    value = json.loads(sys.stdin.read())
+    if isinstance(value, dict) and isinstance(value.get("data"), dict):
+        value = value["data"]
+    if not isinstance(value, dict):
+        raise ValueError("task status response is not an object")
+    state, exitstatus = value.get("status"), value.get("exitstatus")
+    if state not in ("running", "stopped"):
+        raise ValueError("task status is missing or invalid")
+    if exitstatus is not None and not isinstance(exitstatus, str):
+        raise ValueError("task exitstatus is invalid")
+    print(state + "\t" + (exitstatus or ""))
+except Exception as exc:
+    print(str(exc), file=sys.stderr)
+    raise SystemExit(1)
+' <<< "$raw" 2>&1) || {
+      PROXMOX_TASK_STATUS_STATE=unknown
+      PROXMOX_TASK_STATUS_EXIT=""
+      PROXMOX_TASK_STATUS_ERROR="$parsed"
+      return 1
+    }
+  IFS=$'\t' read -r PROXMOX_TASK_STATUS_STATE PROXMOX_TASK_STATUS_EXIT <<< "$parsed"
+  [[ "$PROXMOX_TASK_STATUS_STATE" == running || "$PROXMOX_TASK_STATUS_STATE" == stopped ]] || {
+    PROXMOX_TASK_STATUS_STATE=unknown
+    PROXMOX_TASK_STATUS_ERROR="invalid task status fields"
+    return 1
+  }
+  PROXMOX_TASK_STATUS_ERROR=""
+  return 0
+}
+
+PROXMOX_TASK_KNOWN_NOT_STARTED() {
+  local verb="${1:-}" output="${2:-}"
+  [[ "$verb" == snapshot ]] &&
+    grep -Eqi 'snapshot feature is not available|snapshot[^[:alnum:]]*(feature )?(is )?(not available|unsupported|not supported)|not supported[^[:alnum:]]*snapshot' \
+      <<< "$output"
+}
+
+PROXMOX_TASK_WAIT() {
+  local kind="$1" target="$2" upid_file="$3" command_rc="$4"
+  local command_output="${5:-}"
+  local -a upids=()
+  local upid node wait_limit poll_interval started now elapsed query_error="" exitstatus="" safe_exitstatus safe_reason
+  PROXMOX_TASK_LAST_STATE="unverified"
+  PROXMOX_TASK_LAST_EXITSTATUS=""
+  PROXMOX_TASK_LAST_UPID=""
+  PROXMOX_TASK_LAST_DIAGNOSTIC=""
+  if [[ -s "$upid_file" ]]; then
+    mapfile -t upids < <(LC_ALL=C sort -u -- "$upid_file")
+  fi
+  if (( ${#upids[@]} != 1 )); then
+    if (( command_rc != 0 )) && PROXMOX_TASK_KNOWN_NOT_STARTED "${PROXMOX_TASK_VERB:-}" "$command_output"; then
+      PROXMOX_TASK_LAST_STATE=command_failed_before_task
+      PROXMOX_TASK_LAST_DIAGNOSTIC="command_exit=$command_rc; no task UPID was emitted"
+      PROXMOX_TASK_GUARD_CLEAR_NOT_STARTED "$target" "$PROXMOX_TASK_GUARD_OPERATION_ID" || return 1
+      return "$command_rc"
+    fi
+    PROXMOX_TASK_LAST_STATE=unverified
+    PROXMOX_TASK_LAST_DIAGNOSTIC="missing_or_ambiguous_upid"
+    PROXMOX_TASK_GUARD_WRITE "${PROXMOX_TASK_GUARD_TARGET_KIND:-$kind}" "$target" "${PROXMOX_TASK_VERB:-unknown}" \
+      submission-unknown "" "$PROXMOX_TASK_LAST_DIAGNOSTIC" || true
+    PROXMOX_TASK_MARK_UNVERIFIED "$kind" "$target" "$PROXMOX_TASK_LAST_DIAGNOSTIC"
+    printf 'PROXMOX_TASK_SYNC target=%s:%s result=unverified reason=%s\n' \
+      "$kind" "$target" "$PROXMOX_TASK_LAST_DIAGNOSTIC" >&2
+    (( command_rc == 0 )) || return "$command_rc"
+    return 1
+  fi
+  upid="${upids[0]}"
+  PROXMOX_TASK_EXTRACT_UPID "$upid" || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=invalid_upid
+    PROXMOX_TASK_MARK_UNVERIFIED "$kind" "$target" "$PROXMOX_TASK_LAST_DIAGNOSTIC"
+    return 1
+  }
+  node="$PROXMOX_TASK_EXTRACTED_NODE"
+  # shellcheck disable=SC2034 # Read by task-runner diagnostics and test harnesses.
+  PROXMOX_TASK_LAST_UPID="$upid"
+  wait_limit="${UU_PROXMOX_TASK_WAIT_TIMEOUT:-1800}"
+  [[ "$PROXMOX_TASK_VERB" != vzdump ]] || wait_limit="${UU_PROXMOX_BACKUP_TASK_WAIT_TIMEOUT:-86400}"
+  poll_interval="${UU_PROXMOX_TASK_POLL_INTERVAL:-2}"
+  [[ "$wait_limit" =~ ^[0-9]+$ ]] || wait_limit=1800
+  [[ "$poll_interval" =~ ^[0-9]+([.][0-9]+)?$ ]] || poll_interval=2
+  started=$(date +%s) || started=$SECONDS
+  while :; do
+    if PROXMOX_TASK_STATUS_READ "$node" "$upid"; then
+      query_error=""
+      if [[ "$PROXMOX_TASK_STATUS_STATE" == stopped && -n "$PROXMOX_TASK_STATUS_EXIT" ]]; then
+        exitstatus="$PROXMOX_TASK_STATUS_EXIT"
+        PROXMOX_TASK_LAST_EXITSTATUS="$exitstatus"
+        if [[ "$exitstatus" == OK ]]; then
+          PROXMOX_TASK_LAST_STATE=completed
+          PROXMOX_TASK_LAST_DIAGNOSTIC="exitstatus=OK"
+          PROXMOX_TASK_GUARD_WRITE "${PROXMOX_TASK_GUARD_TARGET_KIND:-$kind}" "$target" "${PROXMOX_TASK_VERB:-unknown}" \
+            task-completed "$upid" "$exitstatus" || return 1
+          [[ "${DEBUG:-false}" != true ]] || printf 'PROXMOX_TASK_SYNC target=%s:%s node=%s result=completed exitstatus=OK upid=%s\n' \
+            "$kind" "$target" "$node" "$upid" >&2
+          return "$command_rc"
+        fi
+        PROXMOX_TASK_LAST_STATE=failed
+        safe_exitstatus=$(PROXMOX_TASK_SAFE_TEXT "$exitstatus")
+        # shellcheck disable=SC2034 # Exported as task-runner diagnostic state.
+        PROXMOX_TASK_LAST_EXITSTATUS="$safe_exitstatus"
+        PROXMOX_TASK_LAST_DIAGNOSTIC="exitstatus=$safe_exitstatus"
+        PROXMOX_TASK_GUARD_WRITE "${PROXMOX_TASK_GUARD_TARGET_KIND:-$kind}" "$target" "${PROXMOX_TASK_VERB:-unknown}" \
+          task-failed "$upid" "$safe_exitstatus" || return 1
+        printf 'PROXMOX_TASK_SYNC target=%s:%s node=%s result=failed exitstatus=%s%s\n' \
+          "$kind" "$target" "$node" "$safe_exitstatus" \
+          "$([[ "${DEBUG:-false}" == true ]] && printf ' upid=%s' "$upid")" >&2
+        [[ "$command_rc" -ne 0 ]] && return "$command_rc"
+        return 1
+      fi
+      if [[ "$PROXMOX_TASK_STATUS_STATE" == stopped ]]; then
+        query_error="task_stopped_without_exitstatus"
+      fi
+    else
+      query_error="${PROXMOX_TASK_STATUS_ERROR:-task_status_query_failed}"
+    fi
+    now=$(date +%s) || now=$SECONDS
+    elapsed=$((now - started))
+    if (( elapsed >= wait_limit )); then
+      PROXMOX_TASK_LAST_STATE=unverified
+      safe_reason=$(PROXMOX_TASK_SAFE_TEXT "${query_error:-still_running}")
+      PROXMOX_TASK_LAST_DIAGNOSTIC="wait_timeout_or_status_unavailable;elapsed=${elapsed};${safe_reason:-still_running}"
+      PROXMOX_TASK_GUARD_WRITE "${PROXMOX_TASK_GUARD_TARGET_KIND:-$kind}" "$target" "${PROXMOX_TASK_VERB:-unknown}" \
+        task-running "$upid" "$PROXMOX_TASK_LAST_DIAGNOSTIC" || true
+      PROXMOX_TASK_MARK_UNVERIFIED "$kind" "$target" "$PROXMOX_TASK_LAST_DIAGNOSTIC"
+      printf 'PROXMOX_TASK_SYNC target=%s:%s node=%s result=unverified reason=%q%s\n' \
+        "$kind" "$target" "$node" "$PROXMOX_TASK_LAST_DIAGNOSTIC" \
+        "$([[ "${DEBUG:-false}" == true ]] && printf ' upid=%s' "$upid")" >&2
+      return 124
+    fi
+    sleep "$poll_interval"
+  done
+}
 
 # Retry one bounded, read-only guest probe once after a transient failure.
 # Callers retain responsibility for validating local probe configuration before
@@ -62,6 +791,78 @@ RUN_SSH_COMMAND() {
     ssh_options+=(-o IdentitiesOnly=yes -i "$identity_file")
   fi
   timeout "${UU_SSH_COMMAND_TIMEOUT:-120}" ssh "${ssh_options[@]}" -p "$port" "$user@$host" "$@"
+}
+
+# Read-only guest-side lifecycle probe used before package mutation. Its
+# operation-local boot identity also prevents a later restore from overriding
+# a guest reboot or other lifecycle transition.
+PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT() {
+  cat <<'UU_GUEST_LIFECYCLE_PROBE'
+set -u
+guest_boot_marker() {
+  if [ "${UU_GUEST_LIFECYCLE_CONTAINER:-false}" = true ]; then
+    # LXC containers share the host kernel boot_id. PID 1's starttime is
+    # scoped to the container's init process and changes when that container
+    # is restarted, even when the Proxmox host never reboots.
+    marker=$(awk '{ sub(/^.*\) /, ""); print $20 }' /proc/1/stat 2>/dev/null) || return 1
+    case "$marker" in ''|*[!0-9]*) return 1 ;; esac
+  else
+    marker=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
+    [ -n "$marker" ] || return 1
+  fi
+  printf '%s' "$marker"
+}
+if [ -d /run/systemd/system ]; then
+  command -v systemctl >/dev/null 2>&1 || exit 44
+  state=$(systemctl is-system-running 2>&1) || :
+  case "$state" in running|degraded) ;; *) printf 'UU_GUEST_UNSAFE|systemd|%s\n' "$state"; exit 41 ;; esac
+  for unit in halt.target shutdown.target poweroff.target reboot.target; do
+    active=$(systemctl is-active "$unit" 2>/dev/null) || active=inactive
+    if [ "$active" = active ]; then printf 'UU_GUEST_UNSAFE|systemd|%s-active\n' "$unit"; exit 41; fi
+  done
+  jobs=$(systemctl list-jobs --no-legend --no-pager 2>&1) || {
+    printf 'UU_GUEST_UNKNOWN|systemd|list-jobs-failed\n'; exit 44;
+  }
+  if printf '%s\n' "$jobs" | grep -Eq '(^|[[:space:]])(halt|shutdown|poweroff|reboot)\.target([[:space:]]|$)'; then
+    printf 'UU_GUEST_UNSAFE|systemd|lifecycle-job-pending\n'; exit 41
+  fi
+  boot=$(guest_boot_marker) || exit 44
+  printf 'UU_GUEST_READY|systemd|%s\n' "$boot"
+  exit 0
+fi
+os=$(uname -s 2>/dev/null) || exit 44
+case "$os" in
+  Linux)
+    kill -0 1 2>/dev/null || exit 41
+    [ ! -e /run/nologin ] && [ ! -e /etc/nologin ] || {
+      printf 'UU_GUEST_UNSAFE|linux-non-systemd|nologin-present\n'; exit 41;
+    }
+    processes=$(ps -o comm= 2>/dev/null) || {
+      printf 'UU_GUEST_UNKNOWN|linux-non-systemd|process-state-unavailable\n'; exit 44;
+    }
+    if printf '%s\n' "$processes" | grep -Eq '^(shutdown|poweroff|reboot|halt)$'; then
+      printf 'UU_GUEST_UNSAFE|linux-non-systemd|shutdown-process\n'; exit 41
+    fi
+    boot=$(guest_boot_marker) || exit 44
+    printf 'UU_GUEST_READY|linux-non-systemd|%s\n' "$boot"
+    ;;
+  FreeBSD)
+    kill -0 1 2>/dev/null || exit 41
+    command -v sysctl >/dev/null 2>&1 || exit 44
+    boot=$(sysctl -n kern.boottime 2>/dev/null | tr -d '[:space:]') || exit 44
+    [ -n "$boot" ] || exit 44
+    [ ! -e /var/run/nologin ] || { printf 'UU_GUEST_UNSAFE|freebsd|nologin-present\n'; exit 41; }
+    processes=$(ps -axo comm 2>/dev/null) || {
+      printf 'UU_GUEST_UNKNOWN|freebsd|process-state-unavailable\n'; exit 44;
+    }
+    if printf '%s\n' "$processes" | grep -Eq '(^|/)(shutdown|poweroff|reboot|halt)$'; then
+      printf 'UU_GUEST_UNSAFE|freebsd|shutdown-process\n'; exit 41
+    fi
+    printf 'UU_GUEST_READY|freebsd|%s\n' "$boot"
+    ;;
+  *) printf 'UU_GUEST_UNKNOWN|unsupported-os|%s\n' "$os"; exit 44 ;;
+esac
+UU_GUEST_LIFECYCLE_PROBE
 }
 
 REFRESH_APT_PACKAGE_LISTS() {
@@ -340,20 +1141,124 @@ PROXMOX_FILTER_TASK_OUTPUT() {
 }
 
 RUN_PROXMOX_COMMAND() {
-  if [[ "${DEBUG:-false}" == true ]]; then
+  local command_rc filter_rc task_rc upid_file="" task_required=false
+  local task_kind="" task_target="" debug="${DEBUG:-false}"
+  local -a pipeline_rc=()
+  PROXMOX_TASK_CONTEXT "$@" || true
+  task_required="${PROXMOX_TASK_REQUIRED:-false}"
+  task_kind="${PROXMOX_TASK_KIND:-}"
+  task_target="${PROXMOX_TASK_TARGET:-}"
+  if [[ "$task_required" == true ]]; then
+    if ! PROXMOX_TASK_GUARD_PREPARE "$task_kind" "$task_target" "${PROXMOX_TASK_VERB:-unknown}"; then
+      PROXMOX_TASK_LAST_STATE=blocked_by_persistent_task_guard
+      PROXMOX_TASK_LAST_DIAGNOSTIC="persistent Proxmox task guard could not be acquired"
+      printf 'PROXMOX_TASK_SYNC target=%s:%s result=blocked reason=persistent_task_guard\n' \
+        "$task_kind" "$task_target" >&2
+      return 125
+    fi
+    if PROXMOX_TASK_TARGET_UNVERIFIED "$task_kind" "$task_target"; then
+      PROXMOX_TASK_LAST_STATE=blocked_after_unverified_task
+      PROXMOX_TASK_LAST_DIAGNOSTIC="${PROXMOX_TASK_UNVERIFIED_TARGETS[$task_kind:$task_target]}"
+      printf 'PROXMOX_TASK_SYNC target=%s:%s result=blocked reason=previous_task_unverified\n' \
+        "$task_kind" "$task_target" >&2
+      return 125
+    fi
+    if ! PROXMOX_TASK_NEW_TEMP_FILE; then
+      PROXMOX_TASK_MARK_UNVERIFIED "$task_kind" "$task_target" task_capture_unavailable
+      printf 'PROXMOX_TASK_SYNC target=%s:%s result=unverified reason=task_capture_unavailable\n' \
+        "$task_kind" "$task_target" >&2
+      return 1
+    fi
+    upid_file="$PROXMOX_TASK_TEMP_FILE_PATH"
+    "$@" 2>&1 | PROXMOX_TASK_STREAM_FILTER "$upid_file" "$debug"
+    pipeline_rc=("${PIPESTATUS[@]}")
+    command_rc="${pipeline_rc[0]:-1}"
+    filter_rc="${pipeline_rc[1]:-1}"
+    if [[ "$filter_rc" -ne 0 ]]; then
+      PROXMOX_TASK_MARK_UNVERIFIED "$task_kind" "$task_target" task_output_capture_failed
+          # shellcheck disable=SC2034 # Callers use this state to fail closed.
+      PROXMOX_TASK_LAST_STATE=unverified
+      PROXMOX_TASK_LAST_DIAGNOSTIC=task_output_capture_failed
+      printf 'PROXMOX_TASK_SYNC target=%s:%s result=unverified reason=task_output_capture_failed\n' \
+        "$task_kind" "$task_target" >&2
+      task_rc=1
+    else
+      PROXMOX_TASK_WAIT "$task_kind" "$task_target" "$upid_file" "$command_rc"
+      task_rc=$?
+    fi
+    PROXMOX_TASK_REMOVE_TEMP_FILE "$upid_file" || true
+    return "$task_rc"
+  fi
+  if [[ "$debug" == true ]]; then
     "$@"
     return $?
   fi
-  local command_rc
   "$@" 2>&1 | PROXMOX_FILTER_TASK_OUTPUT
-  command_rc=${PIPESTATUS[0]}
-  return "$command_rc"
+  pipeline_rc=("${PIPESTATUS[@]}")
+  return "${pipeline_rc[0]:-1}"
 }
 
 RUN_PROXMOX_CAPTURE() {
-  local rc
+  local rc task_rc upid_file="" line task_required=false task_kind="" task_target=""
+  PROXMOX_TASK_CONTEXT "$@" || true
+  task_required="${PROXMOX_TASK_REQUIRED:-false}"
+  task_kind="${PROXMOX_TASK_KIND:-}"
+  task_target="${PROXMOX_TASK_TARGET:-}"
+  if [[ "$task_required" == true ]]; then
+    if ! PROXMOX_TASK_GUARD_PREPARE "$task_kind" "$task_target" "${PROXMOX_TASK_VERB:-unknown}"; then
+      PROXMOX_CAPTURE_OUTPUT='Persistent Proxmox task guard could not be acquired'
+      PROXMOX_TASK_LAST_STATE=blocked_by_persistent_task_guard
+      PROXMOX_TASK_LAST_DIAGNOSTIC="$PROXMOX_CAPTURE_OUTPUT"
+      printf 'PROXMOX_TASK_SYNC target=%s:%s result=blocked reason=persistent_task_guard\n' \
+        "$task_kind" "$task_target" >&2
+      return 125
+    fi
+  fi
   PROXMOX_CAPTURE_OUTPUT=$("$@" 2>&1)
   rc=$?
+  if [[ "$task_required" == true ]]; then
+    if PROXMOX_TASK_TARGET_UNVERIFIED "$task_kind" "$task_target"; then
+      PROXMOX_TASK_LAST_STATE=blocked_after_unverified_task
+      PROXMOX_TASK_LAST_DIAGNOSTIC="${PROXMOX_TASK_UNVERIFIED_TARGETS[$task_kind:$task_target]}"
+      PROXMOX_CAPTURE_OUTPUT+=$'\nPROXMOX_TASK_SYNC result=blocked reason=previous_task_unverified'
+      return 125
+    fi
+    if ! PROXMOX_TASK_NEW_TEMP_FILE; then
+      PROXMOX_TASK_MARK_UNVERIFIED "$task_kind" "$task_target" task_capture_unavailable
+      PROXMOX_TASK_LAST_STATE=unverified
+      PROXMOX_TASK_LAST_DIAGNOSTIC=task_capture_unavailable
+      return 1
+    fi
+    upid_file="$PROXMOX_TASK_TEMP_FILE_PATH"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if PROXMOX_TASK_EXTRACT_UPID "$line"; then
+        printf '%s\n' "$PROXMOX_TASK_EXTRACTED_UPID" >> "$upid_file" || {
+          PROXMOX_TASK_MARK_UNVERIFIED "$task_kind" "$task_target" task_output_capture_failed
+          # shellcheck disable=SC2034 # Callers use this state to fail closed.
+          PROXMOX_TASK_LAST_STATE=unverified
+          PROXMOX_TASK_LAST_DIAGNOSTIC=task_output_capture_failed
+          PROXMOX_TASK_REMOVE_TEMP_FILE "$upid_file" || true
+          return 1
+        }
+        if [[ "${PROXMOX_TASK_EXTRACTED_NODE,,}" != "${PROXMOX_TASK_GUARD_OWNER_NODE,,}" ]]; then
+          PROXMOX_TASK_GUARD_WRITE "${PROXMOX_TASK_GUARD_TARGET_KIND:-$task_kind}" "$task_target" "${PROXMOX_TASK_VERB:-unknown}" \
+            submission-unknown "$PROXMOX_TASK_EXTRACTED_UPID" owner_node_mismatch || true
+          PROXMOX_TASK_MARK_UNVERIFIED "$task_kind" "$task_target" task_owner_node_mismatch
+          # shellcheck disable=SC2034 # Read by task-runner diagnostics after a rejected remote UPID.
+          PROXMOX_TASK_LAST_STATE=unverified
+          PROXMOX_TASK_LAST_DIAGNOSTIC=task_owner_node_mismatch
+          PROXMOX_TASK_REMOVE_TEMP_FILE "$upid_file" || true
+          return 1
+        fi
+        PROXMOX_TASK_GUARD_WRITE "${PROXMOX_TASK_GUARD_TARGET_KIND:-$task_kind}" "$task_target" "${PROXMOX_TASK_VERB:-unknown}" \
+          task-running "$PROXMOX_TASK_EXTRACTED_UPID" "" || return 1
+      fi
+    done <<< "$PROXMOX_CAPTURE_OUTPUT"
+    PROXMOX_TASK_WAIT "$task_kind" "$task_target" "$upid_file" "$rc" "$PROXMOX_CAPTURE_OUTPUT"
+    task_rc=$?
+    PROXMOX_TASK_REMOVE_TEMP_FILE "$upid_file" || true
+    rc="$task_rc"
+  fi
   if [[ "${DEBUG:-false}" == true && -n "$PROXMOX_CAPTURE_OUTPUT" ]]; then
     printf '%s\n' "$PROXMOX_CAPTURE_OUTPUT"
   fi

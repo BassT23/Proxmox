@@ -951,7 +951,8 @@ STATUS_MODEL_FINISH() {
     "${STATUS_MODEL_HAS_HOST_RECORD:-false}" "$quiescence_result" "$fresh_package_count" \
     "$operation_id_state" "$quiescence_reason" >&2
   python3 - "$record_file" "$status_file" "${STATUS_MODEL_PARTIAL:-false}" \
-    "$local_package_mutation_quiescent" "$generation_file" <<'PY'
+    "$local_package_mutation_quiescent" "$generation_file" \
+    "${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}" <<'PY'
 import base64
 import copy
 import json
@@ -961,7 +962,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
-record_file, status_file, partial, local_package_mutation_quiescent, generation_file = sys.argv[1:]
+record_file, status_file, partial, local_package_mutation_quiescent, generation_file, task_guard_dir = sys.argv[1:]
 local_package_mutation_quiescent = local_package_mutation_quiescent == "true"
 generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 targets = {}
@@ -1030,6 +1031,65 @@ def valid_generation(value):
 
 def valid_operation_id(value):
     return isinstance(value, str) and bool(re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", value))
+
+def unresolved_proxmox_task_guard(target_id, target_type, target_node):
+    if not isinstance(target_id, str) or not re.fullmatch(r"[0-9]{1,9}", target_id):
+        return False, "none"
+    path = os.path.join(task_guard_dir, f"target-{target_id}.json")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="utf-8") as source:
+            guard = json.load(source)
+    except FileNotFoundError:
+        return False, "none"
+    except (OSError, ValueError, TypeError):
+        return True, "guard_unreadable"
+    if not isinstance(guard, dict):
+        return True, "guard_malformed"
+    if (str(guard.get("target_id", "")) != target_id or
+            guard.get("target_type") not in {"lxc", "vm", "guest"} or
+            guard.get("target_type") not in {target_type, "guest"} or
+            not isinstance(target_node, str) or not target_node or
+            guard.get("owner_node") != target_node or
+            not valid_operation_id(guard.get("operation_id")) or
+            guard.get("schema_version") != 1 or
+            guard.get("target_identity") != f"{guard.get('target_type')}:{target_id}@{target_node}" or
+            not isinstance(guard.get("task_type"), str) or
+            not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", guard.get("task_type", "")) or
+            guard.get("verb") != guard.get("task_type") or
+            guard.get("original_guest_state") not in {"running", "stopped", "unknown"} or
+            not valid_timestamp(guard.get("started_at")) or
+            type(guard.get("started_epoch")) is not int or guard.get("started_epoch") < 0 or
+            guard.get("state") not in {"submitting", "submission-unknown", "task-running",
+                                        "task-completed", "task-failed"}):
+        return True, "guard_identity_or_state_invalid"
+    task_terminal = guard.get("state") in {"task-completed", "task-failed"}
+    upid = guard.get("upid")
+    if upid is not None and (not isinstance(upid, str) or not re.fullmatch(
+        r"UPID:[A-Za-z0-9][A-Za-z0-9.-]*:[0-9A-Fa-f]+:[0-9A-Fa-f]+:[0-9A-Fa-f]+:[A-Za-z0-9_-]+:[^:\s]*:[A-Za-z0-9_.@+-]+:", upid
+    )):
+        return True, "guard_upid_invalid"
+    if task_terminal and (not isinstance(upid, str) or not isinstance(guard.get("exitstatus"), str) or
+                          not guard.get("exitstatus") or
+                          (guard.get("state") == "task-completed" and guard.get("exitstatus") != "OK") or
+                          (guard.get("state") == "task-failed" and guard.get("exitstatus") == "OK")):
+        return True, "guard_terminal_task_unproven"
+    original_marker = guard.get("original_boot_marker")
+    if original_marker is not None and (not isinstance(original_marker, str) or not re.fullmatch(
+        r"[A-Za-z0-9._:-]{1,256}", original_marker
+    )):
+        return True, "guard_boot_marker_invalid"
+    if (guard.get("state") in {"task-completed", "task-failed"} and
+            guard.get("verification_state") == "guest-ready" and
+            valid_timestamp(guard.get("verified_at")) and
+            isinstance(guard.get("guest_boot_marker"), str) and
+            re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", guard.get("guest_boot_marker", ""))):
+        if (guard.get("state") == "task-completed" and guard.get("verb") in {"reboot", "vzreboot", "qmreboot"} and
+                guard.get("original_boot_marker") and
+                guard.get("guest_boot_marker") == guard.get("original_boot_marker")):
+            return True, "reboot_marker_unchanged"
+        return False, "guest_ready"
+    return True, str(guard.get("state"))
 
 def valid_package_result(status, reachable_value, updates_value, error_value, timestamp_value):
     if status not in {"ok", "updates_available"}:
@@ -1372,6 +1432,9 @@ with open(record_file, encoding="utf-8") as records:
                 raise ValueError(f"target identity mismatch for {target_id}: external node")
             if existing_node and check_status != "history_only" and (not node or existing_node != node):
                 raise ValueError(f"target identity mismatch for {target_id}: node")
+        task_guard_blocked, task_guard_state = unresolved_proxmox_task_guard(
+            target_id, target_type, node
+        )
         record.update({
             "id": target_id,
             "type": target_type or None,
@@ -1612,7 +1675,8 @@ with open(record_file, encoding="utf-8") as records:
             existing_operation_valid and
             valid_generation(incoming_generation) and
             imported_provenance_valid and
-            invalidation_clear_allowed
+            invalidation_clear_allowed and
+            not task_guard_blocked
         )
         if target_type == "host" and (existing_invalidated or imported_status_metadata and package_result_ok):
             if not existing_invalidated:
@@ -1653,6 +1717,8 @@ with open(record_file, encoding="utf-8") as records:
                     reconciliation_reason = "invalidation_not_reconciled"
                 elif existing_mutation_active:
                     reconciliation_reason = "mutation_still_reserved"
+                elif task_guard_blocked:
+                    reconciliation_reason = f"proxmox_task_unresolved:{task_guard_state}"
                 else:
                     reconciliation_reason = "safety_gate_rejected"
             package_count_for_log = updates if re.fullmatch(r"[0-9]+", updates or "") else "unknown"
@@ -1737,6 +1803,8 @@ with open(record_file, encoding="utf-8") as records:
                 reasons.append("generation_invalid")
             if existing_operation_present and not existing_operation_valid:
                 reasons.append("operation_id_invalid")
+            if task_guard_blocked:
+                reasons.append(f"proxmox_task_unresolved:{task_guard_state}")
             if not reasons:
                 reasons.append("safety_gate_rejected")
             record["check_status"] = "error"
@@ -2756,6 +2824,7 @@ if not baseline_error and effective_status in ("skipped", "unsupported"):
     if len(skip_reason_message) > 512 or "\n" in skip_reason_message or "\r" in skip_reason_message:
         print("STATUS_MODEL_UPDATE_REJECTED_SKIP_MESSAGE", file=sys.stderr)
         raise SystemExit(95)
+previous_last_update = record.get("last_update") if isinstance(record.get("last_update"), dict) else {}
 last_update = {"status": effective_status, "timestamp": timestamp, "exit_code": effective_exit_code}
 if update_run_id:
     if not re.fullmatch(r"ultimate-updater-update-[A-Za-z0-9_.@:-]{1,180}", update_run_id):
@@ -2773,6 +2842,21 @@ if baseline_error:
     last_update["message"] = f"{error_code}: {error_message}"
 elif result_code not in ("", "null"):
     last_update["result_code"] = int(result_code)
+if effective_status == "failed" and skip_reason_code == "LIFECYCLE_UNSAFE_STATE":
+    lifecycle_message = skip_reason_message[:512].replace("\n", " ").replace("\r", " ")
+    lifecycle_error = {"code": "LIFECYCLE_UNSAFE_STATE", "message": lifecycle_message}
+    last_update["error"] = lifecycle_error
+    last_update["lifecycle_error"] = lifecycle_error
+    previous_package_status = previous_last_update.get("package_status")
+    if (previous_last_update.get("run_id") == update_run_id and
+            previous_last_update.get("status") in {
+                "success", "completed", "completed_with_warnings", "failed"
+            }):
+        previous_package_status = previous_package_status or previous_last_update.get("status")
+    if previous_package_status in {"success", "completed", "completed_with_warnings", "failed"}:
+        last_update["package_status"] = previous_package_status
+    record["error"] = lifecycle_error
+    record["check_status"] = "error"
 if not baseline_error and reboot_required in ("true", "false"):
     last_update["reboot_required"] = reboot_required == "true"
 if not baseline_error and processed not in ("", "null"):
@@ -4246,6 +4330,11 @@ if run_type == "update":
         for target in guest_failed:
             _, message = update_line(target)
             lines.extend([f"❌ {target_icon(target)} {target_name(target)}", f"   {message}"])
+        lifecycle_error = update_result(target).get("lifecycle_error")
+        if isinstance(lifecycle_error, dict) and lifecycle_error.get("code") == "LIFECYCLE_UNSAFE_STATE":
+            detail = str(lifecycle_error.get("message") or "").replace("\n", " ").replace("\r", " ").strip()
+            if detail:
+                lines.append(f"   {detail}")
     if guest_offline:
         lines.extend(["", "Unreachable guests:"])
         for target in guest_offline:

@@ -1,14 +1,40 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # Assertions intentionally match literal shell fragments.
 set -euo pipefail
+trap 'rc=$?; printf "test-proxmox-output-debug.sh failed at line %s (exit %s)\n" "$LINENO" "$rc" >&2' ERR
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
+mkdir -p "$WORK_DIR/bin"
+cat > "$WORK_DIR/bin/pct" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = status ] && { printf 'status: running\n'; exit 0; }
+exit 1
+EOF
+cat > "$WORK_DIR/bin/qm" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = status ] && { printf 'status: running\n'; exit 0; }
+exit 1
+EOF
+chmod 750 "$WORK_DIR/bin/pct" "$WORK_DIR/bin/qm"
+cat > "$WORK_DIR/bin/pvesh" <<'EOF'
+#!/bin/sh
+printf '{"status":"stopped","exitstatus":"OK"}\n'
+EOF
+chmod 750 "$WORK_DIR/bin/pvesh"
+PATH="$WORK_DIR/bin:$PATH"
+export PATH
+export UU_JOB_STATE_DIR="$WORK_DIR/jobs"
+export UU_PROXMOX_TASK_GUARD_DIR="$WORK_DIR/jobs/proxmox-task-guards"
+export UU_PROXMOX_TASK_OWNER_NODE=node1
+export UU_PACKAGE_MUTATION_OPERATION_ID=uu-op-20261211T120100000000000-110-1
+export UU_PROXMOX_TASK_WAIT_TIMEOUT=2
+export UU_PROXMOX_TASK_POLL_INTERVAL=0
 
 cat > "$WORK_DIR/proxmox-fixture" <<'EOF'
 #!/usr/bin/env bash
-printf '<root@pam> starting task UPID:fixture\n'
+printf '<root@pam> starting task UPID:node1:00000001:00000002:00000003:vzdump:110:root@pam:\n'
 printf '<root@pam> snapshot container 110: Update_fixture\n'
 printf '<root@pam> snapshot container 110: storage is full\n'
 printf 'push_file /tmp/helper.sh\n'
@@ -23,7 +49,7 @@ if [[ "${FIXTURE_SLOW:-false}" == true ]]; then sleep 0.5; fi
 if [[ "${FIXTURE_RC:-0}" -ne 0 ]]; then
   printf 'ERROR: simulated storage permission denied\n' >&2
 fi
-printf '<root@pam> end task UPID:fixture: OK\n'
+printf '<root@pam> end task UPID:node1:00000001:00000002:00000003:vzdump:110:root@pam: OK\n'
 exit "${FIXTURE_RC:-0}"
 EOF
 chmod 750 "$WORK_DIR/proxmox-fixture"
@@ -31,37 +57,57 @@ chmod 750 "$WORK_DIR/proxmox-fixture"
 # shellcheck source=/dev/null # the test sources the runtime path dynamically.
 source "$ROOT_DIR/target-runtime.sh"
 
-awk '/^RUN_CONFIGURED_GUEST_BACKUP\(\)/ {copy=1} /^# Record a deliberate, current skip/ {copy=0} copy' \
+awk '/^RUN_AUTHORIZED_VZDUMP\(\)/ {copy=1} /^# Record a deliberate, current skip/ {copy=0} copy' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/backup-helper.sh"
 # shellcheck source=/dev/null
 source "$WORK_DIR/backup-helper.sh"
 GET_BACKUP_STORAGE() { printf 'pbs\n'; }
 LOG_OPTIONAL_PROTECTION_DIAGNOSTIC() { :; }
 OPTIONAL_PROTECTION_FAILURE() { return 1; }
+# shellcheck disable=SC2034 # Consumed by the extracted authorization guard.
+BACKUP=true
+cluster_target_resolve() {
+  # shellcheck disable=SC2034 # Consumed by RUN_AUTHORIZED_VZDUMP.
+  case "$1" in 910) CLUSTER_TARGET_KIND=vm ;; *) CLUSTER_TARGET_KIND=container ;; esac
+  # shellcheck disable=SC2034 # Consumed by RUN_AUTHORIZED_VZDUMP.
+  CLUSTER_TARGET_NODE=node1
+}
+cluster_target_local_node() { printf 'node1\n'; }
+GUEST_LIFECYCLE_MUTATION_GUARD() { return 0; }
 vzdump() { "$WORK_DIR/proxmox-fixture"; }
 # shellcheck disable=SC2034 # BACKUP_MODE is consumed by the sourced production function.
 BACKUP_MODE=stop
 DEBUG=false
+# shellcheck disable=SC2034 # Consumed by the extracted authorization guard.
+GUEST_LIFECYCLE_TARGET=110 GUEST_LIFECYCLE_KIND=lxc GUEST_LIFECYCLE_ORIGINAL_STATE=running
 RUN_CONFIGURED_GUEST_BACKUP lxc 110 >"$WORK_DIR/backup-lxc" 2>&1
+# shellcheck disable=SC2034 # Consumed by the extracted authorization guard.
+GUEST_LIFECYCLE_TARGET=910 GUEST_LIFECYCLE_KIND=vm GUEST_LIFECYCLE_ORIGINAL_STATE=running
 RUN_CONFIGURED_GUEST_BACKUP vm 910 >"$WORK_DIR/backup-vm" 2>&1
 for backup_log in "$WORK_DIR/backup-lxc" "$WORK_DIR/backup-vm"; do
   grep -Fq 'INFO: Backup progress: 25%' "$backup_log"
   grep -Fq 'Backup created' "$backup_log"
   if grep -Fq 'UPID:' "$backup_log"; then
+    sed -n l "$backup_log" >&2
     echo 'backup output exposed internal Proxmox task metadata' >&2
     exit 1
   fi
 done
 export FIXTURE_RC=23
-if RUN_CONFIGURED_GUEST_BACKUP lxc 110 >"$WORK_DIR/backup-failed" 2>&1; then
+# shellcheck disable=SC2034 # Consumed by the extracted authorization guard.
+GUEST_LIFECYCLE_TARGET=111 GUEST_LIFECYCLE_KIND=lxc GUEST_LIFECYCLE_ORIGINAL_STATE=running
+if RUN_CONFIGURED_GUEST_BACKUP lxc 111 >"$WORK_DIR/backup-failed" 2>&1; then
   echo 'failed backup unexpectedly succeeded' >&2
   exit 1
 else
   rc=$?
 fi
 [[ "$rc" -eq 1 ]]
-grep -Fq 'ERROR: simulated storage permission denied' "$WORK_DIR/backup-failed"
-grep -Fq 'Backup failed for LXC 110 (exit code 23)' "$WORK_DIR/backup-failed"
+if ! grep -Fq 'ERROR: simulated storage permission denied' "$WORK_DIR/backup-failed"; then
+  sed -n l "$WORK_DIR/backup-failed" >&2
+  exit 1
+fi
+grep -Fq 'Backup failed for LXC 111 (exit code 23)' "$WORK_DIR/backup-failed"
 if grep -Fq 'UPID:' "$WORK_DIR/backup-failed"; then exit 1; fi
 unset FIXTURE_RC
 
@@ -99,17 +145,17 @@ wait "$stream_pid"
 
 DEBUG=true
 RUN_PROXMOX_COMMAND "$WORK_DIR/proxmox-fixture" >"$WORK_DIR/debug" 2>&1
-grep -Fq 'UPID:fixture' "$WORK_DIR/debug"
+grep -Fq 'UPID:node1:' "$WORK_DIR/debug"
 grep -Fq 'push_file /tmp/helper.sh' "$WORK_DIR/debug"
 grep -Fq 'INFO: Backup progress: 25%' "$WORK_DIR/debug"
 
 DEBUG=false
 RUN_PROXMOX_CAPTURE "$WORK_DIR/proxmox-fixture" >"$WORK_DIR/capture-normal" 2>&1
 [[ ! -s "$WORK_DIR/capture-normal" ]]
-[[ "$PROXMOX_CAPTURE_OUTPUT" == *'UPID:fixture'* ]]
+[[ "$PROXMOX_CAPTURE_OUTPUT" == *'UPID:node1:'* ]]
 DEBUG=true
 RUN_PROXMOX_CAPTURE "$WORK_DIR/proxmox-fixture" >"$WORK_DIR/capture-debug" 2>&1
-grep -Fq 'UPID:fixture' "$WORK_DIR/capture-debug"
+grep -Fq 'UPID:node1:' "$WORK_DIR/capture-debug"
 
 # Remote target diagnostics are debug-only; the structured status model keeps
 # the actual child error available for the final summary and notifications.
