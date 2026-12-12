@@ -20,6 +20,7 @@ CHECK_CLI="${UU_CHECK_CLI:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/ultimate-upd
 STATUS_MODEL_SCRIPT="${UU_STATUS_MODEL_SCRIPT:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status-model.sh}"
 STATUS_MODEL_FILE="${UU_STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}"
 UPDATE_CONFIG_FILE="${UU_UPDATE_CONFIG_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/update.conf}"
+LOCAL_FILES="${LOCAL_FILES:-${UU_LOCAL_FILES:-/etc/ultimate-updater}}"
 CLUSTER_TARGET_FILE="${UU_CLUSTER_TARGET_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/cluster-target.sh}"
 INTERACTIVE_RUNTIME_DIR="${UU_INTERACTIVE_RUNTIME_DIR:-/run/ultimate-updater/jobs}"
 PTY_BRIDGE="${UU_PTY_BRIDGE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/job-pty-bridge.py}"
@@ -96,7 +97,7 @@ remote_owner_identity_valid() {
 }
 
 usage() {
-  printf 'Usage: %s start UPDATE_SCRIPT TARGET | start-global UPDATE_SCRIPT | start-check TARGET CLI MODE | start-selfupdate UPDATE_SCRIPT BRANCH | start-reboot TARGET KIND HOST USER PORT IDENTITY LOCAL | run UNIT TARGET UPDATE_SCRIPT | recover UNIT | recover-local UNIT TARGET UPDATE_SCRIPT | run-global UNIT UPDATE_SCRIPT | run-check UNIT TARGET CLI MODE | run-selfupdate UNIT BRANCH UPDATE_SCRIPT | run-reboot UNIT TARGET KIND HOST USER PORT IDENTITY LOCAL | attach UNIT | cancel UNIT | list [--cached|--target TARGET] | show UNIT | reconcile-remote UNIT | reconcile-remote-all\n' "$0"
+  printf 'Usage: %s start UPDATE_SCRIPT TARGET | start-global UPDATE_SCRIPT | start-check TARGET CLI MODE | start-selfupdate UPDATE_SCRIPT BRANCH | start-reboot TARGET KIND HOST USER PORT IDENTITY LOCAL OWNER_NODE | run UNIT TARGET UPDATE_SCRIPT | recover UNIT | recover-local UNIT TARGET UPDATE_SCRIPT | run-global UNIT UPDATE_SCRIPT | run-check UNIT TARGET CLI MODE | run-selfupdate UNIT BRANCH UPDATE_SCRIPT | run-reboot UNIT TARGET KIND HOST USER PORT IDENTITY LOCAL OWNER_NODE | attach UNIT | cancel UNIT | list [--cached|--target TARGET] | show UNIT | reconcile-remote UNIT | reconcile-remote-all\n' "$0"
 }
 
 valid_target() {
@@ -250,6 +251,8 @@ write_state() {
     printf 'message=%s\n' "$message"
     printf 'source=%s\n' "$source"
     printf 'guest_job_id=%s\n' "${UU_GUEST_JOB_ID:-}"
+    printf 'operation_id=%s\n' "${UU_JOB_OPERATION_ID:-}"
+    printf 'owner_node=%s\n' "${UU_PROXMOX_TASK_OWNER_NODE:-}"
     printf 'interactive=%s\n' "${UU_JOB_INTERACTIVE:-false}"
     if [[ "${UU_JOB_INTERACTIVE:-false}" == true ]]; then
       printf 'socket_path=%s\n' "$(interactive_socket "$unit")"
@@ -332,6 +335,7 @@ job_runtime_cleanup() {
 
 job_runtime_exit_cleanup() {
   local rc=$? unit marker
+  declare -F PROXMOX_TASK_CLEANUP_TEMP_FILES >/dev/null 2>&1 && PROXMOX_TASK_CLEANUP_TEMP_FILES
   if [[ -n "$JOB_RUNTIME_ACTIVE_DIR" ]]; then
     unit=${JOB_RUNTIME_ACTIVE_DIR##*/}
     marker=$(cat -- "$JOB_RUNTIME_ACTIVE_DIR/.unit" 2>/dev/null || true)
@@ -2654,10 +2658,151 @@ run_selfupdate_job() {
   return "$exit_code"
 }
 
+REBOOT_PVE_OUTPUT=""
+REBOOT_GUEST_PROBE_OUTPUT=""
+
+reboot_shell_quote() {
+  local value="$1"
+  printf "'%s'" "${value//\'/\'\\\'\'}"
+}
+
+reboot_run_pve_command() {
+  local local_target="$1" host="$2" user="$3" port="$4" identity="$5" command_text="$6"
+  local -a ssh_command
+  if [[ "$local_target" == true ]]; then
+    REBOOT_PVE_OUTPUT=$(timeout "${UU_REBOOT_PROBE_TIMEOUT:-30}" bash -c "$command_text" 2>&1)
+    return $?
+  fi
+  ssh_command=(timeout "${UU_REBOOT_PROBE_TIMEOUT:-30}" ssh -q -o BatchMode=yes -o ConnectTimeout=5)
+  [[ -z "$identity" ]] || ssh_command+=(-o IdentitiesOnly=yes -i "$identity")
+  ssh_command+=(-p "$port" "$user@$host" "$command_text")
+  REBOOT_PVE_OUTPUT=$("${ssh_command[@]}" 2>&1)
+  return $?
+}
+
+reboot_windows_probe_encoded() {
+  # shellcheck disable=SC2016 # PowerShell variables expand inside the guest, not in this Bash process.
+  local script='$ErrorActionPreference="Stop"; $os=Get-CimInstance Win32_OperatingSystem; if (-not $os) { exit 44 }; $boot=$os.LastBootUpTime.ToUniversalTime().Ticks; try { $event=Get-WinEvent -FilterHashtable @{LogName="System"; Id=1074; StartTime=$os.LastBootUpTime} -MaxEvents 1 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound") { $event=$null } else { exit 44 } }; if ($event) { Write-Output "UU_GUEST_UNSAFE|windows|shutdown-requested"; exit 41 }; Write-Output "UU_GUEST_READY|windows|$boot"'
+  printf '%s' "$script" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())'
+}
+
+reboot_probe_vm_ssh() {
+  local target="$1" script="$2" windows="${3:-false}" profile
+  local guest_host guest_user guest_port command_text output rc=0 quoted
+  profile="$LOCAL_FILES/VMs/$target"
+  [[ -f "$profile" && ! -L "$profile" ]] || return 3
+  guest_host=$(awk -F'"' '/^IP=/ {print $2; exit}' "$profile")
+  guest_user=$(awk -F'"' '/^USER=/ {print $2; exit}' "$profile")
+  guest_port=$(awk -F'"' '/^SSH_VM_PORT=/ {print $2; exit}' "$profile")
+  guest_user="${guest_user:-root}"
+  guest_port="${guest_port:-22}"
+  [[ "$guest_host" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]*$ && "$guest_user" =~ ^[A-Za-z0-9._-]+$ &&
+    "$guest_port" =~ ^[0-9]+$ && "$guest_port" -ge 1 && "$guest_port" -le 65535 ]] || return 3
+  if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
+    INTERNAL_SSH_TARGET_STATE vm "$target" || return $?
+    INTERNAL_SSH_RESOLVE_VM "$target" "$guest_host" "$guest_user" "$guest_port" || return 3
+    [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 3
+    guest_host="${INTERNAL_SSH_HOST:-$guest_host}"
+    guest_user="${INTERNAL_SSH_USER:-$guest_user}"
+    guest_port="${INTERNAL_SSH_PORT:-$guest_port}"
+    INTERNAL_SSH_USE_IDENTITY || return 3
+  fi
+  if [[ "$windows" == true ]]; then
+    command_text="powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $script"
+  else
+    quoted=$(reboot_shell_quote "$script")
+    command_text="sh -c $quoted"
+  fi
+  local -a ssh_command=(timeout "${UU_REBOOT_PROBE_TIMEOUT:-30}" ssh -q -o BatchMode=yes -o ConnectTimeout=5)
+  [[ -z "${INTERNAL_SSH_IDENTITY_FILE:-}" ]] || ssh_command+=(-o IdentitiesOnly=yes -i "$INTERNAL_SSH_IDENTITY_FILE")
+  ssh_command+=(-p "$guest_port" "$guest_user@$guest_host" "$command_text")
+  output=$("${ssh_command[@]}" 2>&1) || rc=$?
+  [[ "$rc" -eq 0 ]] || return "$rc"
+  REBOOT_GUEST_PROBE_OUTPUT="$output"
+}
+
+reboot_guest_probe() {
+  local target="$1" kind="$2" local_target="$3" host="$4" user="$5" port="$6" identity="$7"
+  local script command_text quoted output rc=0 is_windows=false encoded qga_json
+  script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || return 44
+  if [[ "$kind" == lxc ]]; then
+    reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "pct status $target" || return 44
+    [[ "$REBOOT_PVE_OUTPUT" == 'status: running' ]] || return 41
+    quoted=$(reboot_shell_quote "$script")
+    command_text="pct exec $target -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c $quoted"
+    reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "$command_text" || return 44
+    output="$REBOOT_PVE_OUTPUT"
+  else
+    reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "qm status $target" || return 44
+    [[ "$REBOOT_PVE_OUTPUT" == 'status: running' ]] || return 41
+    reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "qm config $target" || return 44
+    [[ "$REBOOT_PVE_OUTPUT" =~ ostype:[[:space:]]*win ]] && is_windows=true
+    if [[ -f "$LOCAL_FILES/VMs/$target" ]] && declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1 &&
+      INTERNAL_SSH_TARGET_STATE vm "$target"; then
+      if [[ "$is_windows" == true ]]; then encoded=$(reboot_windows_probe_encoded) || return 44; script="$encoded"; fi
+      reboot_probe_vm_ssh "$target" "$script" "$is_windows" || return 44
+      output="$REBOOT_GUEST_PROBE_OUTPUT"
+    else
+      reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "qm agent $target ping" || return 44
+      if [[ "$is_windows" == true ]]; then
+        encoded=$(reboot_windows_probe_encoded) || return 44
+        command_text="qm guest exec $target --synchronous 1 -- powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
+      else
+        quoted=$(reboot_shell_quote "$script")
+        command_text="qm guest exec $target --synchronous 1 -- sh -c $quoted"
+      fi
+      reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "$command_text" || return 44
+      qga_json="$REBOOT_PVE_OUTPUT"
+      output=$(python3 -c '
+import base64,json,sys
+raw=sys.stdin.read()
+try:
+    value=json.loads(raw)
+    if isinstance(value,dict) and isinstance(value.get("data"),dict): value=value["data"]
+    if value.get("exited") is not True or value.get("exitcode") != 0: raise ValueError()
+    data=value.get("out-data", "")
+    if not isinstance(data,str): raise ValueError()
+    try: print(base64.b64decode(data,validate=True).decode(),end="")
+    except Exception: print(data,end="")
+except Exception:
+    raise SystemExit(1)
+' <<< "$qga_json") || return 44
+    fi
+  fi
+  grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
+  REBOOT_GUEST_PROBE_OUTPUT="$output"
+  return 0
+}
+
+wait_for_explicit_guest_reboot() {
+  local target="$1" kind="$2" local_target="$3" host="$4" user="$5" port="$6" identity="$7" before="$8"
+  local wait_limit="${UU_GUEST_REBOOT_WAIT_TIMEOUT:-600}" interval="${UU_GUEST_REBOOT_POLL_INTERVAL:-2}"
+  local started="$SECONDS" marker rc
+  [[ "$wait_limit" =~ ^[0-9]+$ ]] || wait_limit=600
+  [[ "$interval" =~ ^[0-9]+([.][0-9]+)?$ ]] || interval=2
+  while (( SECONDS - started < wait_limit )); do
+    if reboot_guest_probe "$target" "$kind" "$local_target" "$host" "$user" "$port" "$identity"; then
+      marker="${REBOOT_GUEST_PROBE_OUTPUT##*|}"
+      if [[ -n "$marker" && "$marker" != "$before" ]]; then
+        PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "${UU_JOB_OPERATION_ID:-}" \
+          "${UU_PROXMOX_TASK_OWNER_NODE:-}" "$marker" || return 44
+        return 0
+      fi
+    else
+      rc=$?
+      [[ "$rc" == 41 || "$rc" == 44 ]] || return "$rc"
+    fi
+    sleep "$interval"
+  done
+  printf 'Explicit reboot did not return with a changed boot marker and verified guest readiness.\n' >&2
+  return 124
+}
+
 start_reboot_job() {
-  local target="$1" kind="$2" host="$3" user="$4" port="$5" identity="$6" local_target="$7"
-  local unit timestamp conflict identity_key identity_var identity_value
-  local -a systemd_env=("--setenv=UU_JOB_STATE_DIR=$JOB_STATE_DIR" "--setenv=UU_JOB_TYPE=reboot")
+  local target="$1" kind="$2" host="$3" user="$4" port="$5" identity="$6" local_target="$7" owner_node="${8:-}"
+  local unit timestamp conflict identity_key identity_var identity_value operation_id
+  local -a systemd_env=("--setenv=UU_JOB_STATE_DIR=$JOB_STATE_DIR" "--setenv=UU_JOB_TYPE=reboot"
+    "--setenv=UU_LOCAL_FILES=$LOCAL_FILES" "--setenv=LOCAL_FILES=$LOCAL_FILES")
   valid_target "$target" || { printf 'Unsupported reboot target: %s\n' "$target" >&2; return 2; }
   [[ "$kind" == host || "$kind" == lxc || "$kind" == vm ]] || { printf 'Unsupported reboot target type.\n' >&2; return 2; }
   if [[ "$kind" != host && ! "$target" =~ ^[0-9]+$ ]]; then
@@ -2665,7 +2810,23 @@ start_reboot_job() {
     return 2
   fi
   [[ "$local_target" == true || "$local_target" == false ]] || return 2
+  if [[ "$kind" != host ]]; then
+    [[ "$owner_node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || { printf 'Canonical guest owner node is required.\n' >&2; return 2; }
+    if [[ "$local_target" == false ]] && ! remote_owner_identity_valid "$owner_node" "$host" "$port"; then
+      printf 'Guest reboot transport does not match the canonical owner node.\n' >&2
+      return 46
+    fi
+    if [[ "$local_target" == true ]]; then
+      local local_node
+      local_node=$(cluster_target_local_node 2>/dev/null || hostname -s 2>/dev/null || hostname 2>/dev/null)
+      [[ "${owner_node,,}" == "${local_node,,}" ]] || {
+        printf 'Guest reboot target is not owned by this canonical Proxmox node.\n' >&2
+        return 46
+      }
+    fi
+  fi
   [[ "$local_target" == true || ( -n "$host" && "$host" != *[!A-Za-z0-9_.:-]* && "$user" =~ ^[A-Za-z0-9._-]+$ && "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ) ]] || return 2
+  [[ -z "$identity" || ( "$identity" == /* && "$identity" != *[$'\r\n']* ) ]] || return 2
   command -v systemd-run >/dev/null 2>&1 || { printf 'systemd-run is required to start reboot jobs.\n' >&2; return 5; }
   [[ "$EUID" -eq 0 ]] || { printf 'Starting reboot jobs requires root.\n' >&2; return 2; }
   ensure_state_dir || return 1
@@ -2685,10 +2846,15 @@ start_reboot_job() {
   fi
   timestamp=$(date -u '+%Y%m%d-%H%M%S-%N')
   unit="${REBOOT_PREFIX}$(safe_unit_target "$target")-$timestamp-$BASHPID"
+  operation_id="uu-op-$(date -u '+%Y%m%dT%H%M%S%N')-${BASHPID:-$$}-${RANDOM:-0}"
+  UU_JOB_OPERATION_ID="$operation_id"
+  UU_PROXMOX_TASK_OWNER_NODE="$owner_node"
+  systemd_env+=("--setenv=UU_JOB_OPERATION_ID=$operation_id")
+  [[ -z "$owner_node" ]] || systemd_env+=("--setenv=UU_PROXMOX_TASK_OWNER_NODE=$owner_node")
   UU_JOB_TYPE=reboot write_state "$unit" "$target" running "$(now)" '' '' || return 1
   if ! systemd-run --no-block --unit="$unit" --description="Ultimate Updater reboot for $target" \
       "${systemd_env[@]}" --property=Type=oneshot --property=StandardOutput=journal \
-      --property=StandardError=journal "$RUNNER_PATH" run-reboot "$unit" "$target" "$kind" "$host" "$user" "$port" "$identity" "$local_target"; then
+      --property=StandardError=journal "$RUNNER_PATH" run-reboot "$unit" "$target" "$kind" "$host" "$user" "$port" "$identity" "$local_target" "$owner_node"; then
     UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$(state_value "$(state_file "$unit")" started_at)" "$(now)" 1 "systemd-run failed" || true
     return 1
   fi
@@ -2697,8 +2863,8 @@ start_reboot_job() {
 }
 
 run_reboot_job() {
-  local unit="$1" target="$2" kind="$3" host="$4" user="$5" port="$6" identity="$7" local_target="$8"
-  local file started exit_code remote_command
+  local unit="$1" target="$2" kind="$3" host="$4" user="$5" port="$6" identity="$7" local_target="$8" owner_node="${9:-}"
+  local file started exit_code remote_command before_marker="" after_marker persisted_operation persisted_owner
   local -a command
   valid_unit "$unit" || return 2
   valid_target "$target" || return 2
@@ -2706,7 +2872,45 @@ run_reboot_job() {
   [[ "$local_target" == true || "$local_target" == false ]] || return 2
   [[ "$kind" == host || "$target" =~ ^[0-9]+$ ]] || return 2
   file=$(state_file "$unit")
+  [[ -f "$file" && "$(state_value "$file" unit)" == "$unit" &&
+    "$(state_value "$file" target)" == "$target" && "$(state_value "$file" type)" == reboot ]] || {
+    printf 'Reboot job state does not match the requested target identity.\n' >&2
+    return 46
+  }
   started=$(state_value "$file" started_at)
+  persisted_operation=$(state_value "$file" operation_id 2>/dev/null || true)
+  persisted_owner=$(state_value "$file" owner_node 2>/dev/null || true)
+  [[ "$persisted_operation" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ &&
+    ( -z "${UU_JOB_OPERATION_ID:-}" || "${UU_JOB_OPERATION_ID}" == "$persisted_operation" ) &&
+    ( -z "$persisted_owner" || "$persisted_owner" == "$owner_node" ) ]] || {
+    UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 46 \
+      "Reboot operation identity does not match its persisted job state" || true
+    return 46
+  }
+  if [[ "$kind" != host ]]; then
+    [[ "$owner_node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || {
+      UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 46 "canonical guest owner node is missing" || true
+      return 46
+    }
+    UU_PROXMOX_TASK_OWNER_NODE="$owner_node"
+    export UU_PROXMOX_TASK_OWNER_NODE
+    if [[ "$local_target" == true ]]; then
+      local local_node
+      local_node=$(cluster_target_local_node 2>/dev/null || hostname -s 2>/dev/null || hostname 2>/dev/null)
+      [[ "${owner_node,,}" == "${local_node,,}" ]] || {
+        UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 46 "canonical local owner node mismatch" || true
+        return 46
+      }
+    elif [[ ! "$host" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]*$ || ! "$user" =~ ^[A-Za-z0-9._-]+$ ||
+      ! "$port" =~ ^[0-9]+$ || "$port" -lt 1 || "$port" -gt 65535 ||
+      ( -n "$identity" && ( "$identity" != /* || "$identity" == *[$'\r\n']* ) ) ]] ||
+      ! remote_owner_identity_valid "$owner_node" "$host" "$port"; then
+      UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 46 "canonical remote owner identity mismatch" || true
+      return 46
+    fi
+  fi
+  UU_JOB_OPERATION_ID="$persisted_operation"
+  export UU_JOB_OPERATION_ID
   exec 9>"$JOB_STATE_DIR/$target.lock" || { UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 1 "could not open target lock"; return 1; }
   if ! flock -n 9; then
     UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 75 "target already locked"
@@ -2750,6 +2954,34 @@ run_reboot_job() {
   else
     remote_command="qm reboot $target"
   fi
+  if [[ "$kind" != host ]]; then
+    if reboot_guest_probe "$target" "$kind" "$local_target" "$host" "$user" "$port" "$identity"; then
+      :
+    else
+      exit_code=$?
+      UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" "${exit_code:-44}" \
+        "Guest reboot cannot be verified before start; no reboot was issued" || true
+      printf 'Guest reboot was not started because a reliable pre-reboot boot marker and readiness probe are unavailable.\n' >&2
+      return "${exit_code:-44}"
+    fi
+    before_marker="${REBOOT_GUEST_PROBE_OUTPUT##*|}"
+    if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "" "$owner_node" "$before_marker"; then
+      UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 44 \
+        "A previous Proxmox task is not reconciled; reboot was not issued" || true
+      printf 'Guest reboot was not started because a previous Proxmox task remains unresolved.\n' >&2
+      return 44
+    fi
+    # shellcheck disable=SC2034 # target-runtime.sh reads this lifecycle context before persisting each PVE task.
+    GUEST_LIFECYCLE_KIND="$kind"
+    # shellcheck disable=SC2034
+    GUEST_LIFECYCLE_TARGET="$target"
+    # shellcheck disable=SC2034
+    GUEST_LIFECYCLE_ORIGINAL_STATE=running
+    # shellcheck disable=SC2034
+    GUEST_LIFECYCLE_BOOT_MARKER="$before_marker"
+    UU_PROXMOX_TASK_ORIGINAL_BOOT_MARKER="$before_marker"
+    export UU_PROXMOX_TASK_ORIGINAL_BOOT_MARKER
+  fi
   if [[ "$local_target" == true ]]; then
     command=(bash -c "$remote_command")
   else
@@ -2770,11 +3002,30 @@ run_reboot_job() {
       DEBUG=false RUN_PROXMOX_COMMAND "${command[@]}"
     fi
   else
+    if [[ "$kind" != host ]]; then
+      printf 'Proxmox task synchronization helper is unavailable; refusing an unverified guest reboot.\n' >&2
+      UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 78 \
+        "Proxmox task synchronization helper is unavailable" || true
+      return 78
+    fi
     "${command[@]}"
   fi
   exit_code=$?
   if [[ "$exit_code" -eq 0 ]]; then
-    [[ "$kind" == host ]] || UU_JOB_TYPE=reboot write_state "$unit" "$target" completed "$started" "$(now)" 0 "Reboot initiated"
+    if [[ "$kind" == host ]]; then
+      :
+    else
+      if wait_for_explicit_guest_reboot "$target" "$kind" "$local_target" "$host" "$user" "$port" "$identity" "$before_marker"; then
+        after_marker="${REBOOT_GUEST_PROBE_OUTPUT##*|}"
+        UU_JOB_TYPE=reboot write_state "$unit" "$target" completed "$started" "$(now)" 0 \
+          "Reboot task completed; guest returned ready with a changed boot marker ($after_marker)"
+      else
+        exit_code=$?
+        UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" "$exit_code" \
+          "Reboot task completed, but guest reboot/readiness verification failed" || true
+        return "$exit_code"
+      fi
+    fi
   else
     UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" "$exit_code" "Reboot command failed"
   fi
@@ -3292,12 +3543,12 @@ case "${1:-}" in
     run_with_job_runtime "$2" run_selfupdate_job "$3" "$4"
     ;;
   start-reboot)
-    [[ $# -eq 8 ]] || { usage >&2; exit 2; }
-    start_reboot_job "$2" "$3" "$4" "$5" "$6" "$7" "$8"
+    [[ $# -eq 9 ]] || { usage >&2; exit 2; }
+    start_reboot_job "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"
     ;;
   run-reboot)
-    [[ $# -eq 9 ]] || { usage >&2; exit 2; }
-    run_reboot_job "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"
+    [[ $# -eq 10 ]] || { usage >&2; exit 2; }
+    run_reboot_job "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}"
     ;;
   attach)
     [[ $# -eq 2 ]] || { usage >&2; exit 2; }
