@@ -61,6 +61,8 @@ Fixed:
   pages active/all-task queries, and confirms terminal state and exit status
   through the individual UPID endpoint before resolving a persistent guard.
   Incomplete, malformed, or identity-mismatched task listings remain fail-closed.
+- Missing Proxmox backup task UPIDs can now be recovered for canonical LXC and
+  VM targets while preserving the existing identity and terminal-status checks.
 - Proxmox task submissions now have durable per-target records bound to the
   guest identity, owner node, operation ID, task, and UPID. Unknown submissions
   and interrupted workers remain blocked until a unique terminal task and a

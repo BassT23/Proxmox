@@ -595,9 +595,11 @@ path, kind, target, verb, owner, start_epoch = sys.argv[1:]
 start_epoch = int(start_epoch)
 allowed = {
     "lxc": {"snapshot": {"vzsnapshot"}, "delsnapshot": {"vzdelsnapshot"},
+            "vzdump": {"vzdump"},
             "start": {"vzstart"}, "shutdown": {"vzshutdown"}, "stop": {"vzstop"},
             "reboot": {"vzreboot"}, "push": {"push_file"}, "fstrim": {"fstrim", "vzfstrim"}},
     "vm": {"snapshot": {"qmsnapshot"}, "delsnapshot": {"qmdelsnapshot"},
+           "vzdump": {"vzdump"},
            "start": {"qmstart"}, "shutdown": {"qmshutdown"}, "stop": {"qmstop"},
            "reboot": {"qmreboot"}, "suspend": {"qmsuspend"}, "resume": {"qmresume"},
            "fstrim": {"fstrim", "qmfstrim"}},

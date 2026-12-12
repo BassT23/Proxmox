@@ -109,10 +109,12 @@ if [[ "$path" == */tasks ]]; then
         printf '[]\n'
       fi
       ;;
-    archived-success|archived-failed|archived-status-mismatch)
+    archived-success|archived-failed|archived-status-mismatch|archived-vzdump)
       if [[ "$source_name" == all ]]; then
         if [[ "$FIXTURE_LIST_MODE" == archived-failed ]]; then list_status='TASK ERROR: fixture failure'; else list_status=OK; fi
-        task_json "$FIXTURE_RECOVERY_UPID" node1 "$FIXTURE_RECOVERY_TARGET" vzsnapshot "$(date +%s)" "$list_status" | sed 's/^/[/; s/$/]/'
+        task_type=vzsnapshot
+        [[ "$FIXTURE_LIST_MODE" != archived-vzdump ]] || task_type=vzdump
+        task_json "$FIXTURE_RECOVERY_UPID" node1 "$FIXTURE_RECOVERY_TARGET" "$task_type" "$(date +%s)" "$list_status" | sed 's/^/[/; s/$/]/'
       else
         printf '[]\n'
       fi
@@ -309,14 +311,14 @@ done
 # terminal state/exitstatus comes from the individual status endpoint, not
 # the task-list row's human-readable status text.
 prepare_recovery_guard() {
-  local target="$1" operation="$2"
+  local target="$1" operation="$2" kind="${3:-lxc}" verb="${4:-snapshot}"
   export FIXTURE_RECOVERY_TARGET FIXTURE_RECOVERY_UPID
   PROXMOX_TASK_GUARD_FILE="$UU_PROXMOX_TASK_GUARD_DIR/target-$target.json"
   PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
   PROXMOX_TASK_GUARD_OWNER_NODE=node1
   PROXMOX_TASK_GUARD_ORIGINAL_STATE=running
   PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=''
-  PROXMOX_TASK_GUARD_WRITE lxc "$target" snapshot submitting '' ''
+  PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" submitting '' ''
 }
 
 read_guard_field() {
@@ -350,6 +352,26 @@ FIXTURE_LIST_MODE=archived-failed FIXTURE_RECOVERY_STATUS=failed \
 recovery_guard="$UU_PROXMOX_TASK_GUARD_DIR/target-$FIXTURE_RECOVERY_TARGET.json"
 [[ "$(read_guard_field "$recovery_guard" state)" == task-failed ]]
 [[ "$(read_guard_field "$recovery_guard" exitstatus)" == 'TASK ERROR: fixture failure' ]]
+
+# Backup submissions share the Proxmox vzdump UPID task type for LXC and VM.
+# A worker that loses the UPID may recover it only for the matching canonical
+# guest kind, then still must verify terminal status and guest readiness.
+for recovery_kind in lxc vm; do
+  if [[ "$recovery_kind" == lxc ]]; then FIXTURE_RECOVERY_TARGET=716; else FIXTURE_RECOVERY_TARGET=717; fi
+  FIXTURE_RECOVERY_UPID="UPID:node1:000000a1:000000a2:000000a3:vzdump:$FIXTURE_RECOVERY_TARGET:root@pam:"
+  recovery_operation="uu-op-20261211T120002100000000-$FIXTURE_RECOVERY_TARGET-45"
+  prepare_recovery_guard "$FIXTURE_RECOVERY_TARGET" "$recovery_operation" "$recovery_kind" vzdump
+  FIXTURE_LIST_MODE=archived-vzdump FIXTURE_RECOVERY_STATUS=success \
+    PROXMOX_TASK_GUARD_RECONCILE "$recovery_kind" "$FIXTURE_RECOVERY_TARGET" "$recovery_operation" node1 fixture-marker
+  recovery_guard="$UU_PROXMOX_TASK_GUARD_DIR/target-$FIXTURE_RECOVERY_TARGET.json"
+  [[ "$(read_guard_field "$recovery_guard" target_type)" == "$recovery_kind" ]]
+  [[ "$(read_guard_field "$recovery_guard" verb)" == vzdump ]]
+  [[ "$(read_guard_field "$recovery_guard" upid)" == "$FIXTURE_RECOVERY_UPID" ]]
+  [[ "$(read_guard_field "$recovery_guard" state)" == task-completed ]]
+  [[ "$(read_guard_field "$recovery_guard" exitstatus)" == OK ]]
+  [[ "$(read_guard_field "$recovery_guard" verification_state)" == guest-ready ]]
+  grep -Fq "/tasks/$FIXTURE_RECOVERY_UPID/status" "$FIXTURE_QUERIES"
+done
 
 # An accepted submission whose UPID was lost but is still active must have its
 # identity durably recovered while remaining unresolved until the status API
