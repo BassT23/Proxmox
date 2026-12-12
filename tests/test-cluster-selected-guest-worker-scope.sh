@@ -9,6 +9,8 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 awk '/^UPDATE_SELECTED_GUEST_DISPATCH_VALIDATE\(\) \{/{copy=1} copy{print} copy && /^}/ {if (++functions == 2) exit}' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/functions.sh"
+awk '/^API_UPDATE_TARGET_IDENTITY_GUARD\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
 [[ -s "$WORK_DIR/functions.sh" ]]
 
 cat > "$WORK_DIR/run.sh" <<'HARNESS'
@@ -22,6 +24,9 @@ UU_SELECTED_GUEST_TARGETS='191,210'
 UU_SELECTED_GUEST_KINDS='191:lxc,210:vm'
 export UU_SELECTED_GUEST_DISPATCH UU_REMOTE_NODE_HANDOFF UU_INTERNAL_SKIP_HOST_TARGET
 export UU_SELECTED_GUEST_TARGETS UU_SELECTED_GUEST_KINDS
+export UU_API_ACTION=update UU_API_EXPECTED_TARGET_ID=host:Proxmox-Test-2
+export UU_API_EXPECTED_TARGET_KIND=host UU_API_EXPECTED_TARGET_NODE=Proxmox-Test-2
+export UU_API_EXPECTED_TARGET_LOCAL=remote
 UPDATE_SELECTED_GUEST_DISPATCH_VALIDATE
 UU_SELECTED_GUEST_DISPATCH_VALIDATED=true
 export UU_SELECTED_GUEST_DISPATCH_VALIDATED
@@ -29,6 +34,30 @@ UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS 191 lxc
 UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS 210 vm
 ! UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS 191 vm
 ! UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS 192 lxc
+hostname() { [[ "${1:-}" != -s ]] || printf 'Proxmox-Test-2\n'; }
+cluster_target_api_identity_matches() {
+  [[ "$1" =~ ^(191|210)$ && "$3" == Proxmox-Test-2 && "$4" == remote ]]
+}
+# The initial host entry point is bound to the canonical remote host. Once the
+# worker validates its selected guest scope, each guest check must replace
+# that host identity with its exact selected ID/type while retaining owner.
+API_UPDATE_TARGET_IDENTITY_GUARD host host
+API_UPDATE_TARGET_IDENTITY_GUARD 191 lxc
+API_UPDATE_TARGET_IDENTITY_GUARD 210 vm
+UU_API_EXPECTED_TARGET_NODE=Proxmox-Test-3
+if API_UPDATE_TARGET_IDENTITY_GUARD 191 lxc; then
+  echo 'selected guest with a mismatched canonical owner was accepted' >&2
+  exit 1
+fi
+UU_API_EXPECTED_TARGET_NODE=Proxmox-Test-2
+if API_UPDATE_TARGET_IDENTITY_GUARD 191 vm; then
+  echo 'selected guest with mismatched type was accepted' >&2
+  exit 1
+fi
+if API_UPDATE_TARGET_IDENTITY_GUARD 192 lxc; then
+  echo 'unselected guest was accepted' >&2
+  exit 1
+fi
 # The same exact scope is used by a streamed child on the local controller;
 # that path does not set UU_REMOTE_NODE_HANDOFF.
 unset UU_REMOTE_NODE_HANDOFF

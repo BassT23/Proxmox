@@ -84,6 +84,53 @@ fi
 grep -Fq 'numeric target type is missing' "$WORK_DIR/missing-type.err"
 cmp -s "$WORK_DIR/status.json" "$WORK_DIR/missing-type.before"
 
+# A selected remote worker can fail before creating any status record (for
+# example during initial task reconciliation). Exercise the actual lifecycle
+# abort and result writer with the controller's host identity still present in
+# the environment. The persisted result must retain the selected guest's
+# canonical type/owner and the original diagnostic.
+awk '/^RECORD_UPDATE_RESULT\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" > "$WORK_DIR/result-functions.sh"
+awk '/^GUEST_LIFECYCLE_ABORT_UPDATE\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/result-functions.sh"
+write_empty_status
+STATUS_MODEL_FILE="$WORK_DIR/status.json" LOCAL_FILES="$WORK_DIR" \
+STATUS_MODEL_NODE=node2 UU_PACKAGE_MUTATION_OPERATION_ID=uu-op-vm-20261031T120000 \
+UU_API_ACTION=update UU_API_EXPECTED_TARGET_ID=host:node2 \
+UU_API_EXPECTED_TARGET_KIND=host UU_API_EXPECTED_TARGET_NODE=node2 \
+UU_API_EXPECTED_TARGET_LOCAL=remote \
+UU_SELECTED_GUEST_DISPATCH=true UU_SELECTED_GUEST_DISPATCH_VALIDATED=true \
+UU_SELECTED_GUEST_TARGETS=191 UU_SELECTED_GUEST_KINDS=191:lxc \
+  bash -c '
+    set -euo pipefail
+    source "$1/status-model.sh"
+    source "$2"
+    declare -A UPDATE_PENDING_BEFORE=() UPDATE_TARGET_OPTIONAL_WARNINGS=()
+    UPDATE_FAILURE=false UPDATE_WARNING=false UPDATE_WARNING_REAL=false
+    UPDATE_WARNING_RC=10 UPDATE_RESULT_RECORDED=false UPDATE_RESULT_TARGET=""
+    UPDATE_PENDING_BEFORE_OPERATION_ID=()
+    CAPTURE_UPDATE_PENDING_BEFORE() { :; }
+    UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS() {
+      [[ "$1" == 191 && "$2" == lxc && "${UU_SELECTED_GUEST_KINDS:-}" == 191:lxc ]]
+    }
+    ERROR() { return 0; }
+    GUEST_LIFECYCLE_ERROR=initial_proxmox_task_reconciliation_unverified
+    if GUEST_LIFECYCLE_ABORT_UPDATE lxc 191 "$GUEST_LIFECYCLE_ERROR"; then exit 90; else rc=$?; fi
+    [[ "$rc" -eq 1 ]]
+  ' _ "$ROOT_DIR" "$WORK_DIR/result-functions.sh" > "$WORK_DIR/abort.log" 2>&1
+python3 - "$WORK_DIR/status.json" <<'PY'
+import json
+import sys
+
+item = json.load(open(sys.argv[1], encoding="utf-8"))["targets"][0]
+assert (item["id"], item["type"], item["node"]) == ("191", "lxc", "node2")
+assert item["last_update"]["status"] == "failed"
+assert item["last_update"]["lifecycle_error"] == {
+    "code": "LIFECYCLE_UNSAFE_STATE",
+    "message": "initial_proxmox_task_reconciliation_unverified",
+}
+PY
+
 # Unknown guest results remain visible in the existing summary bucket; the
 # identity fix must not create a path that silently drops them.
 printf '%s\n' '{"targets":[{"id":"922","type":"vm","node":"node2","name":"VM 922","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"unknown"}}]}' > "$WORK_DIR/summary.json"

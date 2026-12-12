@@ -36,6 +36,11 @@ Fixed:
   excluded run is recorded as skipped without triggering a follow-up check.
   Guest-only workers and handbacks are limited to the selected,
   identity-validated guests; excluded hosts retain their package and reboot status.
+- Remote cluster workers now receive the controller's validated reservation
+  context for every selected guest, and early worker failures persist a
+  target-typed result under the canonical owner node. Initial lifecycle aborts
+  retain the specific probe or task-reconciliation cause instead of replacing
+  it with a generic startup error.
 - Normal update output now hides known Proxmox task metadata while preserving
   backup progress and actionable errors. UI job logs apply the same fallback
   where systemd cannot filter journal output; debug mode retains full output.

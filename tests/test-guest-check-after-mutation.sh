@@ -92,6 +92,7 @@ VM_TRANSPORT=${6:-qga}
 API_ACTION=${7:-update}
 SINGLE_MODE=${8:-true}
 BACKUP_FAILURE_LIFECYCLE=${9:-false}
+LIFECYCLE_FAILURE_POINT=${10:-none}
 LOCAL_FILES="$WORK_DIR/local"
 TEMP_STATE_DIR="$WORK_DIR/temp"
 CHECK_OUTPUT_FILE="$LOCAL_FILES/check-output"
@@ -189,13 +190,19 @@ GUEST_LIFECYCLE_PROBE() {
   if [[ "$state" == unsafe ]]; then
     printf 'UU_GUEST_UNSAFE|systemd|shutdown.target-active\n'
     return 41
+  elif [[ "$state" == probe-failed ]]; then
+    printf 'UU_GUEST_UNKNOWN|systemd|probe_unavailable\n'
+    return 44
+  elif [[ "$state" == marker-missing ]]; then
+    printf 'UU_GUEST_READY|systemd|\n'
+    return 0
   fi
   printf 'UU_GUEST_READY|systemd|%s\n' "${FIXTURE_BOOT_MARKER:-fixture-boot}"
 }
 PROXMOX_TASK_GUARD_RECONCILE() {
   printf 'task-guard-reconcile kind=%s target=%s operation=%s owner=%s marker=%s\n' \
     "$1" "$2" "${3:-}" "${4:-}" "${5:-}" >> "$EVENTS"
-  [[ "${TASK_RECONCILE_FAIL:-false}" != true ]]
+  [[ "${LIFECYCLE_FAILURE_POINT:-none}" != task-reconcile ]]
 }
 UPDATE_GUEST_INTERNET_RETRY() { return 0; }
 CONTAINER_BACKUP() {
@@ -244,6 +251,7 @@ INTERNAL_SSH_USE_IDENTITY() { :; }
 RUN_SSH_COMMAND() { return 0; }
 AUTO_REBOOT_GUEST() { printf 'auto-reboot %s\n' "$*" >> "$EVENTS"; return 0; }
 WAIT_FOR_BOOTUP_LXC() { return 0; }
+sleep() { :; }
 RESTORE_STOPPED_LXC() { LXC_STATE='status: stopped'; printf 'lxc-restored-stopped\n' >> "$EVENTS"; return 0; }
 RESTORE_STOPPED_VM() { VM_STATE='status: stopped'; printf 'vm-restored-stopped\n' >> "$EVENTS"; return 0; }
 RUN_PROXMOX_COMMAND() {
@@ -307,6 +315,14 @@ case "$TARGET_KIND" in
       set +e
       CONTAINER_UPDATE_START
       set -e
+    elif [[ "$LIFECYCLE_FAILURE_POINT" != none ]]; then
+      case "$LIFECYCLE_FAILURE_POINT" in
+        probe-failed) FIXTURE_LIFECYCLE_STATE=probe-failed ;;
+        marker-missing) FIXTURE_LIFECYCLE_STATE=marker-missing ;;
+      esac
+      set +e
+      CONTAINER_UPDATE_START
+      set -e
     else
       CONTAINER_UPDATE_START
     fi
@@ -333,6 +349,26 @@ fi
 printf 'update-failure=%s\n' "$UPDATE_FAILURE" >> "$EVENTS"
 
 if [[ "$CHECK_RC" -eq 0 ]]; then
+  if [[ "$LIFECYCLE_FAILURE_POINT" != none ]]; then
+    [[ "$TARGET_KIND" == lxc && "$LIFECYCLE" == stopped ]]
+    [[ "$UPDATE_FAILURE" == true ]]
+    ! grep -Eq '^(package-command|qga-command|qga-durable|extras|trim)' "$EVENTS"
+    ! grep -Fq 'check target=110 ' "$CHECK_LOG"
+    python3 - "$STATUS_MODEL_FILE" "$LIFECYCLE_FAILURE_POINT" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    record = next(row for row in json.load(source)["targets"] if row["id"] == "110")
+assert record["last_update"]["status"] == "failed"
+message = record["last_update"]["lifecycle_error"]["message"]
+expected = {
+    "task-reconcile": "initial_proxmox_task_reconciliation_unverified",
+    "probe-failed": "initial_probe_failed:44;original=stopped;observed=unknown:systemd:probe_unavailable",
+    "marker-missing": "boot_marker_missing",
+}[sys.argv[2]]
+assert message == expected, (message, expected)
+PY
+    exit 0
+  fi
   if [[ "$BACKUP_FAILURE_LIFECYCLE" == true ]]; then
     [[ "$UPDATE_FAILURE" == true ]]
     python3 - "$STATUS_MODEL_FILE" <<'PY'
@@ -415,6 +451,7 @@ STATUS_MODEL_SCRIPT="$ROOT_DIR/status-model.sh" STATUS_MODEL_FILE="$WORK_DIR/sta
 STATUS_MODEL_RECORD_FILE="$WORK_DIR/legacy.records" STATUS_MODEL_GENERATION_FILE="$WORK_DIR/legacy-generation.json"
 STATUS_MODEL_DIAGNOSTICS_FILE="$WORK_DIR/legacy-diagnostics" STATUS_MODEL_NODE=node1
 CHECK_LOG="$WORK_DIR/legacy-check.log" CHECK_SCRIPT="$LOCAL_FILES/check-updates.sh"
+CHECK_OUTPUT_FILE="$LOCAL_FILES/check-output"
 WELCOME_SCREEN=true CHOST=false CCONTAINER=true CVM=false CONTAINER=110 VM=""
 UU_CLUSTER_RESOURCES_JSON='{}'
 UPDATE_FAILURE=false UPDATE_WARNING=false UPDATE_RESULT_RECORDED=false
@@ -428,6 +465,7 @@ cat > "$STATUS_MODEL_FILE" <<'JSON'
  {"id":"110","type":"lxc","node":"node1","name":"git-repo","os":"Debian","transport":"pct","reachable":true,"check_status":"updates_available","updates":{"available":76},"normal_updates":70,"security_updates":6,"reboot_required":false,"last_check":"2026-12-07T10:00:00Z","package_checked_at":"2026-12-07T10:00:00Z","package_mutation_generation":0,"package_mutation_in_progress":false,"package_data_invalidated":false,"last_update":{"status":"unknown","timestamp":null}}
 ]}
 JSON
+touch "$CHECK_OUTPUT_FILE"
 source "$STATUS_MODEL_SCRIPT"
 source "$ROOT_DIR/cluster-target.sh"
 source "$WORK_DIR/production-functions.sh"
@@ -438,7 +476,11 @@ set +e
 UPDATE_CHECK >"$WORK_DIR/legacy-output" 2>&1
 check_rc=$?
 set -e
-[[ "$check_rc" -eq 3 ]]
+[[ "$check_rc" -eq 3 ]] || {
+  cat "$WORK_DIR/legacy-output" >&2
+  printf 'legacy mutation-window check returned %s instead of 3\n' "$check_rc" >&2
+  exit 1
+}
 [[ "$UPDATE_FAILURE" == true ]]
 grep -Fq 'PACKAGE_STATUS_REJECTED target=110 reason=' "$WORK_DIR/legacy-output"
 grep -Fxq 'check target=110 kind=ccontainer mutation_active=true' "$CHECK_LOG"
@@ -458,8 +500,8 @@ fi
 run_case() {
   local kind=$1 lifecycle=$2 welcome=$3 check_rc=${4:-0} fail_package=${5:-false}
   local transport=${6:-qga} api_action=${7:-update} single_mode=${8:-true}
-  local backup_failure=${9:-false}
-  local case_dir="$WORK_DIR/${kind}-${lifecycle}-${welcome}-${check_rc}-${fail_package}-${transport}-${api_action:-cli}-${single_mode}-${backup_failure}"
+  local backup_failure=${9:-false} lifecycle_failure_point=${10:-none}
+  local case_dir="$WORK_DIR/${kind}-${lifecycle}-${welcome}-${check_rc}-${fail_package}-${transport}-${api_action:-cli}-${single_mode}-${backup_failure}-${lifecycle_failure_point}"
   mkdir -p "$case_dir/local" "$case_dir/temp"
   cp "$WORK_DIR/check-updates.sh" "$case_dir/check-updates.sh"
   cp "$FUNCTIONS" "$case_dir/production-functions.sh"
@@ -470,12 +512,15 @@ run_case() {
   set +e
     WELCOME_SCREEN="$welcome" FAIL_PACKAGE_COMMAND="$fail_package" \
     BACKUP_FAILURE_RETURN="${BACKUP_FAILURE_RETURN:-0}" \
+    LIFECYCLE_FAILURE_POINT="$lifecycle_failure_point" \
     bash "$case_dir/harness.sh" "$ROOT_DIR" "$case_dir" "$kind" "$lifecycle" "$check_rc" \
-      "$transport" "$api_action" "$single_mode" "$backup_failure" \
+      "$transport" "$api_action" "$single_mode" "$backup_failure" "$lifecycle_failure_point" \
     >"$case_dir/harness-output" 2>&1
   rc=$?
   set -e
-  if [[ "$check_rc" -eq 0 && "$fail_package" == false ]]; then
+  if [[ "$lifecycle_failure_point" != none ]]; then
+    [[ "$rc" -ne 0 ]] || { cat "$case_dir/harness-output" >&2; return 1; }
+  elif [[ "$check_rc" -eq 0 && "$fail_package" == false ]]; then
     [[ "$rc" -eq 0 ]] || { cat "$case_dir/harness-output" >&2; return 1; }
   fi
   if [[ "$check_rc" -ne 0 ]]; then
@@ -516,6 +561,9 @@ run_case vm stopped false
 run_case vm running true 0 false ssh
 run_case lxc running false 0 false qga "" true
 run_case lxc running false 0 false qga update false
+run_case lxc stopped true 0 false qga update false false task-reconcile
+run_case lxc stopped true 0 false qga update false false probe-failed
+run_case lxc stopped true 0 false qga update false false marker-missing
 run_case lxc running true 17 false
 run_case lxc running true 0 true
 BACKUP_FAILURE_RETURN=0 run_case lxc running true 0 false qga update true true

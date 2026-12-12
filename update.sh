@@ -797,7 +797,9 @@ GUEST_LIFECYCLE_ABORT_UPDATE() {
   NAME="${display_kind} $target"
   ERROR_MSG="Critical guest lifecycle failure: $detail. No further guest mutation was allowed. Manual intervention is required to verify or restore the guest."
   printf '🛑 Update aborted for safety reasons: %s\n' "$ERROR_MSG" >&2
-  RECORD_UPDATE_RESULT "$target" failed 1 "" "" "" LIFECYCLE_UNSAFE_STATE "$GUEST_LIFECYCLE_ERROR" || true
+  RECORD_UPDATE_RESULT "$target" failed 1 "" "" "" LIFECYCLE_UNSAFE_STATE \
+    "$GUEST_LIFECYCLE_ERROR" "$kind" \
+    "${UU_API_EXPECTED_TARGET_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" || true
   ERROR
   return 1
 }
@@ -846,7 +848,9 @@ GUEST_LIFECYCLE_MAY_RESTORE_STOPPED() {
 # mapping neutral no-op/capability paths to the dedicated exit-10 result.
 RECORD_UPDATE_RESULT() {
   local target="$1" status="$2" rc="${3:-0}" result_code="${4:-}" reboot="${5:-}" processed="${6:-}"
-  local skip_reason="${7:-}" skip_message="${8:-}"
+  local skip_reason="${7:-}" skip_message="${8:-}" expected_type="${9:-}" expected_node="${10:-}"
+  local expected_id="${UU_API_EXPECTED_TARGET_ID:-}" expected_kind="${UU_API_EXPECTED_TARGET_KIND:-}"
+  local expected_identity_node="${UU_API_EXPECTED_TARGET_NODE:-}"
   local pending="${UPDATE_PENDING_BEFORE["$target"]-}"
   if [[ "$status" != skipped && "$status" != unsupported ]]; then
     CAPTURE_UPDATE_PENDING_BEFORE "$target"
@@ -884,10 +888,52 @@ RECORD_UPDATE_RESULT() {
     printf 'Update result writer is unavailable for %s; refusing a successful result.\n' "$target" >&2
     return 1
   fi
+  if [[ -z "$expected_type" && "$target" =~ ^[0-9]+$ ]]; then
+    if [[ "${CCONTAINER:-false}" == true && "${CONTAINER:-}" == "$target" ]]; then
+      expected_type=lxc
+    elif [[ "${CVM:-false}" == true && "${VM:-}" == "$target" ]]; then
+      expected_type=vm
+    elif [[ "${UU_SELECTED_GUEST_DISPATCH_VALIDATED:-false}" == true ]] &&
+      declare -F UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS >/dev/null 2>&1; then
+      if UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS "$target" lxc; then expected_type=lxc
+      elif UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS "$target" vm; then expected_type=vm
+      fi
+    fi
+  fi
+  [[ -n "$expected_node" ]] ||
+    expected_node="${expected_identity_node:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}"
+  if [[ "$target" =~ ^[0-9]+$ && -n "$expected_type" ]]; then
+    if [[ -n "$expected_id" && "$expected_id" != "$target" &&
+      "$expected_id" != "guest:$target" && "$expected_id" != "host:$expected_node" ]]; then
+      printf 'Update result identity conflicts with the selected target context.\n' >&2
+      UPDATE_FAILURE=true
+      return 46
+    fi
+    if [[ -n "$expected_kind" && "$expected_kind" != "$expected_type" &&
+      ! ( "$expected_id" == "host:$expected_node" && "$expected_kind" == host ) ]]; then
+      printf 'Update result type conflicts with the selected target context.\n' >&2
+      UPDATE_FAILURE=true
+      return 46
+    fi
+    # A selected-guest worker carries the controller's host identity so its
+    # initial `host` entry point is verified. Per-guest result records must
+    # instead be bound to the exact selected numeric target and kind.
+    expected_id="$target"
+    expected_kind="$expected_type"
+  fi
+  if [[ -z "$expected_id" && -n "$expected_type" ]]; then expected_id="$target"; fi
+  if [[ -z "$expected_kind" && -n "$expected_type" ]]; then expected_kind="$expected_type"; fi
+  if [[ -z "$expected_identity_node" && -n "$expected_node" && -n "$expected_kind" ]]; then
+    expected_identity_node="$expected_node"
+  fi
   if [[ -n "$pending" ]]; then
-    STATUS_MODEL_UPDATE_RESULT "$target" "$status" "$rc" "$result_code" "$reboot" "$processed" "$pending" "$skip_reason" "$skip_message"
+    UU_API_EXPECTED_TARGET_ID="$expected_id" UU_API_EXPECTED_TARGET_KIND="$expected_kind" \
+      UU_API_EXPECTED_TARGET_NODE="$expected_identity_node" \
+      STATUS_MODEL_UPDATE_RESULT "$target" "$status" "$rc" "$result_code" "$reboot" "$processed" "$pending" "$skip_reason" "$skip_message"
   else
-    STATUS_MODEL_UPDATE_RESULT "$target" "$status" "$rc" "$result_code" "$reboot" "$processed" "" "$skip_reason" "$skip_message"
+    UU_API_EXPECTED_TARGET_ID="$expected_id" UU_API_EXPECTED_TARGET_KIND="$expected_kind" \
+      UU_API_EXPECTED_TARGET_NODE="$expected_identity_node" \
+      STATUS_MODEL_UPDATE_RESULT "$target" "$status" "$rc" "$result_code" "$reboot" "$processed" "" "$skip_reason" "$skip_message"
   fi
   local result_rc=$?
   if [[ "$result_rc" -ne 0 ]]; then
@@ -1262,6 +1308,47 @@ fi
 API_UPDATE_TARGET_IDENTITY_GUARD() {
   [[ "${UU_API_ACTION:-}" == update ]] || return 0
   local target="$1" kind="$2" expected_id="${UU_API_EXPECTED_TARGET_ID:-}"
+  local expected_kind="${UU_API_EXPECTED_TARGET_KIND:-}" expected_node="${UU_API_EXPECTED_TARGET_NODE:-}"
+  local expected_local="${UU_API_EXPECTED_TARGET_LOCAL:-remote}"
+  if [[ "$kind" != host && "$target" =~ ^[0-9]+$ &&
+    "${UU_SELECTED_GUEST_DISPATCH_VALIDATED:-false}" == true ]]; then
+    if [[ -n "$expected_id" && "$expected_id" != "$target" &&
+      "$expected_id" != "guest:$target" && "$expected_id" != "host:$expected_node" ]]; then
+      printf 'API_TARGET_IDENTITY_MISMATCH: selected guest conflicts with the expected target identity.\n' >&2
+      return 46
+    fi
+    if [[ -n "$expected_kind" && "$expected_kind" != "$kind" &&
+      ! ( "$expected_id" == "host:$expected_node" && "$expected_kind" == host ) ]]; then
+      printf 'API_TARGET_IDENTITY_MISMATCH: selected guest conflicts with the expected target type.\n' >&2
+      return 46
+    fi
+    [[ "$expected_local" == remote ]] || {
+      printf 'API_TARGET_IDENTITY_MISMATCH: selected guest locality is not remote.\n' >&2
+      return 46
+    }
+    UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS "$target" "$kind" || {
+      printf 'API_TARGET_IDENTITY_MISMATCH: target is outside the validated remote guest selection.\n' >&2
+      return 46
+    }
+    [[ -n "$expected_node" ]] || {
+      printf 'API_TARGET_IDENTITY_MISMATCH: selected remote guest owner is missing.\n' >&2
+      return 46
+    }
+    expected_id="$target"
+    expected_kind="$kind"
+    expected_local=remote
+  fi
+  if [[ -z "$expected_id" && "${UU_SELECTED_GUEST_DISPATCH_VALIDATED:-false}" == true ]] &&
+    declare -F UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS >/dev/null 2>&1; then
+    [[ "$kind" == host ]] && {
+      printf 'API_TARGET_IDENTITY_MISMATCH: remote host identity is missing.\n' >&2
+      return 46
+    }
+    UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS "$target" "$kind" || return 46
+    expected_id="$target"
+    expected_kind="$kind"
+    expected_local=remote
+  fi
   [[ -n "$expected_id" ]] || {
     printf 'API_TARGET_IDENTITY_MISMATCH: expected target identity is missing.\n' >&2
     return 46
@@ -1274,11 +1361,12 @@ API_UPDATE_TARGET_IDENTITY_GUARD() {
     return 0
   fi
   [[ "$expected_id" == "$target" || "$expected_id" == "guest:$target" ]] || return 46
+  [[ -z "$expected_kind" || "$expected_kind" == "$kind" ]] || return 46
   if ! declare -f cluster_target_api_identity_matches >/dev/null 2>&1; then
     printf 'API_TARGET_IDENTITY_MISMATCH: current Proxmox identity cannot be verified.\n' >&2
     return 46
   fi
-  cluster_target_api_identity_matches "$target" "$kind" "${UU_API_EXPECTED_TARGET_NODE:-}" "${UU_API_EXPECTED_TARGET_LOCAL:-remote}"
+  cluster_target_api_identity_matches "$target" "$kind" "$expected_node" "$expected_local"
 }
 
 MARK_PACKAGE_DATA_INVALIDATED() {
@@ -3781,6 +3869,7 @@ UPDATE_HOST () {
   local remote_workspace="" remote_job_unit="" remote_state_dir=""
   local remote_started_at="" remote_finished_at="" remote_state="" remote_workspace_setup=""
   local remote_finalize_command="" remote_handoff_rc=0
+  local controller_status_context_file="" expected_scope_env=""
   local apt_count_file rpm_count_file package_count_file product_metadata_file source
   local selected_pair selected_id selected_kind expected_kind previous_id index
   local -a selected_pairs=() selected_ids=()
@@ -3885,13 +3974,19 @@ UPDATE_HOST () {
     remote_state_dir="${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}"
     remote_started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
     printf -v remote_handoff_env \
-      'UU_LOCAL_FILES=%q LOCAL_FILES=%q UU_JOB_WORK_DIR=%q UU_TEMP_STATE_DIR=%q UU_CHECK_OUTPUT_FILE=%q UU_MAIL_OUTPUT_FILE=%q UU_JOB_LOG_FILE=%q UU_JOB_ERROR_LOG_FILE=%q UU_JOB_RUNTIME_ACTIVE=true UU_JOB_RUNTIME_MANAGED=true UU_REMOTE_NODE_HANDOFF=true UU_REMOTE_WORK_DIR=%q UU_REMOTE_STATE_DIR=%q UU_REMOTE_JOB_UNIT=%q WELCOME_SCREEN=true ' \
+      'UU_LOCAL_FILES=%q LOCAL_FILES=%q UU_JOB_WORK_DIR=%q UU_TEMP_STATE_DIR=%q UU_CHECK_OUTPUT_FILE=%q UU_MAIL_OUTPUT_FILE=%q UU_JOB_LOG_FILE=%q UU_JOB_ERROR_LOG_FILE=%q UU_JOB_RUNTIME_ACTIVE=true UU_JOB_RUNTIME_MANAGED=true UU_REMOTE_NODE_HANDOFF=true UU_REMOTE_WORK_DIR=%q UU_REMOTE_STATE_DIR=%q UU_REMOTE_JOB_UNIT=%q STATUS_MODEL_NODE=%q WELCOME_SCREEN=true ' \
       "$remote_workspace" "$remote_workspace" "$remote_workspace" "$remote_workspace/temp" \
       "$remote_workspace/check-output" "$remote_workspace/mail-output" \
       "$remote_workspace/update.log" "$remote_workspace/error.log" \
-      "$remote_workspace" "$remote_state_dir" "$remote_job_unit"
+      "$remote_workspace" "$remote_state_dir" "$remote_job_unit" "$host_node"
+    printf -v expected_scope_env \
+      'UU_API_EXPECTED_TARGET_NODE=%q UU_API_EXPECTED_TARGET_LOCAL=remote ' "$host_node"
+    remote_update_env+="$expected_scope_env"
     if [[ "${UU_API_ACTION:-}" == update ]]; then
       remote_update_env+='UU_API_ACTION=update UU_NONINTERACTIVE=true UU_API_REBOOT_ALLOWED=false '
+      printf -v expected_scope_env \
+        'UU_API_EXPECTED_TARGET_ID=%q UU_API_EXPECTED_TARGET_KIND=host ' "host:$host_node"
+      remote_update_env+="$expected_scope_env"
     elif [[ "${UU_NONINTERACTIVE:-false}" == true ]]; then
       remote_update_env+='UU_NONINTERACTIVE=true '
     fi
@@ -3964,6 +4059,51 @@ UPDATE_HOST () {
       [[ -f "$source" ]] || continue
       scp "$source" "$HOST:$remote_workspace/exit/$(basename -- "$source")"
     done
+    if [[ "$remote_status_scope" == selected-guests ]]; then
+      declare -F STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXTS >/dev/null 2>&1 || {
+        printf 'Controller mutation context export is unavailable; refusing remote guest dispatch.\n' >&2
+        ssh -q -p "$SSH_PORT" "$HOST" \
+          "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
+        UPDATE_FAILURE=true
+        return 46
+      }
+      controller_status_context_file=$(mktemp /tmp/uu-controller-mutation-context.XXXXXX) || {
+        printf 'Could not create a private controller mutation context.\n' >&2
+        ssh -q -p "$SSH_PORT" "$HOST" \
+          "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
+        UPDATE_FAILURE=true
+        return 1
+      }
+      chmod 600 "$controller_status_context_file" || {
+        rm -f -- "$controller_status_context_file"
+        ssh -q -p "$SSH_PORT" "$HOST" \
+          "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
+        UPDATE_FAILURE=true
+        return 1
+      }
+      if ! STATUS_MODEL_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" \
+        STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXTS "$host_node" "$remote_operation_id" \
+        "${selected_pairs[@]}" > "$controller_status_context_file"; then
+        rm -f -- "$controller_status_context_file"
+        ssh -q -p "$SSH_PORT" "$HOST" \
+          "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
+        printf 'Controller mutation context is invalid for selected guests on %s; refusing remote dispatch.\n' \
+          "$host_node" >&2
+        UPDATE_FAILURE=true
+        return 46
+      fi
+      if ! scp -q "$controller_status_context_file" \
+        "$HOST:$remote_workspace/controller-status-context.json"; then
+        rm -f -- "$controller_status_context_file"
+        ssh -q -p "$SSH_PORT" "$HOST" \
+          "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
+        printf 'Could not transfer controller mutation context to %s; refusing remote dispatch.\n' \
+          "$host_node" >&2
+        UPDATE_FAILURE=true
+        return 6
+      fi
+      rm -f -- "$controller_status_context_file"
+    fi
   fi
   if EFFECTIVE_HEADLESS; then
     ssh -q -p "$SSH_PORT" "$HOST" "${remote_update_env}${remote_handoff_env}bash -s" < "$0" -- "-s -c host"
@@ -4210,7 +4350,7 @@ CONTAINER_UPDATE_START () {
             fi
           else
             lifecycle_rc=$?
-            GUEST_LIFECYCLE_ERROR="post_start_probe_failed:$lifecycle_rc"
+            GUEST_LIFECYCLE_ERROR="${GUEST_LIFECYCLE_ERROR:-post_start_probe_failed:$lifecycle_rc}"
             GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
           fi
           mutation_completed=true
@@ -4626,7 +4766,7 @@ VM_UPDATE_START () {
             UPDATE_VM "$VM"
           else
             lifecycle_rc=$?
-            GUEST_LIFECYCLE_ERROR="post_start_probe_failed:$lifecycle_rc"
+            GUEST_LIFECYCLE_ERROR="${GUEST_LIFECYCLE_ERROR:-post_start_probe_failed:$lifecycle_rc}"
             GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR" || true
           fi
           if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$VM" ]] &&
