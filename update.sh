@@ -676,6 +676,40 @@ GUEST_LIFECYCLE_PROBE() {
   return 0
 }
 
+GUEST_LIFECYCLE_TARGET_OPERATION_ID() {
+  local target="$1" kind="$2" entry entry_id entry_kind entry_node key operation="" candidate
+  case "$kind" in container) kind=lxc ;; esac
+  GUEST_LIFECYCLE_OPERATION_ID=""
+  # Resolve the operation from the same target-scoped reservation list used
+  # to complete it. This avoids borrowing the last PVE task's mutable global
+  # operation ID when a job processes multiple guests.
+  if declare -p PACKAGE_MUTATION_TARGETS >/dev/null 2>&1 &&
+    declare -p PACKAGE_MUTATION_OPERATIONS >/dev/null 2>&1; then
+    for entry in "${PACKAGE_MUTATION_TARGETS[@]}"; do
+      IFS='|' read -r entry_id entry_kind entry_node <<< "$entry"
+      [[ "$entry_id" == "$target" && "$entry_kind" == "$kind" ]] || continue
+      key="$entry_id|$entry_kind|$entry_node"
+      candidate="${PACKAGE_MUTATION_OPERATIONS[$key]-}"
+      [[ -n "$candidate" ]] || continue
+      if [[ -n "$operation" && "$operation" != "$candidate" ]]; then
+        return 1
+      fi
+      operation="$candidate"
+    done
+  fi
+  if [[ -n "$operation" ]]; then
+    GUEST_LIFECYCLE_OPERATION_ID="$operation"
+    return 0
+  fi
+  # Remote workers do not hold the controller's associative reservation map;
+  # accept only the operation explicitly handed off for this remote run.
+  if [[ "${UU_REMOTE_NODE_HANDOFF:-false}" == true &&
+    "${UU_PACKAGE_MUTATION_OPERATION_ID:-}" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ]]; then
+    GUEST_LIFECYCLE_OPERATION_ID="$UU_PACKAGE_MUTATION_OPERATION_ID"
+  fi
+  return 0
+}
+
 GUEST_LIFECYCLE_BEGIN() {
   local kind="$1" target="$2" original_state="${3:-running}" started_by_job="${4:-false}" probe rc attempts=1 max_attempts=1
   GUEST_LIFECYCLE_TARGET="$target"
@@ -712,10 +746,14 @@ GUEST_LIFECYCLE_BEGIN() {
   # helper still requires the task's unique identity, terminal status, no
   # competing task and the matching (or already quiescent) mutation provenance.
   if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
-    if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "" \
+    GUEST_LIFECYCLE_TARGET_OPERATION_ID "$target" "$kind" || {
+      GUEST_LIFECYCLE_ERROR=package_mutation_operation_ambiguous
+      return 44
+    }
+    if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "$GUEST_LIFECYCLE_OPERATION_ID" \
       "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}}" \
       "$GUEST_LIFECYCLE_BOOT_MARKER"; then
-      GUEST_LIFECYCLE_ERROR=initial_proxmox_task_reconciliation_unverified
+      GUEST_LIFECYCLE_ERROR="initial_proxmox_task_reconciliation_unverified:${PROXMOX_TASK_LAST_DIAGNOSTIC:-unspecified}"
       return 44
     fi
   fi
@@ -772,10 +810,14 @@ GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
     GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
   fi
   if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
+    GUEST_LIFECYCLE_TARGET_OPERATION_ID "$target" "$kind" || {
+      GUEST_LIFECYCLE_ERROR="${stage}_package_mutation_operation_ambiguous"
+      return 44
+    }
     if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" \
-      "${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-}}" \
+      "$GUEST_LIFECYCLE_OPERATION_ID" \
       "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" "$marker"; then
-      GUEST_LIFECYCLE_ERROR="${stage}_proxmox_task_reconciliation_unverified"
+      GUEST_LIFECYCLE_ERROR="${stage}_proxmox_task_reconciliation_unverified:${PROXMOX_TASK_LAST_DIAGNOSTIC:-unspecified}"
       printf '❌ A previous Proxmox task for %s %s is not fully reconciled; refusing further guest operations.\n' \
         "${kind^^}" "$target" >&2
       return 44

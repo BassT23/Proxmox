@@ -41,6 +41,10 @@ Fixed:
   target-typed result under the canonical owner node. Initial lifecycle aborts
   retain the specific probe or task-reconciliation cause instead of replacing
   it with a generic startup error.
+- Proxmox task guards for guest lifecycle commands now use the exact
+  target-scoped package-mutation operation, and explicit empty reconciliation
+  context cannot inherit a stale operation from a previous target in the same
+  worker. Reconciliation failures report their specific validation cause.
 - Normal update output now hides known Proxmox task metadata while preserving
   backup progress and actionable errors. UI job logs apply the same fallback
   where systemd cannot filter journal output; debug mode retains full output.

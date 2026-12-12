@@ -33,6 +33,7 @@ extract_function REQUIRE_PACKAGE_DATA_INVALIDATION "$ROOT_DIR/update.sh" "$FUNCT
 extract_function MARK_PACKAGE_DATA_MUTATION_COMPLETE "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function CLEAR_PACKAGE_MUTATION_RESERVATIONS "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function RECORD_UPDATE_RESULT "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_TARGET_OPERATION_ID "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_BEGIN "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_PROBE_OBSERVATION "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$ROOT_DIR/update.sh" "$FUNCTIONS"
@@ -202,7 +203,12 @@ GUEST_LIFECYCLE_PROBE() {
 PROXMOX_TASK_GUARD_RECONCILE() {
   printf 'task-guard-reconcile kind=%s target=%s operation=%s owner=%s marker=%s\n' \
     "$1" "$2" "${3:-}" "${4:-}" "${5:-}" >> "$EVENTS"
-  [[ "${LIFECYCLE_FAILURE_POINT:-none}" != task-reconcile ]]
+  if [[ "${LIFECYCLE_FAILURE_POINT:-none}" == task-reconcile ]]; then
+    PROXMOX_TASK_LAST_DIAGNOSTIC=active_mutation_operation_mismatch
+    return 1
+  fi
+  PROXMOX_TASK_LAST_DIAGNOSTIC=guest_ready
+  return 0
 }
 UPDATE_GUEST_INTERNET_RETRY() { return 0; }
 CONTAINER_BACKUP() {
@@ -339,8 +345,9 @@ if [[ "$TARGET_KIND" == lxc && "$CHECK_RC" -eq 0 ]]; then
   reconcile_line=$(grep -n 'task-guard-reconcile kind=lxc target=110' "$EVENTS" | head -n1 | cut -d: -f1)
   backup_line=$(grep -n '^lxc-backup-gate$' "$EVENTS" | head -n1 | cut -d: -f1)
   [[ -n "$reconcile_line" && -n "$backup_line" && "$reconcile_line" -lt "$backup_line" ]]
-  [[ "$(grep -F 'task-guard-reconcile kind=lxc target=110' "$EVENTS" | head -n1)" == \
-    'task-guard-reconcile kind=lxc target=110 operation= owner=node1 marker=fixture-boot' ]]
+  expected_operation="${UPDATE_PENDING_BEFORE_OPERATION_ID[110]-}"
+  [[ -n "$expected_operation" ]]
+  grep -Fqx "task-guard-reconcile kind=lxc target=110 operation=$expected_operation owner=node1 marker=fixture-boot" "$EVENTS"
   if [[ "$LIFECYCLE" == stopped ]]; then
     start_line=$(grep -n '^proxmox pct start 110$' "$EVENTS" | head -n1 | cut -d: -f1)
     [[ -n "$start_line" && "$start_line" -lt "$reconcile_line" ]]
@@ -361,7 +368,7 @@ with open(sys.argv[1], encoding="utf-8") as source:
 assert record["last_update"]["status"] == "failed"
 message = record["last_update"]["lifecycle_error"]["message"]
 expected = {
-    "task-reconcile": "initial_proxmox_task_reconciliation_unverified",
+    "task-reconcile": "initial_proxmox_task_reconciliation_unverified:active_mutation_operation_mismatch",
     "probe-failed": "initial_probe_failed:44;original=stopped;observed=unknown:systemd:probe_unavailable",
     "marker-missing": "boot_marker_missing",
 }[sys.argv[2]]
@@ -520,8 +527,14 @@ run_case() {
   set -e
   if [[ "$lifecycle_failure_point" != none ]]; then
     [[ "$rc" -ne 0 ]] || { cat "$case_dir/harness-output" >&2; return 1; }
+  elif [[ "$backup_failure" == true ]]; then
+    [[ "$rc" -ne 0 ]] || { cat "$case_dir/harness-output" >&2; return 1; }
   elif [[ "$check_rc" -eq 0 && "$fail_package" == false ]]; then
-    [[ "$rc" -eq 0 ]] || { cat "$case_dir/harness-output" >&2; return 1; }
+    [[ "$rc" -eq 0 ]] || {
+      cat "$case_dir/harness-output" >&2
+      cat "$case_dir/events" >&2
+      return 1
+    }
   fi
   if [[ "$check_rc" -ne 0 ]]; then
     grep -Fq "POST_UPDATE_STATUS_REFRESH_FAILED target=110 exit_code=$check_rc" "$case_dir/harness-output"

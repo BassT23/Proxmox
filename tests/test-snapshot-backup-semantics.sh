@@ -43,6 +43,8 @@ source "$ROOT_DIR/target-runtime.sh"
     "$ROOT_DIR/update.sh"
   awk '/^GUEST_LIFECYCLE_PROBE_OBSERVATION\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
     "$ROOT_DIR/update.sh"
+  awk '/^GUEST_LIFECYCLE_TARGET_OPERATION_ID\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+    "$ROOT_DIR/update.sh"
   awk '/^GUEST_LIFECYCLE_ASSERT_OPERATIONAL\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
     "$ROOT_DIR/update.sh"
   awk '/^CONTAINER_BACKUP \(\)/ {copy=1} /^# User scripts/ {copy=0} copy' \

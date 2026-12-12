@@ -18,16 +18,48 @@ PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
 PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=""
 PROXMOX_TASK_GUARD_TARGET_KIND=""
 PROXMOX_TASK_LIST_FILE=""
+# Keep the caller-provided task context separate from the value this module
+# updates after each task. Otherwise a later target can inherit an earlier
+# task's operation ID from the same shell.
+PROXMOX_TASK_INITIAL_OPERATION_ID="${UU_PROXMOX_TASK_OPERATION_ID:-}"
+PROXMOX_TASK_LAST_ASSIGNED_OPERATION_ID=""
 
 PROXMOX_TASK_GUARD_PREPARE() {
   local kind="$1" target="$2" verb="$3" owner operation original_state="unknown" original_boot_marker="" status=""
+  local mutation_key mutation_operation="" lxc_operation="" vm_operation="" caller_task_operation=""
   owner="${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}"
   [[ -n "$owner" ]] || owner=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
   [[ "$owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ && "$target" =~ ^[0-9]{1,9}$ ]] || return 1
-  operation="${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-${UU_JOB_OPERATION_ID:-}}}"
+  # A package mutation reservation is the authoritative operation for a PVE
+  # task on that exact target. Look it up before using environment fallbacks,
+  # since UU_PROXMOX_TASK_OPERATION_ID is updated after every task in-process.
+  if declare -p PACKAGE_MUTATION_OPERATIONS >/dev/null 2>&1; then
+    case "$kind" in
+      lxc|vm)
+        mutation_key="$target|$kind|$owner"
+        mutation_operation="${PACKAGE_MUTATION_OPERATIONS["$mutation_key"]-}"
+        ;;
+      guest)
+        mutation_key="$target|lxc|$owner"
+        lxc_operation="${PACKAGE_MUTATION_OPERATIONS["$mutation_key"]-}"
+        mutation_key="$target|vm|$owner"
+        vm_operation="${PACKAGE_MUTATION_OPERATIONS["$mutation_key"]-}"
+        if [[ -n "$lxc_operation" && -n "$vm_operation" && "$lxc_operation" != "$vm_operation" ]]; then
+          return 1
+        fi
+        mutation_operation="${lxc_operation:-$vm_operation}"
+        ;;
+    esac
+  fi
+  if [[ -n "${UU_PROXMOX_TASK_OPERATION_ID:-}" &&
+    "${UU_PROXMOX_TASK_OPERATION_ID:-}" != "$PROXMOX_TASK_LAST_ASSIGNED_OPERATION_ID" ]]; then
+    caller_task_operation="$UU_PROXMOX_TASK_OPERATION_ID"
+  fi
+  operation="${mutation_operation:-${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_JOB_OPERATION_ID:-${caller_task_operation:-${PROXMOX_TASK_INITIAL_OPERATION_ID:-}}}}}"
   [[ "$operation" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ]] ||
     operation="uu-op-$(date -u '+%Y%m%dT%H%M%S%N')-${BASHPID:-$$}-${RANDOM:-0}"
   UU_PROXMOX_TASK_OPERATION_ID="$operation"
+  PROXMOX_TASK_LAST_ASSIGNED_OPERATION_ID="$operation"
   export UU_PROXMOX_TASK_OPERATION_ID
   if [[ "${GUEST_LIFECYCLE_KIND:-}" == "$kind" && "${GUEST_LIFECYCLE_TARGET:-}" == "$target" &&
     -n "${GUEST_LIFECYCLE_ORIGINAL_STATE:-}" ]]; then
@@ -205,14 +237,26 @@ PY
 }
 
 PROXMOX_TASK_GUARD_RECONCILE() {
-  local kind="$1" target="$2" operation="${3:-${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-}}}"
+  local kind="$1" target="$2" operation=""
   local owner="${4:-${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}}" marker="${5:-}"
   local path="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}/target-$target.json"
   local record state upid verb start_epoch exitstatus persisted_exitstatus guard_kind guard_target guard_owner guard_operation
-  local node operation_mismatch=false requested_operation="$operation"
+  local node operation_mismatch=false requested_operation=""
   local status_file="${UU_STATUS_MODEL_FILE:-${STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}}"
-  local status_context_file="" status_validation_file="$status_file"
-  [[ -f "$path" ]] || return 0
+  local status_context_file="" status_validation_file="$status_file" validation_error=""
+  PROXMOX_TASK_LAST_DIAGNOSTIC=""
+  if (( $# >= 3 )); then
+    # An explicitly empty operation means this reconciliation is not part of
+    # a current package mutation. Do not substitute a stale task ID.
+    operation="${3-}"
+  else
+    operation="${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-}}"
+  fi
+  requested_operation="$operation"
+  if [[ ! -f "$path" ]]; then
+    PROXMOX_TASK_LAST_DIAGNOSTIC=no_persisted_task_guard
+    return 0
+  fi
 record=$(python3 - "$path" <<'PY'
 import json, os, sys
 try:
@@ -231,26 +275,44 @@ try:
 except (OSError, ValueError, TypeError):
     raise SystemExit(1)
 PY
-) || return 1
+) || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=invalid_persisted_task_guard
+    return 1
+  }
   IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus <<< "$record"
   persisted_exitstatus="$exitstatus"
   [[ "$guard_kind" == "$kind" && "$guard_target" == "$target" &&
     "$guard_owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
     "$guard_operation" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ &&
-    "$state" =~ ^(submitting|submission-unknown|task-running|task-completed|task-failed)$ ]] || return 1
-  [[ -z "$owner" || "$owner" == "$guard_owner" ]] || return 1
+    "$state" =~ ^(submitting|submission-unknown|task-running|task-completed|task-failed)$ ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=task_guard_identity_or_state_invalid
+    return 1
+  }
+  [[ -z "$owner" || "$owner" == "$guard_owner" ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=task_guard_owner_mismatch
+    return 1
+  }
   [[ -z "$operation" || "$operation" == "$guard_operation" ]] || operation_mismatch=true
   owner="$guard_owner"
-  [[ "$marker" =~ ^[A-Za-z0-9._:-]{1,256}$ ]] || return 1
+  [[ "$marker" =~ ^[A-Za-z0-9._:-]{1,256}$ ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=guest_boot_marker_invalid
+    return 1
+  }
   if [[ "$operation_mismatch" == true && -n "${UU_REMOTE_WORK_DIR:-}" ]]; then
-    [[ -d "$UU_REMOTE_WORK_DIR" && ! -L "$UU_REMOTE_WORK_DIR" ]] || return 1
+    [[ -d "$UU_REMOTE_WORK_DIR" && ! -L "$UU_REMOTE_WORK_DIR" ]] || {
+      PROXMOX_TASK_LAST_DIAGNOSTIC=remote_workspace_invalid
+      return 1
+    }
     status_context_file="${UU_REMOTE_WORK_DIR%/}/controller-status-context.json"
-    [[ -f "$status_context_file" && ! -L "$status_context_file" ]] || return 1
+    [[ -f "$status_context_file" && ! -L "$status_context_file" ]] || {
+      PROXMOX_TASK_LAST_DIAGNOSTIC=controller_snapshot_missing
+      return 1
+    }
     status_validation_file="$status_context_file"
   fi
   if [[ -e "$status_validation_file" ]]; then
-    python3 - "$status_validation_file" "$target" "$kind" "$owner" \
-      "$guard_operation" "$requested_operation" "$operation_mismatch" <<'PY' || return 1
+    validation_error=$(python3 - "$status_validation_file" "$target" "$kind" "$owner" \
+      "$guard_operation" "$requested_operation" "$operation_mismatch" 2>&1 <<'PY'
 import json, os, re, stat, sys
 from datetime import datetime
 path, target, kind, owner, guard_operation, requested_operation, operation_mismatch = sys.argv[1:]
@@ -258,22 +320,22 @@ try:
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     metadata = os.fstat(fd)
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 1048576:
-        raise ValueError()
+        raise ValueError("controller_snapshot_invalid")
     with os.fdopen(fd, encoding="utf-8") as source:
         payload=json.load(source)
     targets=payload.get("targets") if isinstance(payload,dict) else None
-    if not isinstance(targets,list): raise ValueError()
+    if not isinstance(targets,list): raise ValueError("controller_snapshot_targets_invalid")
     matches=[item for item in targets if isinstance(item,dict) and str(item.get("id")) == target]
-    if len(matches) > 1: raise ValueError()
-    if operation_mismatch == "true" and len(matches) != 1: raise ValueError()
+    if len(matches) > 1: raise ValueError("controller_snapshot_target_ambiguous")
+    if operation_mismatch == "true" and len(matches) != 1: raise ValueError("controller_snapshot_target_missing")
     if matches:
         record=matches[0]
         if operation_mismatch == "true":
-            if record.get("type") != kind or record.get("node") != owner: raise ValueError()
+            if record.get("type") != kind or record.get("node") != owner: raise ValueError("controller_snapshot_identity_mismatch")
         elif record.get("type") not in (kind, "guest") or record.get("node") != owner:
-            raise ValueError()
+            raise ValueError("controller_snapshot_identity_mismatch")
         active=record.get("package_mutation_in_progress", False)
-        if type(active) is not bool: raise ValueError()
+        if type(active) is not bool: raise ValueError("controller_snapshot_mutation_state_invalid")
         if operation_mismatch == "true":
             invalidated=record.get("package_data_invalidated")
             current_operation=record.get("package_mutation_operation_id")
@@ -283,17 +345,26 @@ try:
                 current_operation != requested_operation or
                 type(generation) is not int or generation < 1 or
                 not isinstance(invalidated_at, str) or not invalidated_at):
-                raise ValueError()
-            stamp=datetime.fromisoformat(invalidated_at.replace("Z", "+00:00"))
-            if stamp.tzinfo is None: raise ValueError()
+                raise ValueError("controller_snapshot_operation_or_generation_mismatch")
+            try:
+                stamp=datetime.fromisoformat(invalidated_at.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError("controller_snapshot_invalidation_timestamp_invalid") from exc
+            if stamp.tzinfo is None: raise ValueError("controller_snapshot_invalidation_timestamp_invalid")
         elif active and record.get("package_mutation_operation_id") not in {guard_operation, requested_operation}:
-            raise ValueError()
-except (OSError, ValueError, TypeError):
+            raise ValueError("active_mutation_operation_mismatch")
+except (OSError, ValueError, TypeError) as exc:
+    print(str(exc) or "controller_snapshot_validation_failed", file=sys.stderr)
     raise SystemExit(1)
 PY
+    ) || {
+      PROXMOX_TASK_LAST_DIAGNOSTIC="${validation_error:-controller_snapshot_validation_failed}"
+      return 1
+    }
   elif [[ "$operation_mismatch" == true ]]; then
     # A different caller operation may reconcile the old task only when it
     # can also verify the matching, active controller reservation context.
+    PROXMOX_TASK_LAST_DIAGNOSTIC=controller_snapshot_missing
     return 1
   fi
   operation="$guard_operation"
@@ -303,7 +374,10 @@ PY
   # for this exact owner, guest, task class, and persisted start time.
   if [[ -z "$upid" || "$state" == submitting || "$state" == submission-unknown || "$state" == task-running ]]; then
     if [[ -z "$upid" ]]; then
-      PROXMOX_TASK_FIND_RECOVERY_CANDIDATE "$kind" "$target" "$verb" "$owner" "$start_epoch" || return 1
+      PROXMOX_TASK_FIND_RECOVERY_CANDIDATE "$kind" "$target" "$verb" "$owner" "$start_epoch" || {
+        PROXMOX_TASK_LAST_DIAGNOSTIC=task_recovery_candidate_unverified
+        return 1
+      }
       upid="$PROXMOX_TASK_RECOVERY_UPID"
       PROXMOX_TASK_GUARD_DIR="$(dirname -- "$path")"
       PROXMOX_TASK_GUARD_FILE="$path"
@@ -311,18 +385,36 @@ PY
       PROXMOX_TASK_GUARD_OWNER_NODE="$owner"
       PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
       PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=""
-      PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" task-running "$upid" "" || return 1
+      PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" task-running "$upid" "" || {
+        PROXMOX_TASK_LAST_DIAGNOSTIC=task_guard_recovery_persist_failed
+        return 1
+      }
     fi
   fi
-  PROXMOX_TASK_EXTRACT_UPID "$upid" || return 1
+  PROXMOX_TASK_EXTRACT_UPID "$upid" || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=task_upid_invalid
+    return 1
+  }
   node="$PROXMOX_TASK_EXTRACTED_NODE"
-  [[ "${node,,}" == "${owner,,}" ]] || return 1
+  [[ "${node,,}" == "${owner,,}" ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=task_upid_owner_mismatch
+    return 1
+  }
   # A list row is discovery metadata only. The UPID status endpoint is the
   # authority for running/stopped and exitstatus, including archive recovery.
-  PROXMOX_TASK_STATUS_READ "$node" "$upid" || return 1
-  [[ "$PROXMOX_TASK_STATUS_STATE" == stopped && -n "$PROXMOX_TASK_STATUS_EXIT" ]] || return 1
+  PROXMOX_TASK_STATUS_READ "$node" "$upid" || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=task_status_query_failed
+    return 1
+  }
+  [[ "$PROXMOX_TASK_STATUS_STATE" == stopped && -n "$PROXMOX_TASK_STATUS_EXIT" ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=task_not_terminal_or_exitstatus_missing
+    return 1
+  }
   if [[ "$state" == task-completed || "$state" == task-failed ]]; then
-    [[ "$persisted_exitstatus" == "$PROXMOX_TASK_STATUS_EXIT" ]] || return 1
+    [[ "$persisted_exitstatus" == "$PROXMOX_TASK_STATUS_EXIT" ]] || {
+      PROXMOX_TASK_LAST_DIAGNOSTIC=task_exitstatus_changed
+      return 1
+    }
   fi
   exitstatus="$PROXMOX_TASK_STATUS_EXIT"
   if [[ "$state" == submitting || "$state" == submission-unknown || "$state" == task-running ]]; then
@@ -332,10 +424,16 @@ PY
     PROXMOX_TASK_GUARD_OWNER_NODE="$owner"
     PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
     [[ "$exitstatus" == OK ]] && state=task-completed || state=task-failed
-    PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" "$state" "$upid" "$exitstatus" || return 1
+    PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" "$state" "$upid" "$exitstatus" || {
+      PROXMOX_TASK_LAST_DIAGNOSTIC=task_guard_completion_persist_failed
+      return 1
+    }
   fi
-  PROXMOX_TASK_TARGET_NO_COMPETING_TASKS "$owner" "$target" "$upid" || return 1
-  python3 - "$path" "$kind" "$target" "$owner" "$operation" "$marker" <<'PY'
+  PROXMOX_TASK_TARGET_NO_COMPETING_TASKS "$owner" "$target" "$upid" || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=competing_task_or_task_list_unverified
+    return 1
+  }
+  if python3 - "$path" "$kind" "$target" "$owner" "$operation" "$marker" <<'PY'
 import fcntl
 import json
 import os
@@ -388,6 +486,13 @@ with lock:
         except FileNotFoundError:
             pass
 PY
+  then
+    PROXMOX_TASK_LAST_DIAGNOSTIC=guest_ready
+    return 0
+  else
+    PROXMOX_TASK_LAST_DIAGNOSTIC=guest_ready_guard_persist_failed
+    return 1
+  fi
 }
 
 PROXMOX_TASK_GUARD_CLEAR_NOT_STARTED() {

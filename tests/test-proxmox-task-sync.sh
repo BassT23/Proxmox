@@ -231,6 +231,7 @@ printf '{"schema_version":1,"targets":[]}\n' > "$UU_STATUS_MODEL_FILE"
 
 # shellcheck source=/dev/null
 source "$ROOT_DIR/target-runtime.sh"
+declare -gA PACKAGE_MUTATION_OPERATIONS=()
 
 # Asynchronous worker submissions must route through the same status waiter.
 # pct fstrim is intentionally excluded: PVE executes it synchronously and
@@ -411,6 +412,40 @@ with open(path, "w", encoding="utf-8") as output:
     output.write("\n")
 PY
 }
+
+# The task guard for a stopped guest's initial start must inherit that exact
+# guest reservation, not the last task operation left in the worker shell.
+FIXTURE_MUTATION_TARGET=900
+mutation_operation=uu-op-20261212T120010000000000-900-51
+PACKAGE_MUTATION_OPERATIONS["$FIXTURE_MUTATION_TARGET|lxc|node1"]="$mutation_operation"
+write_fixture_status_record "$FIXTURE_MUTATION_TARGET" "$mutation_operation"
+export UU_PROXMOX_TASK_OPERATION_ID=uu-op-20261212T120009000000000-899-50
+FIXTURE_MODE=ok RUN_PROXMOX_COMMAND pct start "$FIXTURE_MUTATION_TARGET" >"$WORK_DIR/mutation-start" 2>&1
+mutation_guard="$UU_PROXMOX_TASK_GUARD_DIR/target-$FIXTURE_MUTATION_TARGET.json"
+[[ "$(read_guard_field "$mutation_guard" operation_id)" == "$mutation_operation" ]]
+[[ "$(read_guard_field "$mutation_guard" state)" == task-completed ]]
+PROXMOX_TASK_GUARD_RECONCILE lxc "$FIXTURE_MUTATION_TARGET" \
+  "$mutation_operation" node1 fixture-marker
+[[ "$(read_guard_field "$mutation_guard" verification_state)" == guest-ready ]]
+unset 'PACKAGE_MUTATION_OPERATIONS[900|lxc|node1]'
+
+# An explicit empty operation means no active package operation. A stale task
+# operation from a prior target must not turn it into a mismatched reservation.
+FIXTURE_RECOVERY_TARGET=901
+FIXTURE_RECOVERY_UPID='UPID:node1:000000c8:000000c9:000000ca:vzstart:901:root@pam:'
+recovery_operation=uu-op-20261212T120011000000000-901-52
+prepare_recovery_guard "$FIXTURE_RECOVERY_TARGET" "$recovery_operation" lxc start
+PROXMOX_TASK_GUARD_WRITE lxc "$FIXTURE_RECOVERY_TARGET" start task-running \
+  "$FIXTURE_RECOVERY_UPID" ""
+PROXMOX_TASK_GUARD_WRITE lxc "$FIXTURE_RECOVERY_TARGET" start task-completed \
+  "$FIXTURE_RECOVERY_UPID" OK
+export UU_PROXMOX_TASK_OPERATION_ID=uu-op-20261212T120012000000000-902-53
+FIXTURE_RECOVERY_STATUS=success PROXMOX_TASK_GUARD_RECONCILE \
+  lxc "$FIXTURE_RECOVERY_TARGET" "" node1 fixture-marker
+recovery_guard="$UU_PROXMOX_TASK_GUARD_DIR/target-$FIXTURE_RECOVERY_TARGET.json"
+[[ "$(read_guard_field "$recovery_guard" operation_id)" == "$recovery_operation" ]]
+[[ "$(read_guard_field "$recovery_guard" verification_state)" == guest-ready ]]
+unset FIXTURE_RECOVERY_STATUS
 
 FIXTURE_RECOVERY_TARGET=707
 FIXTURE_RECOVERY_UPID='UPID:node1:00000051:00000052:00000053:vzsnapshot:707:root@pam:'
