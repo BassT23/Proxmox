@@ -706,6 +706,19 @@ GUEST_LIFECYCLE_BEGIN() {
   done
   GUEST_LIFECYCLE_BOOT_MARKER="${probe##*|}"
   [[ -n "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]] || { GUEST_LIFECYCLE_ERROR=boot_marker_missing; return 44; }
+  # A previous worker may have died after PVE accepted a lifecycle task. Once
+  # this probe proves the guest is ready, reconcile that exact persisted task
+  # before taking a package baseline or starting any new PVE operation. The
+  # helper still requires the task's unique identity, terminal status, no
+  # competing task and the matching (or already quiescent) mutation provenance.
+  if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
+    if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "" \
+      "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}}" \
+      "$GUEST_LIFECYCLE_BOOT_MARKER"; then
+      GUEST_LIFECYCLE_ERROR=initial_proxmox_task_reconciliation_unverified
+      return 44
+    fi
+  fi
   return 0
 }
 
@@ -4298,7 +4311,7 @@ UPDATE_CONTAINER () {
     -z "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]]; then
     GUEST_LIFECYCLE_BEGIN lxc "$CONTAINER" running false || {
       lifecycle_rc=$?
-      GUEST_LIFECYCLE_ERROR="initial_probe_failed:$lifecycle_rc"
+      GUEST_LIFECYCLE_ERROR="${GUEST_LIFECYCLE_ERROR:-initial_probe_failed:$lifecycle_rc}"
       GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR"
       CCONTAINER=""
       return 1
@@ -4768,7 +4781,7 @@ UPDATE_VM () {
     -z "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]]; then
     GUEST_LIFECYCLE_BEGIN vm "$VM" running false || {
       lifecycle_rc=$?
-      GUEST_LIFECYCLE_ERROR="initial_probe_failed:$lifecycle_rc"
+      GUEST_LIFECYCLE_ERROR="${GUEST_LIFECYCLE_ERROR:-initial_probe_failed:$lifecycle_rc}"
       GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
       CVM=""
       return 1

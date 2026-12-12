@@ -2663,6 +2663,74 @@ PY
   return "$result"
 }
 
+STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXT() {
+  local target_id="$1" target_type="$2" target_node="${3:-}" operation_id="$4"
+  local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
+  local status_lock_file="${status_file}.lock" status_lock_fd
+  [[ -n "$target_id" && -n "$target_type" && -n "$target_node" && -n "$operation_id" ]] || return 2
+  exec {status_lock_fd}>"$status_lock_file" || return 1
+  if ! flock -s "$status_lock_fd"; then
+    exec {status_lock_fd}>&-
+    return 1
+  fi
+  python3 - "$status_file" "$target_id" "$target_type" "$target_node" "$operation_id" <<'PY'
+import json
+import re
+import sys
+from datetime import datetime
+
+status_file, target_id, target_type, target_node, operation_id = sys.argv[1:]
+if not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation_id):
+    raise SystemExit(46)
+try:
+    with open(status_file, encoding="utf-8") as source:
+        payload = json.load(source)
+except (FileNotFoundError, OSError, ValueError):
+    raise SystemExit(1)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list):
+    raise SystemExit(1)
+matches = [record for record in targets
+           if isinstance(record, dict) and record.get("id") == target_id
+           and record.get("type") == target_type and record.get("node") == target_node]
+if len(matches) != 1:
+    raise SystemExit(46)
+record = matches[0]
+generation = record.get("package_mutation_generation")
+invalidated_at = record.get("package_data_invalidated_at")
+if (record.get("package_mutation_in_progress") is not True or
+        record.get("package_data_invalidated") is not True or
+        record.get("package_mutation_operation_id") != operation_id or
+        type(generation) is not int or generation < 1 or
+        not isinstance(invalidated_at, str)):
+    raise SystemExit(46)
+try:
+    timestamp = datetime.fromisoformat(invalidated_at.replace("Z", "+00:00"))
+except ValueError:
+    raise SystemExit(46)
+if timestamp.tzinfo is None:
+    raise SystemExit(46)
+context = {
+    "schema_version": 1,
+    "targets": [{
+        "id": target_id,
+        "type": target_type,
+        "node": target_node,
+        "package_mutation_generation": generation,
+        "package_mutation_in_progress": True,
+        "package_mutation_operation_id": operation_id,
+        "package_data_invalidated": True,
+        "package_data_invalidated_at": invalidated_at,
+    }],
+}
+json.dump(context, sys.stdout, separators=(",", ":"), sort_keys=True)
+sys.stdout.write("\n")
+PY
+  local result=$?
+  exec {status_lock_fd}>&-
+  return "$result"
+}
+
 STATUS_MODEL_UPDATE_RESULT() {
   local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
   local target_id="$1" update_status="$2" exit_code="$3"

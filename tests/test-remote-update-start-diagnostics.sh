@@ -10,7 +10,8 @@ operation_id=uu-op-fixture-20261206T093800-1
 cat > "$WORK_DIR/local/status.json" <<JSON
 {"schema_version":1,"targets":[{"id":"host:node3","type":"host","node":"node3",
 "package_data_invalidated":true,"package_mutation_in_progress":true,
-"package_mutation_generation":1,"package_mutation_operation_id":"$operation_id"}]}
+"package_mutation_generation":1,"package_mutation_operation_id":"$operation_id",
+"package_data_invalidated_at":"2026-12-06T09:38:00Z"}]}
 JSON
 printf 'IN_HEADLESS_MODE="true"\n' > "$WORK_DIR/local/update.conf"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK_DIR/local/update.sh"
@@ -33,8 +34,23 @@ case "$last" in
 esac
 exit 0
 EOF
-printf '#!/bin/sh\nexit 0\n' > "$WORK_DIR/bin/scp"
+cat > "$WORK_DIR/bin/scp" <<'EOF'
+#!/bin/sh
+source_file=
+destination=
+for arg do
+  source_file=${destination:-$arg}
+  destination=$arg
+done
+case "$destination" in
+  *controller-status-context.json)
+    cp -- "$source_file" "$CAPTURED_RESERVATION_CONTEXT"
+    ;;
+esac
+exit 0
+EOF
 chmod 750 "$WORK_DIR/bin/ssh" "$WORK_DIR/bin/scp"
+export CAPTURED_RESERVATION_CONTEXT="$WORK_DIR/captured-controller-context.json"
 
 run_remote_start() {
   local output_file="$1" error_file="$2"
@@ -76,6 +92,23 @@ fi
 grep -Fq 'Could not start update job on node3.' "$WORK_DIR/ssh-failure.err"
 assert_absent 'fixture-secret' "$WORK_DIR/ssh-failure.err"
 assert_absent 'Permission denied' "$WORK_DIR/ssh-failure.err"
+python3 - "$CAPTURED_RESERVATION_CONTEXT" "$operation_id" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    payload=json.load(source)
+assert payload == {
+    "schema_version": 1,
+    "targets": [{
+        "id": "host:node3", "type": "host", "node": "node3",
+        "package_mutation_generation": 1,
+        "package_mutation_in_progress": True,
+        "package_mutation_operation_id": sys.argv[2],
+        "package_data_invalidated": True,
+        "package_data_invalidated_at": "2026-12-06T09:38:00Z",
+    }],
+}
+assert "updates" not in payload["targets"][0]
+PY
 
 set +e
 run_remote_start "$WORK_DIR/systemd-failure.out" "$WORK_DIR/systemd-failure.err" \

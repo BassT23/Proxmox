@@ -53,9 +53,10 @@ Fixed:
 - Guest update-result checks now run once after the matching package-mutation
   reservation is completed, so the active mutation window cannot turn a
   successful LXC or VM package update into a rejected check and failed update.
-- Proxmox snapshot, snapshot-delete, backup, guest lifecycle, transfer, and
-  trim tasks now wait for their UPID to reach a verified terminal status;
-  failed or unverified tasks stop dependent work, and unresolved guest tasks
+- Asynchronous Proxmox snapshot, snapshot-delete, backup, guest lifecycle, and
+  transfer tasks now wait for a verified terminal task status; synchronous
+  `pct fstrim` uses its command result instead of requiring a nonexistent UPID.
+  Failed or unverified tasks stop dependent work, and unresolved guest tasks
   retain their package-mutation reservation.
 - Proxmox task reconciliation now handles native and wrapped task-list arrays,
   pages active/all-task queries, and confirms terminal state and exit status
@@ -63,10 +64,17 @@ Fixed:
   Incomplete, malformed, or identity-mismatched task listings remain fail-closed.
 - Missing Proxmox backup task UPIDs can now be recovered for canonical LXC and
   VM targets while preserving the existing identity and terminal-status checks.
+- Missing UPIDs for asynchronous Proxmox CLI submissions, including `pct push`
+  and guest lifecycle tasks, are recovered only from a unique, complete,
+  identity- and time-matched task listing. A verified ready-state probe
+  automatically reconciles completed or interrupted task guards before the
+  next guest operation; unresolved or competing tasks remain fail-closed.
 - Proxmox task submissions now have durable per-target records bound to the
   guest identity, owner node, operation ID, task, and UPID. Unknown submissions
   and interrupted workers remain blocked until a unique terminal task and a
-  safe guest state are verified; unrelated targets remain independent.
+  safe guest state are verified. Remote recovery also requires a minimal,
+  target-scoped controller reservation context matching the current operation;
+  unrelated targets remain independent.
 - Explicit WebUI guest reboots now wait for the Proxmox task, then require a
   changed guest boot marker and verified operational readiness before the job
   is reported successful. Host reboot handling remains separate.

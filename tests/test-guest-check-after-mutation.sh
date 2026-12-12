@@ -192,6 +192,11 @@ GUEST_LIFECYCLE_PROBE() {
   fi
   printf 'UU_GUEST_READY|systemd|%s\n' "${FIXTURE_BOOT_MARKER:-fixture-boot}"
 }
+PROXMOX_TASK_GUARD_RECONCILE() {
+  printf 'task-guard-reconcile kind=%s target=%s operation=%s owner=%s marker=%s\n' \
+    "$1" "$2" "${3:-}" "${4:-}" "${5:-}" >> "$EVENTS"
+  [[ "${TASK_RECONCILE_FAIL:-false}" != true ]]
+}
 UPDATE_GUEST_INTERNET_RETRY() { return 0; }
 CONTAINER_BACKUP() {
   printf 'lxc-backup-gate\n' >> "$EVENTS"
@@ -314,6 +319,17 @@ case "$TARGET_KIND" in
     VM_UPDATE_START
     ;;
 esac
+if [[ "$TARGET_KIND" == lxc && "$CHECK_RC" -eq 0 ]]; then
+  reconcile_line=$(grep -n 'task-guard-reconcile kind=lxc target=110' "$EVENTS" | head -n1 | cut -d: -f1)
+  backup_line=$(grep -n '^lxc-backup-gate$' "$EVENTS" | head -n1 | cut -d: -f1)
+  [[ -n "$reconcile_line" && -n "$backup_line" && "$reconcile_line" -lt "$backup_line" ]]
+  [[ "$(grep -F 'task-guard-reconcile kind=lxc target=110' "$EVENTS" | head -n1)" == \
+    'task-guard-reconcile kind=lxc target=110 operation= owner=node1 marker=fixture-boot' ]]
+  if [[ "$LIFECYCLE" == stopped ]]; then
+    start_line=$(grep -n '^proxmox pct start 110$' "$EVENTS" | head -n1 | cut -d: -f1)
+    [[ -n "$start_line" && "$start_line" -lt "$reconcile_line" ]]
+  fi
+fi
 printf 'update-failure=%s\n' "$UPDATE_FAILURE" >> "$EVENTS"
 
 if [[ "$CHECK_RC" -eq 0 ]]; then

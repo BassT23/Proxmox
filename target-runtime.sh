@@ -2,7 +2,7 @@
 
 # Small shared runtime helpers for the Target -> Transport -> Updater split.
 # Proxmox task wrappers preserve streaming output while verifying asynchronous
-# task completion through the read-only task-status API.
+# worker-task completion through the read-only task-status API.
 
 declare -gA PROXMOX_TASK_UNVERIFIED_TARGETS=()
 declare -ga PROXMOX_TASK_TEMP_FILES=()
@@ -209,7 +209,9 @@ PROXMOX_TASK_GUARD_RECONCILE() {
   local owner="${4:-${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}}" marker="${5:-}"
   local path="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}/target-$target.json"
   local record state upid verb start_epoch exitstatus persisted_exitstatus guard_kind guard_target guard_owner guard_operation
-  local node
+  local node operation_mismatch=false requested_operation="$operation"
+  local status_file="${UU_STATUS_MODEL_FILE:-${STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}}"
+  local status_context_file="" status_validation_file="$status_file"
   [[ -f "$path" ]] || return 0
 record=$(python3 - "$path" <<'PY'
 import json, os, sys
@@ -237,32 +239,64 @@ PY
     "$guard_operation" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ &&
     "$state" =~ ^(submitting|submission-unknown|task-running|task-completed|task-failed)$ ]] || return 1
   [[ -z "$owner" || "$owner" == "$guard_owner" ]] || return 1
-  [[ -z "$operation" || "$operation" == "$guard_operation" ]] || return 1
+  [[ -z "$operation" || "$operation" == "$guard_operation" ]] || operation_mismatch=true
   owner="$guard_owner"
-  operation="$guard_operation"
   [[ "$marker" =~ ^[A-Za-z0-9._:-]{1,256}$ ]] || return 1
-  local status_file="${UU_STATUS_MODEL_FILE:-${STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}}"
-  if [[ -e "$status_file" ]]; then
-    python3 - "$status_file" "$target" "$kind" "$owner" "$operation" <<'PY' || return 1
-import json, re, sys
-path, target, kind, owner, operation = sys.argv[1:]
+  if [[ "$operation_mismatch" == true && -n "${UU_REMOTE_WORK_DIR:-}" ]]; then
+    [[ -d "$UU_REMOTE_WORK_DIR" && ! -L "$UU_REMOTE_WORK_DIR" ]] || return 1
+    status_context_file="${UU_REMOTE_WORK_DIR%/}/controller-status-context.json"
+    [[ -f "$status_context_file" && ! -L "$status_context_file" ]] || return 1
+    status_validation_file="$status_context_file"
+  fi
+  if [[ -e "$status_validation_file" ]]; then
+    python3 - "$status_validation_file" "$target" "$kind" "$owner" \
+      "$guard_operation" "$requested_operation" "$operation_mismatch" <<'PY' || return 1
+import json, os, re, stat, sys
+from datetime import datetime
+path, target, kind, owner, guard_operation, requested_operation, operation_mismatch = sys.argv[1:]
 try:
-    with open(path, encoding="utf-8") as source:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    metadata = os.fstat(fd)
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 1048576:
+        raise ValueError()
+    with os.fdopen(fd, encoding="utf-8") as source:
         payload=json.load(source)
     targets=payload.get("targets") if isinstance(payload,dict) else None
     if not isinstance(targets,list): raise ValueError()
     matches=[item for item in targets if isinstance(item,dict) and str(item.get("id")) == target]
     if len(matches) > 1: raise ValueError()
+    if operation_mismatch == "true" and len(matches) != 1: raise ValueError()
     if matches:
         record=matches[0]
-        if record.get("type") not in (kind, "guest") or record.get("node") != owner: raise ValueError()
+        if operation_mismatch == "true":
+            if record.get("type") != kind or record.get("node") != owner: raise ValueError()
+        elif record.get("type") not in (kind, "guest") or record.get("node") != owner:
+            raise ValueError()
         active=record.get("package_mutation_in_progress", False)
         if type(active) is not bool: raise ValueError()
-        if active and record.get("package_mutation_operation_id") != operation: raise ValueError()
+        if operation_mismatch == "true":
+            invalidated=record.get("package_data_invalidated")
+            current_operation=record.get("package_mutation_operation_id")
+            generation=record.get("package_mutation_generation")
+            invalidated_at=record.get("package_data_invalidated_at")
+            if (active is not True or invalidated is not True or
+                current_operation != requested_operation or
+                type(generation) is not int or generation < 1 or
+                not isinstance(invalidated_at, str) or not invalidated_at):
+                raise ValueError()
+            stamp=datetime.fromisoformat(invalidated_at.replace("Z", "+00:00"))
+            if stamp.tzinfo is None: raise ValueError()
+        elif active and record.get("package_mutation_operation_id") not in {guard_operation, requested_operation}:
+            raise ValueError()
 except (OSError, ValueError, TypeError):
     raise SystemExit(1)
 PY
+  elif [[ "$operation_mismatch" == true ]]; then
+    # A different caller operation may reconcile the old task only when it
+    # can also verify the matching, active controller reservation context.
+    return 1
   fi
+  operation="$guard_operation"
 
   # A worker may have died after PVE accepted a command but before the
   # UPID reached its output stream. Recover only one uniquely matching task
@@ -652,7 +686,7 @@ PROXMOX_TASK_CONTEXT() {
   # Direct Proxmox CLI invocations.
   if [[ "${1:-}" == pct || "${1:-}" == qm ]]; then
     case "${2:-}" in
-      snapshot|delsnapshot|start|shutdown|stop|reboot|suspend|resume|push|fstrim)
+      snapshot|delsnapshot|start|shutdown|stop|reboot|suspend|resume|push)
         target="${3:-}"
         [[ "$target" =~ ^[0-9]{1,9}$ ]] || return 1
         PROXMOX_TASK_REQUIRED=true
@@ -663,6 +697,10 @@ PROXMOX_TASK_CONTEXT() {
         return 0
         ;;
     esac
+    # pct fstrim runs synchronously and returns a null result; its CLI exit
+    # means the operation returned. It does not create a Proxmox worker task.
+    # qm has no top-level fstrim command.
+    [[ "${1:-}" == pct && "${2:-}" == fstrim ]] && return 1
   elif [[ "${1:-}" == vzdump && "${2:-}" =~ ^[0-9]{1,9}$ ]]; then
     PROXMOX_TASK_REQUIRED=true
     PROXMOX_TASK_KIND=guest
@@ -675,7 +713,7 @@ PROXMOX_TASK_CONTEXT() {
   # entire shell command argument with a fixed executable/verb/VMID prefix;
   # arbitrary SSH text is never evaluated by this parser.
   for arg in "$@"; do
-    if [[ "$arg" =~ ^(pct|qm)[[:space:]]+(snapshot|delsnapshot|start|shutdown|stop|reboot|suspend|resume|push|fstrim)[[:space:]]+([0-9]{1,9})([[:space:]]|$) ]]; then
+    if [[ "$arg" =~ ^(pct|qm)[[:space:]]+(snapshot|delsnapshot|start|shutdown|stop|reboot|suspend|resume|push)[[:space:]]+([0-9]{1,9})([[:space:]]|$) ]]; then
       PROXMOX_TASK_REQUIRED=true
       [[ "${BASH_REMATCH[1]}" != qm ]] || PROXMOX_TASK_KIND=vm
       [[ "${BASH_REMATCH[1]}" != pct ]] || PROXMOX_TASK_KIND=lxc
@@ -683,6 +721,8 @@ PROXMOX_TASK_CONTEXT() {
       PROXMOX_TASK_TARGET="${BASH_REMATCH[3]}"
       return 0
     fi
+    # Remote pct fstrim is synchronous too; qm fstrim is not a CLI command.
+    [[ "$arg" =~ ^pct[[:space:]]+fstrim[[:space:]]+[0-9]{1,9}([[:space:]]|$) ]] && return 1
     if [[ "$arg" =~ ^vzdump[[:space:]]+([0-9]{1,9})([[:space:]]|$) ]]; then
       PROXMOX_TASK_REQUIRED=true
       PROXMOX_TASK_KIND=guest
@@ -854,6 +894,7 @@ PROXMOX_TASK_WAIT() {
   local command_output="${5:-}"
   local -a upids=()
   local upid node wait_limit poll_interval started now elapsed query_error="" exitstatus="" safe_exitstatus safe_reason
+  local recovery_error="" recovery_start="" recovered_upid=""
   PROXMOX_TASK_LAST_STATE="unverified"
   PROXMOX_TASK_LAST_EXITSTATUS=""
   PROXMOX_TASK_LAST_UPID=""
@@ -861,15 +902,66 @@ PROXMOX_TASK_WAIT() {
   if [[ -s "$upid_file" ]]; then
     mapfile -t upids < <(LC_ALL=C sort -u -- "$upid_file")
   fi
-  if (( ${#upids[@]} != 1 )); then
-    if (( command_rc != 0 )) && PROXMOX_TASK_KNOWN_NOT_STARTED "${PROXMOX_TASK_VERB:-}" "$command_output"; then
-      PROXMOX_TASK_LAST_STATE=command_failed_before_task
-      PROXMOX_TASK_LAST_DIAGNOSTIC="command_exit=$command_rc; no task UPID was emitted"
-      PROXMOX_TASK_GUARD_CLEAR_NOT_STARTED "$target" "$PROXMOX_TASK_GUARD_OPERATION_ID" || return 1
-      return "$command_rc"
+  if (( ${#upids[@]} == 0 )) && (( command_rc != 0 )) &&
+    PROXMOX_TASK_KNOWN_NOT_STARTED "${PROXMOX_TASK_VERB:-}" "$command_output"; then
+    PROXMOX_TASK_LAST_STATE=command_failed_before_task
+    PROXMOX_TASK_LAST_DIAGNOSTIC="command_exit=$command_rc; no task UPID was emitted"
+    PROXMOX_TASK_GUARD_CLEAR_NOT_STARTED "$target" "$PROXMOX_TASK_GUARD_OPERATION_ID" || return 1
+    return "$command_rc"
+  fi
+  # Some PVE CLI paths do not expose the worker UPID to the caller (pct push,
+  # vzdump, and lifecycle commands whose worker output is detached from the
+  # command's captured stream). Recover only one unique task from the complete,
+  # paginated listing, matching the persisted owner, target, verb and start
+  # time. The individual UPID status API below remains authoritative.
+  if (( ${#upids[@]} == 0 )); then
+    recovery_start=$(python3 - "${PROXMOX_TASK_GUARD_FILE:-}" \
+      "${PROXMOX_TASK_GUARD_TARGET_KIND:-$kind}" "$target" \
+      "${PROXMOX_TASK_GUARD_OWNER_NODE:-}" "${PROXMOX_TASK_GUARD_OPERATION_ID:-}" \
+      "${PROXMOX_TASK_VERB:-}" <<'PY'
+import json, os, sys
+path, kind, target, owner, operation, verb = sys.argv[1:]
+try:
+    if not path or not owner or not operation:
+        raise ValueError()
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, encoding="utf-8") as source:
+        record = json.load(source)
+    if (not isinstance(record, dict) or record.get("target_type") != kind or
+        str(record.get("target_id")) != target or record.get("owner_node") != owner or
+        record.get("operation_id") != operation or record.get("verb") != verb or
+        record.get("state") not in {"submitting", "submission-unknown"} or record.get("upid")):
+        raise ValueError()
+    epoch = record.get("started_epoch")
+    if type(epoch) is not int or epoch < 0:
+        raise ValueError()
+    print(epoch)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+PY
+    ) || recovery_start=""
+    if [[ "$recovery_start" =~ ^[0-9]+$ ]] &&
+      PROXMOX_TASK_FIND_RECOVERY_CANDIDATE "$kind" "$target" \
+        "${PROXMOX_TASK_VERB:-}" "${PROXMOX_TASK_GUARD_OWNER_NODE:-}" "$recovery_start"; then
+      recovered_upid="$PROXMOX_TASK_RECOVERY_UPID"
+      if [[ -n "$recovered_upid" ]] && PROXMOX_TASK_GUARD_WRITE \
+        "${PROXMOX_TASK_GUARD_TARGET_KIND:-$kind}" "$target" "${PROXMOX_TASK_VERB:-}" \
+        task-running "$recovered_upid" "" && printf '%s\n' "$recovered_upid" >> "$upid_file"; then
+        upids=("$recovered_upid")
+        [[ "$debug" != true ]] || printf \
+          'PROXMOX_TASK_SYNC target=%s:%s result=recovered source=unique_task_listing\n' \
+          "$kind" "$target" >&2
+      else
+        recovery_error=task_recovery_guard_write_failed
+      fi
+    else
+      recovery_error="${PROXMOX_TASK_LAST_DIAGNOSTIC:-task_recovery_context_unavailable}"
     fi
+  fi
+  if (( ${#upids[@]} != 1 )); then
     PROXMOX_TASK_LAST_STATE=unverified
     PROXMOX_TASK_LAST_DIAGNOSTIC="missing_or_ambiguous_upid"
+    [[ -z "$recovery_error" ]] || PROXMOX_TASK_LAST_DIAGNOSTIC+=";task_recovery=$recovery_error"
     PROXMOX_TASK_GUARD_WRITE "${PROXMOX_TASK_GUARD_TARGET_KIND:-$kind}" "$target" "${PROXMOX_TASK_VERB:-unknown}" \
       submission-unknown "" "$PROXMOX_TASK_LAST_DIAGNOSTIC" || true
     PROXMOX_TASK_MARK_UNVERIFIED "$kind" "$target" "$PROXMOX_TASK_LAST_DIAGNOSTIC"

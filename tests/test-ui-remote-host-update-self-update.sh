@@ -18,6 +18,8 @@ for file in job-runner.sh update.sh update.conf product-metadata.sh; do
   printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK_DIR/controller/$file"
   chmod 750 "$WORK_DIR/controller/$file"
 done
+cp "$ROOT_DIR/status-model.sh" "$WORK_DIR/controller/status-model.sh"
+chmod 640 "$WORK_DIR/controller/status-model.sh"
 
 cat > "$WORK_DIR/controller/record-runner" <<'EOF'
 #!/usr/bin/env bash
@@ -38,6 +40,13 @@ esac
 EOF
 cat > "$WORK_DIR/bin/scp" <<'EOF'
 #!/usr/bin/env bash
+source_file="${@: -2:1}"
+destination="${@: -1}"
+case "$destination" in
+  *controller-status-context.json)
+    cp -- "$source_file" "$UU_CAPTURE_CONTEXT"
+    ;;
+esac
 exit 0
 EOF
 cat > "$WORK_DIR/bin/systemd-run" <<'EOF'
@@ -59,6 +68,7 @@ chmod 750 "$WORK_DIR/bin/ssh" "$WORK_DIR/bin/scp" \
 export UU_LOCAL_FILES="$WORK_DIR/controller"
 export UU_REMOTE_COMMANDS="$WORK_DIR/remote.commands"
 export UU_RECORD_CALLS="$WORK_DIR/record.calls"
+export UU_CAPTURE_CONTEXT="$WORK_DIR/captured-context.json"
 export PATH="$WORK_DIR/bin:$PATH"
 source "$ROOT_DIR/ultimate-updater" help >/dev/null 2>&1
 JOB_RUNNER="$WORK_DIR/controller/record-runner"
@@ -68,9 +78,39 @@ REMOTE_NODE_ARGS=()
 REMOTE_NODE_USER=root
 REMOTE_NODE_PORT=22
 REMOTE_UPDATE_OPERATION_ID=uu-op-fixture-20261205T120000-1
-STATUS_MODEL_VALIDATE_PACKAGE_MUTATION_RESERVATION() { return 0; }
+python3 - "$STATUS_FILE" "$REMOTE_UPDATE_OPERATION_ID" <<'PY'
+import json, sys
+with open(sys.argv[1], "w", encoding="utf-8") as output:
+    json.dump({"schema_version": 1, "targets": [{
+        "id": "host:node3", "type": "host", "node": "node3",
+        "package_data_invalidated": True,
+        "package_data_invalidated_at": "2026-12-05T12:00:00Z",
+        "package_mutation_generation": 1,
+        "package_mutation_in_progress": True,
+        "package_mutation_operation_id": sys.argv[2],
+    }]}, output)
+    output.write("\n")
+PY
 remote_update_job host node-node3 node3 192.0.2.33 \
   uu-op-fixture-20261205T120000-1 > "$WORK_DIR/dispatch.out"
+python3 - "$UU_CAPTURE_CONTEXT" "$REMOTE_UPDATE_OPERATION_ID" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    payload=json.load(source)
+assert len(payload["targets"]) == 1
+record=payload["targets"][0]
+assert record["id"] == "host:node3" and record["node"] == "node3"
+assert record["type"] == "host"
+assert record["package_mutation_operation_id"] == sys.argv[2]
+assert record["package_mutation_in_progress"] is True
+assert record["package_data_invalidated"] is True
+assert record["package_mutation_generation"] == 1
+assert set(record) == {
+    "id", "type", "node", "package_mutation_generation",
+    "package_mutation_in_progress", "package_mutation_operation_id",
+    "package_data_invalidated", "package_data_invalidated_at",
+}
+PY
 
 grep -Fq 'UU_TEMPORARY_WORKER=true' "$WORK_DIR/remote.commands" || {
   echo 'UI/API remote start command omitted the temporary-worker marker' >&2

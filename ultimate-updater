@@ -1079,6 +1079,7 @@ remote_update_job() {
   local legacy_profile="$LOCAL_FILES/VMs/$target"
   local user="${REMOTE_NODE_USER:-root}" output job_unit command remote_update_dir source scope_env='' context_env=''
   local remote_start_stderr_file remote_start_stderr remote_start_exit remote_start_reason
+  local controller_status_context_file=""
   local apt_count_file="$LOCAL_FILES/apt-count.py"
   local apt_count_shell_file="$LOCAL_FILES/apt-count.sh"
   local rpm_count_file="$LOCAL_FILES/rpm-count.py"
@@ -1101,6 +1102,34 @@ remote_update_job() {
     printf 'Could not prepare remote update workspace on %s.\n' "$node" >&2
     return 6
   fi
+  controller_status_context_file=$(mktemp /tmp/uu-package-reservation.XXXXXX) || {
+    timeout 15 ssh "${ssh_args[@]}" -p "$port" "$user@$host" "rm -rf -- '$remote_update_dir'" >/dev/null 2>&1 || true
+    printf 'Could not prepare remote package-reservation context for %s.\n' "$status_target_id" >&2
+    return 6
+  }
+  chmod 600 "$controller_status_context_file" || {
+    rm -f -- "$controller_status_context_file"
+    timeout 15 ssh "${ssh_args[@]}" -p "$port" "$user@$host" "rm -rf -- '$remote_update_dir'" >/dev/null 2>&1 || true
+    printf 'Could not secure remote package-reservation context for %s.\n' "$status_target_id" >&2
+    return 6
+  }
+  if ! STATUS_MODEL_FILE="$STATUS_FILE" STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXT \
+    "$status_target_id" "$status_target_type" "$node" "$operation_id" \
+    > "$controller_status_context_file"; then
+    rm -f -- "$controller_status_context_file"
+    timeout 15 ssh "${ssh_args[@]}" -p "$port" "$user@$host" "rm -rf -- '$remote_update_dir'" >/dev/null 2>&1 || true
+    printf 'Controller package-reservation context is invalid for %s; refusing remote dispatch.\n' \
+      "$status_target_id" >&2
+    return 46
+  fi
+  if ! timeout 15 scp -q "${ssh_args[@]}" -P "$port" "$controller_status_context_file" \
+    "$user@$host:$remote_update_dir/controller-status-context.json"; then
+    rm -f -- "$controller_status_context_file"
+    timeout 15 ssh "${ssh_args[@]}" -p "$port" "$user@$host" "rm -rf -- '$remote_update_dir'" >/dev/null 2>&1 || true
+    printf 'Could not transfer the validated package-reservation context to %s.\n' "$node" >&2
+    return 6
+  fi
+  rm -f -- "$controller_status_context_file"
   for source in \
     "$JOB_RUNNER" "$UPDATE_SCRIPT" "$LOCAL_FILES/update.conf" \
     "$LOCAL_FILES/tag-filter.sh" "$LOCAL_FILES/status-model.sh" \
