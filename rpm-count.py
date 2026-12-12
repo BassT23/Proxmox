@@ -19,7 +19,6 @@ def main():
         manager,
         "--cacheonly",
         "repoquery",
-        "--available",
         "--upgrades",
         "--qf",
         QUERY_FORMAT,

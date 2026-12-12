@@ -14,6 +14,9 @@ Added:
   remote host job result against the canonical node identity.
 
 Fixed:
+- RPM update checks now use the DNF/YUM-compatible `repoquery --upgrades`
+  option set, so supported RPM guests are not rejected by conflicting query
+  flags.
 - Docker Compose updates now select a version only after a successful
   executable/version check, prefer v2 with v1 as a validated fallback, and
   process each discovered project once. Failed project operations stop their
