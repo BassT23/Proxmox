@@ -2015,6 +2015,13 @@ CHECK_RECONCILE_EXISTING_TASK() {
       ;;
   esac
   CHECK_RECOVERED_TASK_ORIGINAL_STATE="${PROXMOX_TASK_LAST_ORIGINAL_STATE:-unknown}"
+  if [[ "$status" == 'status: stopped' && "${PROXMOX_TASK_LAST_VERB:-}" == vzdump ]]; then
+    # A backup guard records the guest state when vzdump was submitted, which
+    # may be running even when this update job started the guest from stopped.
+    # The verified post-task PVE state is the safe recovery baseline for this
+    # check; STOPPED/STOPPED_VM still controls whether the check may start it.
+    CHECK_RECOVERED_TASK_ORIGINAL_STATE=stopped
+  fi
   return 0
 }
 

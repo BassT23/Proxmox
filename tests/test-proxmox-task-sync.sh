@@ -445,6 +445,7 @@ FIXTURE_RECOVERY_STATUS=success PROXMOX_TASK_GUARD_RECONCILE \
 recovery_guard="$UU_PROXMOX_TASK_GUARD_DIR/target-$FIXTURE_RECOVERY_TARGET.json"
 [[ "$(read_guard_field "$recovery_guard" operation_id)" == "$recovery_operation" ]]
 [[ "$(read_guard_field "$recovery_guard" verification_state)" == guest-ready ]]
+[[ "$PROXMOX_TASK_LAST_VERB" == start ]]
 unset FIXTURE_RECOVERY_STATUS
 
 FIXTURE_RECOVERY_TARGET=707
@@ -488,6 +489,7 @@ for recovery_kind in lxc vm; do
   [[ "$(read_guard_field "$recovery_guard" state)" == task-completed ]]
   [[ "$(read_guard_field "$recovery_guard" exitstatus)" == OK ]]
   [[ "$(read_guard_field "$recovery_guard" verification_state)" == guest-ready ]]
+  [[ "$PROXMOX_TASK_LAST_VERB" == vzdump ]]
   grep -Fq "/tasks/$FIXTURE_RECOVERY_UPID/status" "$FIXTURE_QUERIES"
 done
 

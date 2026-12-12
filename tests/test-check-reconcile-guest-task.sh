@@ -39,7 +39,7 @@ PAUSED_VM=false VM_START_DELAY=0 SSH_START_DELAY_TIME=0
 CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown CHECK_RECOVERED_TASK_BOOT_MARKER=
 printf '%s\n' "$SCENARIO" > "$EVENTS"
 PCT_STATE=stopped QM_STATE=running
-if [[ "$SCENARIO" == lxc-original-running ]]; then
+if [[ "$SCENARIO" == lxc-stopped-after-backup ]]; then
   PCT_STATE=stopped
   guard_target=984 guard_kind=lxc original=running
 else
@@ -99,8 +99,13 @@ PROXMOX_TASK_GUARD_RECONCILE() {
 import json,sys
 with open(sys.argv[1], encoding="utf-8") as source: print(json.load(source)["original_guest_state"])
 PY
-)
+) || return 1
   PROXMOX_TASK_LAST_ORIGINAL_STATE=$original
+  PROXMOX_TASK_LAST_VERB=$(python3 - "$UU_PROXMOX_TASK_GUARD_DIR/target-$target.json" <<'PY'
+import json,sys
+with open(sys.argv[1], encoding="utf-8") as source: print(json.load(source)["verb"])
+PY
+) || return 1
   printf 'reconcile %s %s %s\n' "$kind" "$target" "$marker" >> "$EVENTS"
   return 0
 }
@@ -122,21 +127,22 @@ PROXMOX_TASK_LAST_DIAGNOSTIC=none
 # shellcheck source=/dev/null
 source "$FUNCTION_FILE"
 case "$SCENARIO" in
-  lxc-original-running) CHECK_SINGLE_CONTAINER 984 ;;
+  lxc-stopped-after-backup) CHECK_SINGLE_CONTAINER 984 ;;
   vm-original-stopped) CHECK_VM_LIFECYCLE 983 ;;
 esac
 HARNESS
 chmod 750 "$WORK_DIR/harness.sh"
 
 EVENTS_FILE="$WORK_DIR/lxc.events"
-EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" lxc-original-running "$EVENTS_FILE" "$FUNCTIONS"
+EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" lxc-stopped-after-backup "$EVENTS_FILE" "$FUNCTIONS"
 grep -Fqx 'reconcile lxc 984 stopped' "$EVENTS_FILE"
 grep -Fqx 'pct start 984' "$EVENTS_FILE"
 grep -Fqx 'check-lxc 984' "$EVENTS_FILE"
-! grep -Fq 'pct shutdown 984' "$EVENTS_FILE"
+grep -Fqx 'pct shutdown 984' "$EVENTS_FILE"
 start_line=$(grep -n -F 'pct start 984' "$EVENTS_FILE" | cut -d: -f1)
 check_line=$(grep -n -F 'check-lxc 984' "$EVENTS_FILE" | cut -d: -f1)
-(( start_line < check_line ))
+shutdown_line=$(grep -n -F 'pct shutdown 984' "$EVENTS_FILE" | cut -d: -f1)
+(( start_line < check_line && check_line < shutdown_line ))
 
 EVENTS_FILE="$WORK_DIR/vm.events"
 EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-original-stopped "$EVENTS_FILE" "$FUNCTIONS"

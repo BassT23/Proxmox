@@ -18,7 +18,9 @@ Fixed:
   plus transient guest-agent timeouts as bounded, retryable probes while
   still aborting immediately on shutdown or unsafe lifecycle states. Checks
   reconcile verified terminal Proxmox tasks before starting another guest
-  operation and restore the prior running/stopped state recorded by that task.
+  operation; a completed backup with the guest confirmed stopped preserves
+  that state rather than treating vzdump's pre-backup state as the update's
+  original lifecycle state.
 - Stop-mode backups are now recognized as an authorized guest restart when
   the update job started an initially stopped LXC or VM. The changed boot
   identity is still accepted only after the guest is operational and the

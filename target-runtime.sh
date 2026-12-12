@@ -11,6 +11,7 @@ PROXMOX_TASK_LAST_EXITSTATUS=""
 PROXMOX_TASK_LAST_UPID=""
 PROXMOX_TASK_LAST_DIAGNOSTIC=""
 PROXMOX_TASK_LAST_ORIGINAL_STATE="unknown"
+PROXMOX_TASK_LAST_VERB="unknown"
 PROXMOX_TASK_GUARD_DIR="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}"
 PROXMOX_TASK_GUARD_FILE=""
 PROXMOX_TASK_GUARD_OPERATION_ID=""
@@ -256,6 +257,7 @@ PROXMOX_TASK_GUARD_RECONCILE() {
   local status_context_file="" status_validation_file="$status_file" validation_error=""
   PROXMOX_TASK_LAST_DIAGNOSTIC=""
   PROXMOX_TASK_LAST_ORIGINAL_STATE="unknown"
+  PROXMOX_TASK_LAST_VERB="unknown"
   if (( $# >= 3 )); then
     # An explicitly empty operation means this reconciliation is not part of
     # a current package mutation. Do not substitute a stale task ID.
@@ -302,6 +304,10 @@ PY
   [[ "$guard_original_state" == running || "$guard_original_state" == stopped ||
     "$guard_original_state" == unknown ]] || {
     PROXMOX_TASK_LAST_DIAGNOSTIC=task_guard_original_state_invalid
+    return 1
+  }
+  [[ "$verb" =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=task_guard_verb_invalid
     return 1
   }
   [[ -z "$owner" || "$owner" == "$guard_owner" ]] || {
@@ -387,6 +393,10 @@ PY
   # Consumed by check-updates.sh immediately after this verified reconciliation.
   # shellcheck disable=SC2034
   PROXMOX_TASK_LAST_ORIGINAL_STATE="$guard_original_state"
+  # Consumed by check-updates.sh to distinguish backup completion from a
+  # lifecycle task when restoring the guest state after a recovery check.
+  # shellcheck disable=SC2034
+  PROXMOX_TASK_LAST_VERB="$verb"
 
   # A worker may have died after PVE accepted a command but before the
   # UPID reached its output stream. Recover only one uniquely matching task
