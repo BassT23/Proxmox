@@ -63,6 +63,8 @@ shell_tests=(
   tests/test-scheduled-success-heartbeat.sh
   tests/test-check-only-finalization.sh
   tests/test-guest-lifecycle-probe.sh
+  tests/test-guest-startup-readiness.sh
+  tests/test-check-reconcile-guest-task.sh
   tests/test-paused-vm-check-lifecycle.sh
   tests/test-guest-check-after-mutation.sh
   tests/test-post-update-refresh.sh

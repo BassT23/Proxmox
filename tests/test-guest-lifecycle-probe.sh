@@ -60,6 +60,41 @@ reset_state
 run_probe 0
 grep -Eq '^UU_GUEST_READY\|systemd\|[^[:space:]]+$' <<< "$PROBE_OUTPUT"
 
+# systemd reports startup as a transient state; it is retried by the bounded
+# caller instead of being mistaken for a shutdown or unsafe lifecycle state.
+for transient_state in starting initializing; do
+  reset_state
+  printf '%s\n' "$transient_state" > "$FIXTURE_SYSTEMD_STATE/running"
+  run_probe 44
+  grep -Fq "UU_GUEST_UNKNOWN|systemd|$transient_state" <<< "$PROBE_OUTPUT"
+done
+
+printf '0\n' > "$WORK_DIR/wait-calls"
+wait_sleep() { [[ "$1" == 2 ]]; }
+sleep() { wait_sleep "$@"; }
+transient_probe() {
+  wait_calls=$(<"$WORK_DIR/wait-calls")
+  wait_calls=$((wait_calls + 1))
+  printf '%s\n' "$wait_calls" > "$WORK_DIR/wait-calls"
+  if (( wait_calls < 3 )); then
+    printf 'UU_GUEST_UNKNOWN|systemd|starting\n'
+    return 44
+  fi
+  printf 'UU_GUEST_READY|systemd|boot-ready\n'
+}
+wait_output=$(PROXMOX_GUEST_WAIT_READY transient_probe lxc 900)
+[[ "$(<"$WORK_DIR/wait-calls")" -eq 3 ]]
+grep -Fqx 'UU_GUEST_READY|systemd|boot-ready' <<< "$wait_output"
+printf '0\n' > "$WORK_DIR/unsafe-calls"
+unsafe_probe() { printf '%s\n' "$(($(<"$WORK_DIR/unsafe-calls") + 1))" > "$WORK_DIR/unsafe-calls"; printf 'UU_GUEST_UNSAFE|systemd|stopping\n'; return 41; }
+if PROXMOX_GUEST_WAIT_READY unsafe_probe vm 983 >/dev/null; then
+  echo 'unsafe stopping state was accepted by startup wait' >&2; exit 1
+else
+  [[ "$?" -eq 41 ]]
+fi
+[[ "$(<"$WORK_DIR/unsafe-calls")" -eq 1 ]]
+reset_state
+
 # Containers share the host kernel boot_id. For an LXC probe, use PID 1's
 # container-scoped process starttime so a container reboot is observable even
 # when the Proxmox host remains up.

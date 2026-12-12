@@ -9,7 +9,7 @@ mkdir -p "$WORK_DIR/bin"
 
 cat > "$WORK_DIR/bin/pct" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == status ]]; then printf 'status: running\n'; exit 0; fi
+if [[ "${1:-}" == status ]]; then printf 'status: %s\n' "${FIXTURE_PVE_GUEST_STATE:-running}"; exit 0; fi
 printf '%s\n' "$*" >> "$FIXTURE_COMMANDS"
 if [[ "${1:-}" == fstrim ]]; then
   printf 'fixture fstrim completed\n'
@@ -28,7 +28,7 @@ EOF
 
 cat > "$WORK_DIR/bin/qm" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == status ]]; then printf 'status: running\n'; exit 0; fi
+if [[ "${1:-}" == status ]]; then printf 'status: %s\n' "${FIXTURE_PVE_GUEST_STATE:-running}"; exit 0; fi
 printf '%s\n' "$*" >> "$FIXTURE_COMMANDS"
 target="${2:-0}"
 printf '<root@pam> starting task UPID:%s:00000001:00000002:00000003:qm%s:%s:root@pam:\n' \
@@ -377,12 +377,12 @@ done
 # terminal state/exitstatus comes from the individual status endpoint, not
 # the task-list row's human-readable status text.
 prepare_recovery_guard() {
-  local target="$1" operation="$2" kind="${3:-lxc}" verb="${4:-snapshot}"
+  local target="$1" operation="$2" kind="${3:-lxc}" verb="${4:-snapshot}" original="${5:-running}"
   export FIXTURE_RECOVERY_TARGET FIXTURE_RECOVERY_UPID
   PROXMOX_TASK_GUARD_FILE="$UU_PROXMOX_TASK_GUARD_DIR/target-$target.json"
   PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
   PROXMOX_TASK_GUARD_OWNER_NODE=node1
-  PROXMOX_TASK_GUARD_ORIGINAL_STATE=running
+  PROXMOX_TASK_GUARD_ORIGINAL_STATE="$original"
   PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=''
   PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" submitting '' ''
 }
@@ -782,6 +782,53 @@ PY
   [[ "$(read_guard_field "$recovery_guard" state)" == submitting ]]
 done
 unset UU_REMOTE_WORK_DIR FIXTURE_RECOVERY_STATUS FIXTURE_RECOVERY_TARGET FIXTURE_RECOVERY_UPID FIXTURE_LIST_MODE
+
+# A check can finish recovery for a previously started guest and then honor
+# the lifecycle state captured by the original task. A stopped verification
+# requires the real PVE status to be stopped, and only a subsequent start may
+# consume that reconciled terminal guard.
+for recovery_kind in lxc vm; do
+  if [[ "$recovery_kind" == lxc ]]; then FIXTURE_RECOVERY_TARGET=922; else FIXTURE_RECOVERY_TARGET=923; fi
+  FIXTURE_RECOVERY_UPID="UPID:node1:000000d1:000000d2:000000d3:vzstart:$FIXTURE_RECOVERY_TARGET:root@pam:"
+  recovery_operation="uu-op-20261212T120006000000000-$FIXTURE_RECOVERY_TARGET-45"
+  prepare_recovery_guard "$FIXTURE_RECOVERY_TARGET" "$recovery_operation" "$recovery_kind" start stopped
+  PROXMOX_TASK_GUARD_WRITE "$recovery_kind" "$FIXTURE_RECOVERY_TARGET" start task-running \
+    "$FIXTURE_RECOVERY_UPID" ""
+  PROXMOX_TASK_GUARD_WRITE "$recovery_kind" "$FIXTURE_RECOVERY_TARGET" start task-completed \
+    "$FIXTURE_RECOVERY_UPID" OK
+  FIXTURE_RECOVERY_STATUS=success FIXTURE_PVE_GUEST_STATE=running \
+    PROXMOX_TASK_GUARD_RECONCILE "$recovery_kind" "$FIXTURE_RECOVERY_TARGET" "" node1 fixture-ready-marker
+  recovery_guard="$UU_PROXMOX_TASK_GUARD_DIR/target-$FIXTURE_RECOVERY_TARGET.json"
+  [[ "$PROXMOX_TASK_LAST_ORIGINAL_STATE" == stopped ]]
+  [[ "$(read_guard_field "$recovery_guard" verification_state)" == guest-ready ]]
+  FIXTURE_PVE_GUEST_STATE=stopped PROXMOX_TASK_GUARD_RECONCILE \
+    "$recovery_kind" "$FIXTURE_RECOVERY_TARGET" "" node1 stopped
+  [[ "$(read_guard_field "$recovery_guard" verification_state)" == guest-stopped ]]
+  [[ "$(read_guard_field "$recovery_guard" guest_boot_marker)" == stopped ]]
+  [[ "$PROXMOX_TASK_LAST_ORIGINAL_STATE" == stopped ]]
+  unset UU_PROXMOX_TASK_OPERATION_ID
+  if ! PROXMOX_TASK_GUARD_PREPARE "$recovery_kind" "$FIXTURE_RECOVERY_TARGET" start; then
+    echo "a new start was blocked after verified stopped recovery for $recovery_kind" >&2
+    exit 1
+  fi
+  [[ "$(read_guard_field "$recovery_guard" state)" == submitting ]]
+  [[ "$(read_guard_field "$recovery_guard" verb)" == start ]]
+done
+
+# A stopped marker cannot reconcile a task while PVE still reports running.
+FIXTURE_RECOVERY_TARGET=924
+FIXTURE_RECOVERY_UPID="UPID:node1:000000e1:000000e2:000000e3:vzdump:$FIXTURE_RECOVERY_TARGET:root@pam:"
+recovery_operation=uu-op-20261212T120007000000000-924-45
+prepare_recovery_guard "$FIXTURE_RECOVERY_TARGET" "$recovery_operation" lxc vzdump stopped
+PROXMOX_TASK_GUARD_WRITE lxc "$FIXTURE_RECOVERY_TARGET" vzdump task-running "$FIXTURE_RECOVERY_UPID" ""
+PROXMOX_TASK_GUARD_WRITE lxc "$FIXTURE_RECOVERY_TARGET" vzdump task-completed "$FIXTURE_RECOVERY_UPID" OK
+if FIXTURE_RECOVERY_STATUS=success FIXTURE_PVE_GUEST_STATE=running \
+  PROXMOX_TASK_GUARD_RECONCILE lxc "$FIXTURE_RECOVERY_TARGET" "" node1 stopped; then
+  echo 'stopped verification accepted a running guest' >&2; exit 1
+fi
+[[ "$PROXMOX_TASK_LAST_DIAGNOSTIC" == guest_stopped_state_unverified ]]
+[[ "$(read_guard_field "$UU_PROXMOX_TASK_GUARD_DIR/target-$FIXTURE_RECOVERY_TARGET.json" verification_state)" == pending ]]
+unset FIXTURE_PVE_GUEST_STATE FIXTURE_RECOVERY_STATUS FIXTURE_RECOVERY_TARGET FIXTURE_RECOVERY_UPID FIXTURE_LIST_MODE
 
 # An unrelated active reservation is not sufficient provenance to reconcile
 # a prior task, even when the candidate UPID itself is otherwise unique.

@@ -10,6 +10,7 @@ PROXMOX_TASK_LAST_STATE=""
 PROXMOX_TASK_LAST_EXITSTATUS=""
 PROXMOX_TASK_LAST_UPID=""
 PROXMOX_TASK_LAST_DIAGNOSTIC=""
+PROXMOX_TASK_LAST_ORIGINAL_STATE="unknown"
 PROXMOX_TASK_GUARD_DIR="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}"
 PROXMOX_TASK_GUARD_FILE=""
 PROXMOX_TASK_GUARD_OPERATION_ID=""
@@ -143,7 +144,11 @@ with os.fdopen(lock_fd, "a", encoding="utf-8") as lock:
         if identity != (target, node):
             raise SystemExit(4)
         if current.get("operation_id") != operation:
-            if current.get("verification_state") != "guest-ready":
+            verified_for_new_start = (
+                current.get("verification_state") == "guest-stopped" and
+                state == "submitting" and verb == "start"
+            )
+            if current.get("verification_state") != "guest-ready" and not verified_for_new_start:
                 raise SystemExit(5)
         elif current.get("state") in {"submitting", "submission-unknown", "task-running"}:
             # The only legal transition from a just-persisted submission is
@@ -164,7 +169,12 @@ with os.fdopen(lock_fd, "a", encoding="utf-8") as lock:
         elif current.get("state") in {"task-completed", "task-failed"}:
             lifecycle_verbs = {"start", "shutdown", "stop", "reboot", "suspend", "resume", "vzdump"}
             if current.get("verb") in lifecycle_verbs and current.get("verification_state") != "guest-ready":
-                raise SystemExit(7)
+                verified_for_new_start = (
+                    current.get("verification_state") == "guest-stopped" and
+                    state == "submitting" and verb == "start"
+                )
+                if not verified_for_new_start:
+                    raise SystemExit(7)
     if current and state == "submitting" and current.get("state") in {"task-completed", "task-failed"}:
         history_dir = os.path.join(directory, "history")
         os.makedirs(history_dir, mode=0o700, exist_ok=True)
@@ -245,6 +255,7 @@ PROXMOX_TASK_GUARD_RECONCILE() {
   local status_file="${UU_STATUS_MODEL_FILE:-${STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}}"
   local status_context_file="" status_validation_file="$status_file" validation_error=""
   PROXMOX_TASK_LAST_DIAGNOSTIC=""
+  PROXMOX_TASK_LAST_ORIGINAL_STATE="unknown"
   if (( $# >= 3 )); then
     # An explicitly empty operation means this reconciliation is not part of
     # a current package mutation. Do not substitute a stale task ID.
@@ -253,7 +264,7 @@ PROXMOX_TASK_GUARD_RECONCILE() {
     operation="${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-}}"
   fi
   requested_operation="$operation"
-  if [[ ! -f "$path" ]]; then
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
     PROXMOX_TASK_LAST_DIAGNOSTIC=no_persisted_task_guard
     return 0
   fi
@@ -263,7 +274,7 @@ try:
     fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, encoding="utf-8") as source:
         record = json.load(source)
-    fields = ("target_type", "target_id", "owner_node", "operation_id", "state", "upid", "verb", "started_epoch", "exitstatus")
+    fields = ("target_type", "target_id", "owner_node", "operation_id", "state", "upid", "verb", "started_epoch", "exitstatus", "original_guest_state")
     if not isinstance(record, dict) or any(key not in record for key in fields):
         raise ValueError("incomplete guard")
     values = [record[key] for key in fields]
@@ -279,13 +290,18 @@ PY
     PROXMOX_TASK_LAST_DIAGNOSTIC=invalid_persisted_task_guard
     return 1
   }
-  IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus <<< "$record"
+  IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus guard_original_state <<< "$record"
   persisted_exitstatus="$exitstatus"
   [[ "$guard_kind" == "$kind" && "$guard_target" == "$target" &&
     "$guard_owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
     "$guard_operation" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ &&
     "$state" =~ ^(submitting|submission-unknown|task-running|task-completed|task-failed)$ ]] || {
     PROXMOX_TASK_LAST_DIAGNOSTIC=task_guard_identity_or_state_invalid
+    return 1
+  }
+  [[ "$guard_original_state" == running || "$guard_original_state" == stopped ||
+    "$guard_original_state" == unknown ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=task_guard_original_state_invalid
     return 1
   }
   [[ -z "$owner" || "$owner" == "$guard_owner" ]] || {
@@ -368,6 +384,9 @@ PY
     return 1
   fi
   operation="$guard_operation"
+  # Consumed by check-updates.sh immediately after this verified reconciliation.
+  # shellcheck disable=SC2034
+  PROXMOX_TASK_LAST_ORIGINAL_STATE="$guard_original_state"
 
   # A worker may have died after PVE accepted a command but before the
   # UPID reached its output stream. Recover only one uniquely matching task
@@ -433,6 +452,23 @@ PY
     PROXMOX_TASK_LAST_DIAGNOSTIC=competing_task_or_task_list_unverified
     return 1
   }
+  local pve_status=""
+  case "$kind" in
+    lxc) pve_status=$(timeout 10 pct status "$target" 2>/dev/null) || pve_status= ;;
+    vm) pve_status=$(timeout 10 qm status "$target" 2>/dev/null) || pve_status= ;;
+    *) PROXMOX_TASK_LAST_DIAGNOSTIC=task_target_type_invalid; return 1 ;;
+  esac
+  if [[ "$marker" == stopped ]]; then
+    [[ "$pve_status" == 'status: stopped' ]] || {
+      PROXMOX_TASK_LAST_DIAGNOSTIC=guest_stopped_state_unverified
+      return 1
+    }
+  else
+    [[ "$pve_status" == 'status: running' ]] || {
+      PROXMOX_TASK_LAST_DIAGNOSTIC=guest_running_state_unverified
+      return 1
+    }
+  fi
   if python3 - "$path" "$kind" "$target" "$owner" "$operation" "$marker" <<'PY'
 import fcntl
 import json
@@ -461,10 +497,14 @@ with lock:
         raise SystemExit(1)
     if (record.get("state") == "task-completed" and
         record.get("verb") in {"reboot", "vzreboot", "qmreboot"} and record.get("original_boot_marker")):
-        if marker == record["original_boot_marker"]:
+        if marker == "stopped" or marker == record["original_boot_marker"]:
             raise SystemExit(1)
-    record["verification_state"] = "guest-ready"
-    record["guest_boot_marker"] = marker[:256]
+    if marker == "stopped":
+        record["verification_state"] = "guest-stopped"
+        record["guest_boot_marker"] = "stopped"
+    else:
+        record["verification_state"] = "guest-ready"
+        record["guest_boot_marker"] = marker[:256]
     record["verified_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
     fd, temporary = tempfile.mkstemp(prefix=".task-guard-", dir=os.path.dirname(path))
     try:
@@ -1224,7 +1264,11 @@ guest_boot_marker() {
 if [ -d /run/systemd/system ]; then
   command -v systemctl >/dev/null 2>&1 || exit 44
   state=$(systemctl is-system-running 2>&1) || :
-  case "$state" in running|degraded) ;; *) printf 'UU_GUEST_UNSAFE|systemd|%s\n' "$state"; exit 41 ;; esac
+  case "$state" in
+    running|degraded) ;;
+    starting|initializing) printf 'UU_GUEST_UNKNOWN|systemd|%s\n' "$state"; exit 44 ;;
+    *) printf 'UU_GUEST_UNSAFE|systemd|%s\n' "$state"; exit 41 ;;
+  esac
   for unit in halt.target shutdown.target poweroff.target reboot.target; do
     active=$(systemctl is-active "$unit" 2>/dev/null) || active=inactive
     if [ "$active" = active ]; then printf 'UU_GUEST_UNSAFE|systemd|%s-active\n' "$unit"; exit 41; fi
@@ -1272,6 +1316,29 @@ case "$os" in
   *) printf 'UU_GUEST_UNKNOWN|unsupported-os|%s\n' "$os"; exit 44 ;;
 esac
 UU_GUEST_LIFECYCLE_PROBE
+}
+
+# Use the same bounded startup wait for update and check lifecycle probes.
+# Unsafe lifecycle states are terminal immediately; only an unverified probe
+# (including transient QGA/guest-agent timeouts) is retried.
+PROXMOX_GUEST_WAIT_READY() {
+  local probe_function="$1" kind="$2" target="$3" max_attempts=90 attempt=1 rc=0 output=""
+  while (( attempt <= max_attempts )); do
+    if output=$("$probe_function" "$kind" "$target"); then
+      printf '%s\n' "$output"
+      return 0
+    else
+      rc=$?
+    fi
+    [[ "$rc" == 41 ]] && { [[ -z "$output" ]] || printf '%s\n' "$output"; return 41; }
+    if [[ "$rc" != 44 || "$attempt" -eq "$max_attempts" ]]; then
+      [[ -z "$output" ]] || printf '%s\n' "$output"
+      return "$rc"
+    fi
+    sleep 2
+    attempt=$((attempt + 1))
+  done
+  return 44
 }
 
 REFRESH_APT_PACKAGE_LISTS() {

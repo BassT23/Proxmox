@@ -54,6 +54,12 @@ CHECK_GUEST_LIFECYCLE_PROBE() {
     *) return 44 ;;
   esac
 }
+PROXMOX_GUEST_WAIT_READY() { "$1" "$2" "$3"; }
+CHECK_RECONCILE_EXISTING_TASK() {
+  CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown
+  CHECK_RECOVERED_TASK_BOOT_MARKER=""
+  return 0
+}
 CHECK_VM() { printf 'check %s\n' "$1" >> "$EVENTS"; return 0; }
 sleep() { :; }
 source "$FUNCTION_FILE"

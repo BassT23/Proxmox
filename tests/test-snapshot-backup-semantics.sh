@@ -49,6 +49,8 @@ source "$ROOT_DIR/target-runtime.sh"
     "$ROOT_DIR/update.sh"
   awk '/^GUEST_LIFECYCLE_ASSERT_OPERATIONAL\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
     "$ROOT_DIR/update.sh"
+  awk '/^PROXMOX_GUEST_WAIT_READY\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+    "$ROOT_DIR/target-runtime.sh"
   awk '/^CONTAINER_BACKUP \(\)/ {copy=1} /^# User scripts/ {copy=0} copy' \
     "$ROOT_DIR/update.sh"
 } > "$FUNCTIONS"

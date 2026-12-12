@@ -42,6 +42,7 @@ extract_function GUEST_LIFECYCLE_MUTATION_GUARD "$ROOT_DIR/update.sh" "$FUNCTION
 extract_function GUEST_LIFECYCLE_MAY_RESTORE_STOPPED "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_range 'CAPTURE_POST_UPDATE_STATUS() {' 'CONTAINER_BACKUP () {' "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function UPDATE_CHECK "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function PROXMOX_GUEST_WAIT_READY "$ROOT_DIR/target-runtime.sh" "$FUNCTIONS"
 extract_range 'CONTAINER_UPDATE_START () {' '# Container Update' "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_range 'UPDATE_CONTAINER () {' '############################' "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_range 'VM_UPDATE_START () {' '# Detect the Proxmox guest OS' "$ROOT_DIR/update.sh" "$FUNCTIONS"

@@ -1089,6 +1089,11 @@ def unresolved_proxmox_task_guard(target_id, target_type, target_node):
                 guard.get("guest_boot_marker") == guard.get("original_boot_marker")):
             return True, "reboot_marker_unchanged"
         return False, "guest_ready"
+    if (guard.get("state") in {"task-completed", "task-failed"} and
+            guard.get("verification_state") == "guest-stopped" and
+            valid_timestamp(guard.get("verified_at")) and
+            guard.get("guest_boot_marker") == "stopped"):
+        return False, "guest_stopped"
     return True, str(guard.get("state"))
 
 def valid_package_result(status, reachable_value, updates_value, error_value, timestamp_value):

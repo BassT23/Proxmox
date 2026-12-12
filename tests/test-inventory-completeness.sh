@@ -19,6 +19,9 @@ cat > "$WORK_DIR/inventory-harness.sh" <<'HARNESS'
 set -euo pipefail
 
 LOCAL_FILES="$PWD"
+TEMP_STATE_DIR="$LOCAL_FILES/temp"
+CHECK_TEMP_DIR="$TEMP_STATE_DIR/check"
+mkdir -p "$CHECK_TEMP_DIR"
 LOG_FILE="$PWD/inventory.log"
 INITIAL_INVENTORY=true
 STOPPED=true
@@ -37,6 +40,14 @@ BL='' OR='' RD='' GN='' CL=''
 
 record() { printf '%s\n' "$*" >> "$LOG_FILE"; }
 STATUS_MODEL_RECORD() { record "status:$*"; }
+# The inventory fixture isolates enumeration/selection. Terminal-task
+# recovery is exercised in test-check-reconcile-guest-task.sh.
+CHECK_RECONCILE_EXISTING_TASK() {
+  CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown
+  CHECK_RECOVERED_TASK_BOOT_MARKER=""
+  return 0
+}
+CHECK_RECORD_LIFECYCLE_FAILURE() { record "lifecycle-failure:$*"; return 1; }
 CHECK_CONTAINER() { record "lxc-check:$1 name=$STATUS_MODEL_GUEST_NAME"; }
 CHECK_VM_LIFECYCLE() { record "vm-check:$1 name=$STATUS_MODEL_GUEST_NAME"; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }

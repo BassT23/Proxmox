@@ -1523,6 +1523,7 @@ HOST_KERNEL_REBOOT_REQUIRED () {
 CONTAINER_CHECK_START () {
   USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
   local lifecycle_failure=0 lifecycle_message resolved_guest_name lifecycle_probe lifecycle_marker=""
+  local should_start=false restore_stopped=false
   # Get the list of containers
   CONTAINERS=$(pct list | tail -n +2 | cut -f1 -d' ')
   if [[ "$USE_INTERNAL_TARGET_SELECTION" == true ]] && declare -f TARGET_SELECTION_ALLOWS >/dev/null 2>&1; then
@@ -1555,27 +1556,36 @@ CONTAINER_CHECK_START () {
           "Could not read state for LXC $CONTAINER" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
         continue
       fi
+      if ! CHECK_RECONCILE_EXISTING_TASK lxc "$CONTAINER"; then
+        CHECK_RECORD_LIFECYCLE_FAILURE lxc "$CONTAINER" \
+          "Could not reconcile the previous Proxmox task for LXC $CONTAINER (${PROXMOX_TASK_LAST_DIAGNOSTIC:-guest_state_unverified})"
+        continue
+      fi
       if [[ "$STATUS" == "status: stopped" && "${INITIAL_INVENTORY:-false}" == true ]]; then
         STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked STOPPED_READ_ONLY "LXC $CONTAINER is stopped; initial inventory did not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       elif [[ "$STATUS" == "status: stopped" ]]; then
         lifecycle_failure=0; lifecycle_message=""; lifecycle_marker=""
-        if [[ "$STOPPED" != true ]]; then
+        should_start=false
+        [[ "$STOPPED" == true || "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == running ]] && should_start=true
+        if [[ "$should_start" != true ]]; then
           STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked STOPPED_READ_ONLY \
             "LXC $CONTAINER is stopped; configured check does not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
           continue
         fi
+        restore_stopped=true
+        [[ "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == running ]] && restore_stopped=false
         if ! RUN_PROXMOX_COMMAND pct start "$CONTAINER"; then
           CHECK_RECORD_LIFECYCLE_FAILURE lxc "$CONTAINER" "Could not start LXC $CONTAINER for check"
           continue
         fi
-        if WAIT_FOR_BOOTUP_LXC && lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE lxc "$CONTAINER"); then
+        if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE lxc "$CONTAINER"); then
           lifecycle_marker="${lifecycle_probe##*|}"
           if ! CHECK_CONTAINER "$CONTAINER"; then CHECK_FAILURE=1; fi
         else
           lifecycle_failure=1
           lifecycle_message="LXC $CONTAINER did not reach a verified operational state; no package check or lifecycle restore was attempted"
         fi
-        if [[ "$lifecycle_failure" == 0 ]] &&
+        if [[ "$lifecycle_failure" == 0 && "$restore_stopped" == true ]] &&
           ! CHECK_RESTORE_STOPPED_GUEST lxc "$CONTAINER" "$lifecycle_marker"; then
           lifecycle_failure=1
           lifecycle_message="LXC $CONTAINER changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted"
@@ -1584,9 +1594,15 @@ CONTAINER_CHECK_START () {
           CHECK_RECORD_LIFECYCLE_FAILURE lxc "$CONTAINER" "$lifecycle_message"
         fi
       elif [[ "$STATUS" == "status: running" ]]; then
-        if [[ "$RUNNING" == true ]]; then
+        if [[ "$RUNNING" == true || "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == stopped ]]; then
+          lifecycle_marker="$CHECK_RECOVERED_TASK_BOOT_MARKER"
           if ! CHECK_CONTAINER "$CONTAINER"; then
             CHECK_FAILURE=1
+          fi
+          if [[ "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == stopped && -n "$lifecycle_marker" ]] &&
+            ! CHECK_RESTORE_STOPPED_GUEST lxc "$CONTAINER" "$lifecycle_marker"; then
+            CHECK_RECORD_LIFECYCLE_FAILURE lxc "$CONTAINER" \
+              "LXC $CONTAINER could not be safely restored to its previously stopped state"
           fi
         else
           STATUS_MODEL_RECORD "$CONTAINER" lxc pct false "" "" "null" "null" not_checked RUNNING_DISABLED \
@@ -1879,7 +1895,7 @@ CHECK_GUEST_LIFECYCLE_PROBE() {
   if [[ "$kind" == lxc ]]; then
     status=$(timeout 10 pct status "$target" 2>/dev/null) || return 44
     [[ "$status" == 'status: running' ]] || return 41
-    output=$(timeout 15 pct exec "$target" -- sh -c "$script" 2>&1) || rc=$?
+    output=$(timeout 15 pct exec "$target" -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c "$script" 2>&1) || rc=$?
   elif [[ "$kind" == vm ]]; then
     status=$(timeout 10 qm status "$target" 2>/dev/null) || return 44
     [[ "$status" == 'status: running' ]] || return 41
@@ -1930,7 +1946,8 @@ CHECK_GUEST_LIFECYCLE_PROBE() {
   [[ -n "$output" ]] && printf '%s\n' "$output"
   [[ "$rc" -eq 0 ]] || { [[ "$rc" == 41 ]] && return 41; return 44; }
   grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
-  if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
+  if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1 &&
+    [[ "${CHECK_SKIP_TASK_GUARD_RECONCILE:-false}" != true ]]; then
     local marker="${output##*|}"
     PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" \
       "" \
@@ -1940,6 +1957,64 @@ CHECK_GUEST_LIFECYCLE_PROBE() {
         return 44
       }
   fi
+  return 0
+}
+
+CHECK_GUEST_LIFECYCLE_READINESS_ONLY() {
+  CHECK_SKIP_TASK_GUARD_RECONCILE=true CHECK_GUEST_LIFECYCLE_PROBE "$@"
+}
+
+CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown
+CHECK_RECOVERED_TASK_BOOT_MARKER=""
+
+# Reconcile a persisted task before a check starts, stops, or otherwise
+# transitions a guest. A stopped guest is reconciled only from an exact PVE
+# stopped state; a running guest must pass the same guest-readiness probe used
+# before package mutation. The guard helper retains identity, UPID, operation,
+# competing-task, and controller-snapshot validation.
+CHECK_RECONCILE_EXISTING_TASK() {
+  local kind="$1" target="$2" guard_dir="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}"
+  local guard_file="$guard_dir/target-$target.json" status="" probe="" rc=0 owner
+  CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown
+  CHECK_RECOVERED_TASK_BOOT_MARKER=""
+  [[ -e "$guard_file" || -L "$guard_file" ]] || return 0
+  case "$kind" in
+    lxc) status=$(timeout 10 pct status "$target" 2>/dev/null) || status= ;;
+    vm) status=$(timeout 10 qm status "$target" 2>/dev/null) || status= ;;
+    *) return 2 ;;
+  esac
+  owner="${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}"
+  case "$status" in
+    'status: stopped')
+      PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "" "$owner" stopped || {
+        printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=%s\n' \
+          "$kind" "$target" "${PROXMOX_TASK_LAST_DIAGNOSTIC:-guest_stopped_state_unverified}" >&2
+        return 44
+      }
+      CHECK_RECOVERED_TASK_BOOT_MARKER=stopped
+      ;;
+    'status: running')
+      probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_READINESS_ONLY "$kind" "$target") || {
+        rc=$?
+        printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=guest_readiness_unverified rc=%s\n' \
+          "$kind" "$target" "$rc" >&2
+        return "$rc"
+      }
+      CHECK_RECOVERED_TASK_BOOT_MARKER="${probe##*|}"
+      PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "" "$owner" \
+        "$CHECK_RECOVERED_TASK_BOOT_MARKER" || {
+        printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=%s\n' \
+          "$kind" "$target" "${PROXMOX_TASK_LAST_DIAGNOSTIC:-task_unverified}" >&2
+        return 44
+      }
+      ;;
+    *)
+      printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=guest_state_unverified\n' \
+        "$kind" "$target" >&2
+      return 44
+      ;;
+  esac
+  CHECK_RECOVERED_TASK_ORIGINAL_STATE="${PROXMOX_TASK_LAST_ORIGINAL_STATE:-unknown}"
   return 0
 }
 
@@ -1990,6 +2065,7 @@ CHECK_RECORD_LIFECYCLE_FAILURE() {
 
 CHECK_SINGLE_CONTAINER () {
   local target="$1" status check_rc=0 lifecycle_failure=0 lifecycle_message resolved_guest_name
+  local lifecycle_probe lifecycle_marker="" restore_stopped=false should_start=false
   CONTAINER="$target"
   STATUS_MODEL_GUEST_NAME="$target"
   if declare -f cluster_target_guest_name >/dev/null 2>&1; then
@@ -2010,9 +2086,16 @@ CHECK_SINGLE_CONTAINER () {
     CHECK_CONTAINER_FAILURE "Could not read status for LXC $target"
     return 1
   fi
+  if ! CHECK_RECONCILE_EXISTING_TASK lxc "$target"; then
+    CHECK_RECORD_LIFECYCLE_FAILURE lxc "$target" \
+      "Could not reconcile the previous Proxmox task for LXC $target (${PROXMOX_TASK_LAST_DIAGNOSTIC:-guest_state_unverified})"
+    return 44
+  fi
   if [[ "$status" == "status: stopped" ]]; then
+    should_start=false
+    [[ "$STOPPED" == true || "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == running ]] && should_start=true
     if [[ "${INITIAL_INVENTORY:-false}" == true ||
-          ( "${UU_EXPLICIT_TARGET_CHECK:-false}" != true && "$STOPPED" != true ) ]]; then
+          ( "$should_start" != true && "${UU_EXPLICIT_TARGET_CHECK:-false}" != true ) ]]; then
       local stopped_message="LXC $target is stopped; configured check does not start it"
       if [[ "${INITIAL_INVENTORY:-false}" == true ]]; then
         stopped_message="LXC $target is stopped; initial inventory did not start it"
@@ -2026,14 +2109,16 @@ CHECK_SINGLE_CONTAINER () {
       CHECK_CONTAINER_FAILURE "Could not start LXC $target for check"
       return 1
     fi
-    if WAIT_FOR_BOOTUP_LXC && lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE lxc "$target"); then
+    restore_stopped=true
+    [[ "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == running ]] && restore_stopped=false
+    if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE lxc "$target"); then
       lifecycle_marker="${lifecycle_probe##*|}"
       CHECK_CONTAINER "$target" || check_rc=$?
     else
       lifecycle_failure=1
       lifecycle_message="LXC $target did not reach a verified operational state; no package check or lifecycle restore was attempted"
     fi
-    if [[ "$lifecycle_failure" == 0 ]] &&
+    if [[ "$lifecycle_failure" == 0 && "$restore_stopped" == true ]] &&
       ! CHECK_RESTORE_STOPPED_GUEST lxc "$target" "$lifecycle_marker"; then
       lifecycle_failure=1
       lifecycle_message="LXC $target changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted"
@@ -2050,7 +2135,8 @@ CHECK_SINGLE_CONTAINER () {
     return "$check_rc"
   fi
   if [[ "$status" == "status: running" ]]; then
-    if [[ "${UU_EXPLICIT_TARGET_CHECK:-false}" != true && "$RUNNING" != true ]]; then
+    if [[ "${UU_EXPLICIT_TARGET_CHECK:-false}" != true && "$RUNNING" != true &&
+      "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" != stopped ]]; then
       STATUS_MODEL_GUEST_NAME="$target"
       if declare -f cluster_target_guest_name >/dev/null 2>&1; then
         resolved_guest_name=$(cluster_target_guest_name "$target" 2>/dev/null || true)
@@ -2061,8 +2147,15 @@ CHECK_SINGLE_CONTAINER () {
         "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       return 0
     fi
-    CHECK_CONTAINER "$target"
-    return $?
+    lifecycle_marker="$CHECK_RECOVERED_TASK_BOOT_MARKER"
+    CHECK_CONTAINER "$target" || check_rc=$?
+    if [[ "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == stopped && -n "$lifecycle_marker" ]] &&
+      ! CHECK_RESTORE_STOPPED_GUEST lxc "$target" "$lifecycle_marker"; then
+      CHECK_RECORD_LIFECYCLE_FAILURE lxc "$target" \
+        "LXC $target could not be safely restored to its previously stopped state"
+      return 1
+    fi
+    return "$check_rc"
   fi
   CHECK_CONTAINER_FAILURE "Unsupported LXC state for $target: $status"
   return 1
@@ -2160,6 +2253,7 @@ VM_CHECK_START () {
 CHECK_VM_LIFECYCLE () {
   local target="$1" status check_rc=0 lifecycle_failure=0 lifecycle_message="" resolved_guest_name
   local lifecycle_probe lifecycle_marker="" paused_marker="" ssh_configured=false ssh_state=3
+  local should_start=false restore_stopped=false
   STATUS_MODEL_GUEST_NAME="$target"
   if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
     STATUS_MODEL_CAPTURE_TARGET_GENERATION "$target" || true
@@ -2193,6 +2287,13 @@ CHECK_VM_LIFECYCLE () {
     SSH_START_DELAY_TIME=$(SANITIZE_NUMBER "$SSH_START_DELAY_TIME")
     SSH_START_DELAY_TIME="${SSH_START_DELAY_TIME:-$VM_START_DELAY}"
   fi
+  if ! CHECK_RECONCILE_EXISTING_TASK vm "$VM"; then
+    STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error \
+      PROXMOX_TASK_RECONCILIATION_UNVERIFIED \
+      "Could not reconcile the previous Proxmox task for VM $VM (${PROXMOX_TASK_LAST_DIAGNOSTIC:-guest_state_unverified})" \
+      "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
+    return 44
+  fi
   if [[ "$STATUS" == "status: stopped" && "${INITIAL_INVENTORY:-false}" == true ]]; then
     STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked STOPPED_READ_ONLY "VM $VM is stopped; initial inventory did not start it" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
     return 0
@@ -2202,7 +2303,9 @@ CHECK_VM_LIFECYCLE () {
     return 0
   fi
   if [[ "$STATUS" == "status: stopped" ]]; then
-    if [[ "$STOPPED_VM" != true ]]; then
+    should_start=false
+    [[ "$STOPPED_VM" == true || "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == running ]] && should_start=true
+    if [[ "$should_start" != true ]]; then
       STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked STOPPED_READ_ONLY "VM $VM is stopped; configured check does not start stopped VMs" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       return 0
     fi
@@ -2214,6 +2317,8 @@ CHECK_VM_LIFECYCLE () {
       STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error LIFECYCLE_START_FAILED "Could not start VM $VM for check" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       return 1
     fi
+    restore_stopped=true
+    [[ "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == running ]] && restore_stopped=false
     [[ -f "$LOCAL_FILES/VMs/$VM" ]] && ssh_configured=true
     if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
       if INTERNAL_SSH_TARGET_STATE vm "$VM"; then
@@ -2227,7 +2332,7 @@ CHECK_VM_LIFECYCLE () {
       check_rc=1
     elif [[ "$ssh_configured" == true ]]; then
       sleep "$SSH_START_DELAY_TIME"
-      if lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
+      if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
         lifecycle_marker="${lifecycle_probe##*|}"
         CHECK_VM "$VM" || check_rc=$?
       else
@@ -2235,7 +2340,7 @@ CHECK_VM_LIFECYCLE () {
         lifecycle_message="VM $VM did not reach a verified operational state after start; package check was skipped"
       fi
     elif WAIT_FOR_QGA; then
-      if lifecycle_probe=$(CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
+      if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
         lifecycle_marker="${lifecycle_probe##*|}"
         CHECK_VM "$VM" || check_rc=$?
       else
@@ -2249,7 +2354,7 @@ CHECK_VM_LIFECYCLE () {
       lifecycle_failure=1
       lifecycle_message="VM $VM readiness was not verified after start; it was not shut down by the check"
     fi
-    if [[ "$lifecycle_failure" == 0 ]] &&
+    if [[ "$lifecycle_failure" == 0 && "$restore_stopped" == true ]] &&
       ! CHECK_RESTORE_STOPPED_GUEST vm "$VM" "$lifecycle_marker"; then
       lifecycle_failure=1
       lifecycle_message="VM $VM changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted"
@@ -2286,10 +2391,17 @@ CHECK_VM_LIFECYCLE () {
       lifecycle_message="VM $VM did not reach a verified operational state after resume; package check was skipped"
     fi
   elif [[ "$STATUS" == "status: running" ]]; then
-    if [[ "${UU_EXPLICIT_TARGET_CHECK:-false}" == true || "$RUNNING_VM" == true ]]; then
+    if [[ "${UU_EXPLICIT_TARGET_CHECK:-false}" == true || "$RUNNING_VM" == true ||
+      "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == stopped ]]; then
       VM_NOT_STOPPED=true
       CHECK_VM "$VM" || check_rc=$?
       VM_NOT_STOPPED=""
+      lifecycle_marker="$CHECK_RECOVERED_TASK_BOOT_MARKER"
+      if [[ "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == stopped && -n "$lifecycle_marker" ]] &&
+        ! CHECK_RESTORE_STOPPED_GUEST vm "$VM" "$lifecycle_marker"; then
+        lifecycle_failure=1
+        lifecycle_message="VM $VM could not be safely restored to its previously stopped state"
+      fi
     else
       STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked RUNNING_DISABLED "VM $VM is running; configured check does not check running VMs" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       return 0

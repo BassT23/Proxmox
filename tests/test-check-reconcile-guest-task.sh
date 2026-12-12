@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Exercise actual individual LXC/VM check entry points against pending task
+# guards, including recovery of the original guest state.
+set -euo pipefail
+
+ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+mkdir -p "$WORK_DIR/local/VMs" "$WORK_DIR/guards"
+
+extract_function() {
+  local name="$1" source_file="$2" destination="$3"
+  awk -v name="$name" '$0 ~ ("^" name "[[:space:]]*\\(\\) \\{") {copy=1} copy{print} copy && /^}/{exit}' \
+    "$source_file" >> "$destination"
+}
+
+FUNCTIONS="$WORK_DIR/functions.sh"
+: > "$FUNCTIONS"
+for function_name in CHECK_GUEST_LIFECYCLE_READINESS_ONLY CHECK_RECONCILE_EXISTING_TASK CHECK_RESTORE_STOPPED_GUEST \
+  CHECK_SINGLE_CONTAINER CHECK_VM_LIFECYCLE; do
+  extract_function "$function_name" "$ROOT_DIR/check-updates.sh" "$FUNCTIONS"
+done
+extract_function PROXMOX_GUEST_WAIT_READY "$ROOT_DIR/target-runtime.sh" "$FUNCTIONS"
+
+cat > "$WORK_DIR/harness.sh" <<'HARNESS'
+#!/usr/bin/env bash
+set -euo pipefail
+WORK_DIR=$1
+SCENARIO=$2
+EVENTS=$3
+FUNCTION_FILE=$4
+LOCAL_FILES="$WORK_DIR/local"
+UU_PROXMOX_TASK_GUARD_DIR="$WORK_DIR/guards"
+UU_PROXMOX_TASK_OWNER_NODE=Test-Node
+STATUS_MODEL_NODE=Test-Node HOSTNAME=controller
+STATUS_MODEL_GUEST_NAME=fixture CHECK_FAILURE=0
+INITIAL_INVENTORY=false STOPPED=true STOPPED_VM=true RUNNING=true RUNNING_VM=true
+PAUSED_VM=false VM_START_DELAY=0 SSH_START_DELAY_TIME=0
+CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown CHECK_RECOVERED_TASK_BOOT_MARKER=
+printf '%s\n' "$SCENARIO" > "$EVENTS"
+PCT_STATE=stopped QM_STATE=running
+if [[ "$SCENARIO" == lxc-original-running ]]; then
+  PCT_STATE=stopped
+  guard_target=984 guard_kind=lxc original=running
+else
+  QM_STATE=running
+  guard_target=983 guard_kind=vm original=stopped
+fi
+python3 - "$UU_PROXMOX_TASK_GUARD_DIR/target-$guard_target.json" "$guard_target" "$guard_kind" "$original" <<'PY'
+import json, sys
+path, target, kind, original = sys.argv[1:]
+with open(path, "w", encoding="utf-8") as output:
+    json.dump({
+        "target_id": target, "target_type": kind, "owner_node": "Test-Node",
+        "operation_id": "uu-op-20261212T200000000000000-1-2",
+        "state": "task-completed", "verb": "vzdump" if kind == "lxc" else "start",
+        "original_guest_state": original, "verification_state": "pending",
+        "upid": "UPID:Test-Node:00000001:00000002:00000003:vzdump:983:root@pam:",
+        "exitstatus": "OK", "started_at": "2026-12-12T20:00:00Z", "started_epoch": 1,
+    }, output)
+PY
+
+timeout() { shift; "$@"; }
+sleep() { :; }
+SANITIZE_NUMBER() { printf '%s\n' "${1:-0}"; }
+cluster_target_guest_name() { printf 'fixture-%s\n' "$1"; }
+STATUS_MODEL_CAPTURE_TARGET_GENERATION() { :; }
+STATUS_MODEL_RECORD() { printf 'record %s\n' "$*" >> "$EVENTS"; }
+CHECK_CONTAINER_FAILURE() { printf 'check-container-failed\n' >> "$EVENTS"; return 1; }
+CHECK_RECORD_LIFECYCLE_FAILURE() { printf 'lifecycle-failed %s\n' "$*" >> "$EVENTS"; CHECK_FAILURE=1; }
+pct() {
+  case "$1" in
+    status) printf 'status: %s\n' "$PCT_STATE" ;;
+    start) printf 'pct start %s\n' "$2" >> "$EVENTS"; PCT_STATE=running ;;
+    shutdown) printf 'pct shutdown %s\n' "$2" >> "$EVENTS"; PCT_STATE=stopped ;;
+    *) return 2 ;;
+  esac
+}
+qm() {
+  case "$1" in
+    status) printf 'status: %s\n' "$QM_STATE" ;;
+    config) printf 'name: fixture\n' ;;
+    start) printf 'qm start %s\n' "$2" >> "$EVENTS"; QM_STATE=running ;;
+    shutdown) printf 'qm shutdown %s\n' "$2" >> "$EVENTS"; QM_STATE=stopped ;;
+    *) return 2 ;;
+  esac
+}
+RUN_PROXMOX_COMMAND() { "$@"; }
+RUN_PROXMOX_CAPTURE() { "$@"; }
+PROXMOX_TASK_GUARD_RECONCILE() {
+  local kind=$1 target=$2 marker=${5:-} state original
+  if [[ "$kind" == lxc ]]; then state=$PCT_STATE; else state=$QM_STATE; fi
+  if [[ "$marker" == stopped && "$state" != stopped ]]; then
+    PROXMOX_TASK_LAST_DIAGNOSTIC=guest_stopped_state_unverified; return 1
+  elif [[ "$marker" != stopped && "$state" != running ]]; then
+    PROXMOX_TASK_LAST_DIAGNOSTIC=guest_running_state_unverified; return 1
+  fi
+  original=$(python3 - "$UU_PROXMOX_TASK_GUARD_DIR/target-$target.json" <<'PY'
+import json,sys
+with open(sys.argv[1], encoding="utf-8") as source: print(json.load(source)["original_guest_state"])
+PY
+)
+  PROXMOX_TASK_LAST_ORIGINAL_STATE=$original
+  printf 'reconcile %s %s %s\n' "$kind" "$target" "$marker" >> "$EVENTS"
+  return 0
+}
+CHECK_GUEST_LIFECYCLE_PROBE() {
+  local kind=$1 target=$2 state
+  if [[ "$kind" == lxc ]]; then state=$PCT_STATE; else state=$QM_STATE; fi
+  [[ "$state" == running ]] || return 41
+  if [[ "${CHECK_SKIP_TASK_GUARD_RECONCILE:-false}" != true ]]; then
+    PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "" "$UU_PROXMOX_TASK_OWNER_NODE" fixture-boot-marker || return 44
+  fi
+  printf 'UU_GUEST_READY|systemd|fixture-boot-marker\n'
+}
+CHECK_CONTAINER() { printf 'check-lxc %s\n' "$1" >> "$EVENTS"; return 0; }
+CHECK_VM() { printf 'check-vm %s\n' "$1" >> "$EVENTS"; return 0; }
+WAIT_FOR_QGA() { return 0; }
+VM_IS_WINDOWS() { return 1; }
+PROXMOX_TASK_LAST_DIAGNOSTIC=none
+
+# shellcheck source=/dev/null
+source "$FUNCTION_FILE"
+case "$SCENARIO" in
+  lxc-original-running) CHECK_SINGLE_CONTAINER 984 ;;
+  vm-original-stopped) CHECK_VM_LIFECYCLE 983 ;;
+esac
+HARNESS
+chmod 750 "$WORK_DIR/harness.sh"
+
+EVENTS_FILE="$WORK_DIR/lxc.events"
+EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" lxc-original-running "$EVENTS_FILE" "$FUNCTIONS"
+grep -Fqx 'reconcile lxc 984 stopped' "$EVENTS_FILE"
+grep -Fqx 'pct start 984' "$EVENTS_FILE"
+grep -Fqx 'check-lxc 984' "$EVENTS_FILE"
+! grep -Fq 'pct shutdown 984' "$EVENTS_FILE"
+start_line=$(grep -n -F 'pct start 984' "$EVENTS_FILE" | cut -d: -f1)
+check_line=$(grep -n -F 'check-lxc 984' "$EVENTS_FILE" | cut -d: -f1)
+(( start_line < check_line ))
+
+EVENTS_FILE="$WORK_DIR/vm.events"
+EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-original-stopped "$EVENTS_FILE" "$FUNCTIONS"
+grep -Fqx 'check-vm 983' "$EVENTS_FILE"
+grep -Fqx 'qm shutdown 983' "$EVENTS_FILE"
+check_line=$(grep -n -F 'check-vm 983' "$EVENTS_FILE" | cut -d: -f1)
+shutdown_line=$(grep -n -F 'qm shutdown 983' "$EVENTS_FILE" | cut -d: -f1)
+(( check_line < shutdown_line ))
+grep -Fqx 'reconcile vm 983 stopped' "$EVENTS_FILE"
+
+printf 'individual check task recovery and original lifecycle: PASS\n'

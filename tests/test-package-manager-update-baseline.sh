@@ -31,6 +31,8 @@ for function_name in \
   UPDATE_CONTAINER UPDATE_VM UPDATE_VM_QEMU; do
   extract_function "$function_name"
 done
+awk '/^PROXMOX_GUEST_WAIT_READY\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+  "$ROOT_DIR/target-runtime.sh" >> "$FUNCTIONS"
 
 cat > "$WORK_DIR/check.sh" <<'CHECK'
 #!/usr/bin/env bash

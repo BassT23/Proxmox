@@ -22,6 +22,7 @@ sed -n '/^# Container Check$/,/^## VM ##$/p' "$ROOT_DIR/check-updates.sh" > "$WO
 PATH="$WORK_DIR:$PATH" bash -c '
   set -euo pipefail
   LOCAL_FILES="$1/local"; mkdir -p "$LOCAL_FILES/temp"
+  UU_PROXMOX_TASK_GUARD_DIR="$1/task-guards"; mkdir -p "$UU_PROXMOX_TASK_GUARD_DIR"
   PCT_STATE="$1/pct-state"; PCT_CALLS="$1/pct-calls"; export PCT_STATE PCT_CALLS
   RECORDS="$1/records"; export RECORDS
   printf "status: stopped\n" > "$PCT_STATE"
@@ -30,8 +31,11 @@ PATH="$WORK_DIR:$PATH" bash -c '
   RUN_PROXMOX_COMMAND() { "$@"; }
   RUN_PROXMOX_CAPTURE() { "$@"; }
   cluster_target_guest_name() { printf "fixture\n"; }
+  PROXMOX_GUEST_WAIT_READY() { "$1" "$2" "$3"; }
+  PROXMOX_TASK_GUARD_RECONCILE() { return 0; }
   WAIT_FOR_BOOTUP_LXC() { return 0; }
   source "$1/single.sh"
+  CHECK_GUEST_LIFECYCLE_PROBE() { printf "UU_GUEST_READY|systemd|boot-a\\n"; }
   STATUS_MODEL_RECORD() { printf "%s\n" "$*" >> "$RECORDS"; }
   # The extracted check function is exercised only for lifecycle decisions.
   CHECK_CONTAINER() { printf "checked\n" >> "$PCT_CALLS"; return 0; }

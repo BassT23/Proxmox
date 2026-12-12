@@ -711,7 +711,7 @@ GUEST_LIFECYCLE_TARGET_OPERATION_ID() {
 }
 
 GUEST_LIFECYCLE_BEGIN() {
-  local kind="$1" target="$2" original_state="${3:-running}" started_by_job="${4:-false}" probe rc attempts=1 max_attempts=1
+  local kind="$1" target="$2" original_state="${3:-running}" started_by_job="${4:-false}" probe rc
   GUEST_LIFECYCLE_TARGET="$target"
   GUEST_LIFECYCLE_KIND="$kind"
   GUEST_LIFECYCLE_ORIGINAL_STATE="$original_state"
@@ -721,23 +721,16 @@ GUEST_LIFECYCLE_BEGIN() {
   GUEST_LIFECYCLE_ERROR=""
   GUEST_LIFECYCLE_ABORTED_TARGET=""
   if [[ "$started_by_job" == true ]]; then
-    max_attempts=90
+    probe=$(PROXMOX_GUEST_WAIT_READY GUEST_LIFECYCLE_PROBE "$kind" "$target") || rc=$?
+  else
+    probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target") || rc=$?
   fi
-  while (( attempts <= max_attempts )); do
-    if probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target"); then
-      break
-    else
-      rc=$?
-      if [[ "$rc" == 41 || "$attempts" -eq "$max_attempts" ]]; then
-        local observation
-        observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
-        GUEST_LIFECYCLE_ERROR="initial_probe_failed:$rc;original=$original_state;observed=$observation"
-        return "$rc"
-      fi
-      sleep 2
-      attempts=$((attempts + 1))
-    fi
-  done
+  if [[ "${rc:-0}" != 0 ]]; then
+    local observation
+    observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
+    GUEST_LIFECYCLE_ERROR="initial_probe_failed:$rc;original=$original_state;observed=$observation"
+    return "$rc"
+  fi
   GUEST_LIFECYCLE_BOOT_MARKER="${probe##*|}"
   [[ -n "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]] || { GUEST_LIFECYCLE_ERROR=boot_marker_missing; return 44; }
   # A previous worker may have died after PVE accepted a lifecycle task. Once
@@ -784,13 +777,24 @@ GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
       "${kind^^}" "$target" >&2
     return 44
   fi
-  probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target") || {
+  if [[ "${GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART:-false}" == true ]]; then
+    probe=$(PROXMOX_GUEST_WAIT_READY GUEST_LIFECYCLE_PROBE "$kind" "$target") || {
+      rc=$?
+      observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
+      GUEST_LIFECYCLE_ERROR="${stage}_probe_failed:$rc;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=$observation"
+      printf '❌ Guest operational state could not be verified for %s %s (%s).\n' \
+        "${kind^^}" "$target" "$GUEST_LIFECYCLE_ERROR" >&2
+      return "$rc"
+    }
+  else
+    probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target") || {
     rc=$?
     observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
     GUEST_LIFECYCLE_ERROR="${stage}_probe_failed:$rc;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=$observation"
     printf '❌ Guest operational state could not be verified for %s %s (%s).\n' "${kind^^}" "$target" "$GUEST_LIFECYCLE_ERROR" >&2
     return "$rc"
-  }
+    }
+  fi
   marker="${probe##*|}"
   if [[ "$marker" != "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]]; then
     if [[ "${GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART:-false}" == true &&

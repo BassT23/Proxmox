@@ -36,6 +36,14 @@ BL="" OR="" RD="" GN="" CL=""
 
 record() { printf 'record:%s\n' "$*" >> "$LOG_FILE"; }
 STATUS_MODEL_RECORD() { record "status $*"; }
+# This fixture extracts the inventory loop only; prior-task reconciliation is
+# covered through the production single-target/check fixtures.
+CHECK_RECONCILE_EXISTING_TASK() {
+  CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown
+  CHECK_RECOVERED_TASK_BOOT_MARKER=""
+  return 0
+}
+CHECK_RECORD_LIFECYCLE_FAILURE() { record "lifecycle-failure $*"; return 1; }
 guest_id_matches() { return 1; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 WAIT_FOR_BOOTUP_LXC() { return 0; }
