@@ -57,6 +57,10 @@ Fixed:
   trim tasks now wait for their UPID to reach a verified terminal status;
   failed or unverified tasks stop dependent work, and unresolved guest tasks
   retain their package-mutation reservation.
+- Proxmox task reconciliation now handles native and wrapped task-list arrays,
+  pages active/all-task queries, and confirms terminal state and exit status
+  through the individual UPID endpoint before resolving a persistent guard.
+  Incomplete, malformed, or identity-mismatched task listings remain fail-closed.
 - Proxmox task submissions now have durable per-target records bound to the
   guest identity, owner node, operation ID, task, and UPID. Unknown submissions
   and interrupted workers remain blocked until a unique terminal task and a

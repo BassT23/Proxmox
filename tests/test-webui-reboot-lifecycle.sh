@@ -7,7 +7,7 @@ WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 mkdir -p "$WORK_DIR/bin" "$WORK_DIR/etc"
 printf '{"schema_version":1,"targets":[]}\n' > "$WORK_DIR/status.json"
-printf '{"data":[]}\n' > "$WORK_DIR/tasks.json"
+printf '[]\n' > "$WORK_DIR/tasks.json"
 
 cat > "$WORK_DIR/bin/hostname" <<'EOF'
 #!/usr/bin/env bash
@@ -69,6 +69,10 @@ cat > "$WORK_DIR/bin/pvesh" <<'EOF'
 case "${2:-}" in
   */status)
     [[ "${FIXTURE_NODE_UNREACHABLE:-false}" != true ]] || { echo 'node unavailable' >&2; exit 1; }
+    if [[ -n "${FIXTURE_COMPETING_UPID:-}" && "${2:-}" == *"$FIXTURE_COMPETING_UPID"* ]]; then
+      echo '{"status":"running"}'
+      exit 0
+    fi
     if [[ "${FIXTURE_BLOCK_TASK:-false}" == true && ! -e "$FIXTURE_DIR/release-task" ]]; then
       echo '{"status":"running"}'
       exit 0
@@ -202,7 +206,7 @@ operation=uu-op-20261211T120007000000000-118-18; run_lxc 118 changed ok "$operat
 guard="$WORK_DIR/ultimate-updater-reboot-118-fixture/jobs/proxmox-task-guards/target-118.json"
 [[ "$(read_guard "$guard" state)" == submission-unknown ]]
 start_epoch=$(read_guard "$guard" started_epoch)
-printf '{"data":[{"id":"118","type":"vzreboot","upid":"UPID:node1:00000001:00000002:00000003:vzreboot:118:root@pam:","starttime":%s,"status":"stopped","exitstatus":"OK"}]}\n' \
+printf '[{"id":"118","type":"vzreboot","upid":"UPID:node1:00000001:00000002:00000003:vzreboot:118:root@pam:","starttime":%s,"status":"OK"}]\n' \
   "$start_epoch" > "$WORK_DIR/tasks-118.json"
 if ! FIXTURE_TASKS_FILE="$WORK_DIR/tasks-118.json" UU_JOB_STATE_DIR="$WORK_DIR/ultimate-updater-reboot-118-fixture/jobs" \
   UU_PROXMOX_TASK_GUARD_DIR="$(dirname -- "$guard")" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
@@ -225,9 +229,11 @@ UU_JOB_STATE_DIR="$WORK_DIR/competing" UU_PROXMOX_TASK_GUARD_DIR="$guard_dir" \
     GUEST_LIFECYCLE_ORIGINAL_STATE=running; GUEST_LIFECYCLE_BOOT_MARKER=lxc-a; \
     RUN_PROXMOX_COMMAND pct reboot 123' _ "$ROOT_DIR" > "$WORK_DIR/123.out" 2>&1
 guard="$guard_dir/target-123.json"
-printf '{"data":[{"id":"123","type":"qmstart","upid":"UPID:node1:00000009:00000009:00000009:qmstart:123:root@pam:","status":"running"}]}\n' \
+printf '[{"id":"123","type":"qmstart","upid":"UPID:node1:00000009:00000009:00000009:qmstart:123:root@pam:","status":"RUNNING"}]\n' \
   > "$WORK_DIR/competing-tasks.json"
-if FIXTURE_TASKS_FILE="$WORK_DIR/competing-tasks.json" UU_JOB_STATE_DIR="$WORK_DIR/competing" \
+if FIXTURE_TASKS_FILE="$WORK_DIR/competing-tasks.json" \
+  FIXTURE_COMPETING_UPID='UPID:node1:00000009:00000009:00000009:qmstart:123:root@pam:' \
+  UU_JOB_STATE_DIR="$WORK_DIR/competing" \
   UU_PROXMOX_TASK_GUARD_DIR="$guard_dir" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
   bash -c '. "$1/target-runtime.sh"; PROXMOX_TASK_GUARD_RECONCILE lxc 123 "$2" node1 lxc-b' \
   _ "$ROOT_DIR" "$operation"; then exit 1; fi
@@ -283,9 +289,14 @@ FIXTURE_TASKS_FILE="$WORK_DIR/tasks.json" UU_JOB_STATE_DIR="$WORK_DIR/sigterm" \
 operation=uu-op-20261211T120008000000000-119-19; run_lxc 119 changed failed "$operation"
 guard="$WORK_DIR/ultimate-updater-reboot-119-fixture/jobs/proxmox-task-guards/target-119.json"
 [[ "$(read_guard "$guard" state)" == task-failed ]]
-FIXTURE_TASKS_FILE="$WORK_DIR/tasks.json" UU_JOB_STATE_DIR="$WORK_DIR/ultimate-updater-reboot-119-fixture/jobs" \
+if ! FIXTURE_TASK_MODE=failed FIXTURE_TASKS_FILE="$WORK_DIR/tasks.json" \
+  UU_JOB_STATE_DIR="$WORK_DIR/ultimate-updater-reboot-119-fixture/jobs" \
   UU_PROXMOX_TASK_GUARD_DIR="$(dirname -- "$guard")" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
-  bash -c '. "$1/target-runtime.sh"; PROXMOX_TASK_GUARD_RECONCILE lxc 119 "$2" node1 lxc-a' _ "$ROOT_DIR" "$operation"
+  bash -c '. "$1/target-runtime.sh"; PROXMOX_TASK_GUARD_RECONCILE lxc 119 "$2" node1 lxc-a' \
+  _ "$ROOT_DIR" "$operation" > "$WORK_DIR/reconcile-119.out" 2>&1; then
+  cat "$WORK_DIR/reconcile-119.out" >&2
+  exit 1
+fi
 [[ "$(read_guard "$guard" verification_state)" == guest-ready ]]
 
 operation=uu-op-20261211T120009000000000-120-20; run_lxc 120 changed running "$operation" false 0

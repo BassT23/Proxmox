@@ -17,6 +17,7 @@ PROXMOX_TASK_GUARD_OWNER_NODE=""
 PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
 PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=""
 PROXMOX_TASK_GUARD_TARGET_KIND=""
+PROXMOX_TASK_LIST_FILE=""
 
 PROXMOX_TASK_GUARD_PREPARE() {
   local kind="$1" target="$2" verb="$3" owner operation original_state="unknown" original_boot_marker="" status=""
@@ -207,8 +208,8 @@ PROXMOX_TASK_GUARD_RECONCILE() {
   local kind="$1" target="$2" operation="${3:-${UU_PACKAGE_MUTATION_OPERATION_ID:-${UU_PROXMOX_TASK_OPERATION_ID:-}}}"
   local owner="${4:-${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}}" marker="${5:-}"
   local path="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}/target-$target.json"
-  local record state upid verb start_epoch exitstatus guard_kind guard_target guard_owner guard_operation
-  local raw node recovery
+  local record state upid verb start_epoch exitstatus persisted_exitstatus guard_kind guard_target guard_owner guard_operation
+  local node
   [[ -f "$path" ]] || return 0
 record=$(python3 - "$path" <<'PY'
 import json, os, sys
@@ -230,6 +231,7 @@ except (OSError, ValueError, TypeError):
 PY
 ) || return 1
   IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus <<< "$record"
+  persisted_exitstatus="$exitstatus"
   [[ "$guard_kind" == "$kind" && "$guard_target" == "$target" &&
     "$guard_owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
     "$guard_operation" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ &&
@@ -267,36 +269,8 @@ PY
   # for this exact owner, guest, task class, and persisted start time.
   if [[ -z "$upid" || "$state" == submitting || "$state" == submission-unknown || "$state" == task-running ]]; then
     if [[ -z "$upid" ]]; then
-      raw=$(timeout "${UU_PROXMOX_TASK_QUERY_TIMEOUT:-15}" \
-        pvesh get "/nodes/$owner/tasks" --vmid "$target" --since "$start_epoch" \
-        --output-format json 2>&1) || return 1
-      recovery=$(python3 -c '
-import json, sys
-target, start_epoch, verb = sys.argv[1:]
-try:
-    payload=json.loads(sys.stdin.read())
-    tasks=payload.get("data", payload)
-    if not isinstance(tasks, list): raise ValueError()
-    matches=[]
-    for item in tasks:
-        if not isinstance(item, dict): continue
-        task_id=str(item.get("id", ""))
-        task_type=str(item.get("type", "")).lower()
-        upid=item.get("upid")
-        if (task_id != target or not isinstance(upid, str) or not upid.startswith("UPID:") or
-            verb.lower() not in task_type or int(item.get("starttime", 0)) < int(start_epoch)):
-            continue
-        matches.append(item)
-    if len(matches) != 1: raise ValueError("task match is absent or ambiguous")
-    task=matches[0]
-    if task.get("status") != "stopped" or not isinstance(task.get("exitstatus"), str) or not task.get("exitstatus"):
-        raise ValueError("matching task is not verifiably terminal")
-    print(task["upid"] + "\t" + task["exitstatus"])
-except Exception:
-    raise SystemExit(1)
-' "$target" "$start_epoch" "$verb" <<< "$raw") || return 1
-      exitstatus="${recovery#*$'\t'}"
-      upid="${recovery%%$'\t'*}"
+      PROXMOX_TASK_FIND_RECOVERY_CANDIDATE "$kind" "$target" "$verb" "$owner" "$start_epoch" || return 1
+      upid="$PROXMOX_TASK_RECOVERY_UPID"
       PROXMOX_TASK_GUARD_DIR="$(dirname -- "$path")"
       PROXMOX_TASK_GUARD_FILE="$path"
       PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
@@ -304,18 +278,20 @@ except Exception:
       PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
       PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=""
       PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" task-running "$upid" "" || return 1
-    else
-      exitstatus=""
     fi
-    PROXMOX_TASK_EXTRACT_UPID "$upid" || return 1
-    node="$PROXMOX_TASK_EXTRACTED_NODE"
-    [[ "${node,,}" == "${owner,,}" ]] || return 1
-    if [[ -z "$exitstatus" ]]; then
-      PROXMOX_TASK_STATUS_READ "$node" "$upid" || return 1
-      [[ "$PROXMOX_TASK_STATUS_STATE" == stopped && -n "$PROXMOX_TASK_STATUS_EXIT" ]] || return 1
-      exitstatus="$PROXMOX_TASK_STATUS_EXIT"
-    fi
-    PROXMOX_TASK_TARGET_NO_COMPETING_TASKS "$owner" "$target" "$upid" || return 1
+  fi
+  PROXMOX_TASK_EXTRACT_UPID "$upid" || return 1
+  node="$PROXMOX_TASK_EXTRACTED_NODE"
+  [[ "${node,,}" == "${owner,,}" ]] || return 1
+  # A list row is discovery metadata only. The UPID status endpoint is the
+  # authority for running/stopped and exitstatus, including archive recovery.
+  PROXMOX_TASK_STATUS_READ "$node" "$upid" || return 1
+  [[ "$PROXMOX_TASK_STATUS_STATE" == stopped && -n "$PROXMOX_TASK_STATUS_EXIT" ]] || return 1
+  if [[ "$state" == task-completed || "$state" == task-failed ]]; then
+    [[ "$persisted_exitstatus" == "$PROXMOX_TASK_STATUS_EXIT" ]] || return 1
+  fi
+  exitstatus="$PROXMOX_TASK_STATUS_EXIT"
+  if [[ "$state" == submitting || "$state" == submission-unknown || "$state" == task-running ]]; then
     PROXMOX_TASK_GUARD_DIR="$(dirname -- "$path")"
     PROXMOX_TASK_GUARD_FILE="$path"
     PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
@@ -410,24 +386,258 @@ with lock:
 PY
 }
 
-PROXMOX_TASK_TARGET_NO_COMPETING_TASKS() {
-  local node="$1" target="$2" allowed_upid="${3:-}" raw
-  raw=$(timeout "${UU_PROXMOX_TASK_QUERY_TIMEOUT:-15}" \
-    pvesh get "/nodes/$node/tasks" --vmid "$target" --output-format json 2>&1) || return 1
-  python3 -c '
-import json, sys
-allowed = sys.argv[1]
+PROXMOX_TASK_LIST_ABORT() {
+  PROXMOX_TASK_LAST_DIAGNOSTIC="${1:-task_list_unavailable}"
+  [[ -z "$PROXMOX_TASK_LIST_FILE" ]] || PROXMOX_TASK_REMOVE_TEMP_FILE "$PROXMOX_TASK_LIST_FILE" || true
+  PROXMOX_TASK_LIST_FILE=""
+  return 1
+}
+
+PROXMOX_TASK_LIST_COLLECT() {
+  local node="$1" target="$2" source="$3" since="${4:-}" page_size="${UU_PROXMOX_TASK_PAGE_SIZE:-100}"
+  local max_pages="${UU_PROXMOX_TASK_MAX_PAGES:-1000}" offset=0 page_number=0 raw parsed metadata count total rows expected_total=""
+  local -a command
+  PROXMOX_TASK_LIST_FILE=""
+  [[ "$node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ && "$target" =~ ^[0-9]{1,9}$ ]] || return 2
+  [[ "$source" == active || "$source" == archive || "$source" == all ]] || return 2
+  [[ "$page_size" =~ ^[0-9]+$ && "$page_size" -ge 1 && "$page_size" -le 1000 ]] || page_size=100
+  [[ "$max_pages" =~ ^[0-9]+$ && "$max_pages" -ge 1 && "$max_pages" -le 10000 ]] || max_pages=1000
+  PROXMOX_TASK_NEW_TEMP_FILE || return 1
+  PROXMOX_TASK_LIST_FILE="$PROXMOX_TASK_TEMP_FILE_PATH"
+  : > "$PROXMOX_TASK_LIST_FILE" || { PROXMOX_TASK_LIST_ABORT task_list_file_unavailable; return 1; }
+  while (( page_number < max_pages )); do
+    command=(pvesh get "/nodes/$node/tasks" --vmid "$target" --source "$source"
+      --start "$offset" --limit "$page_size")
+    [[ -z "$since" ]] || command+=(--since "$since")
+    command+=(--output-format json)
+    raw=$(timeout "${UU_PROXMOX_TASK_QUERY_TIMEOUT:-15}" "${command[@]}" 2>&1) || {
+      PROXMOX_TASK_LIST_ABORT "task_list_query_failed:source=$source;start=$offset"
+      return 1
+    }
+    parsed=$(python3 -c '
+import json, re, sys
+expected_node, expected_target, source, page_size = sys.argv[1:]
+page_size = int(page_size)
+raw = sys.stdin.read()
 try:
-    payload = json.loads(sys.stdin.read())
-    tasks = payload.get("data", payload)
-    if not isinstance(tasks, list): raise ValueError()
-    for task in tasks:
-        if not isinstance(task, dict): raise ValueError()
-        if task.get("status") == "running" and task.get("upid") != allowed:
-            raise ValueError("a competing task is running")
+    payload = json.loads(raw)
+    total = None
+    # pvesh normally emits the endpoint array directly. Accept the API
+    # envelope used by some wrappers, while rejecting unknown object shapes.
+    for _ in range(3):
+        if isinstance(payload, list):
+            break
+        if not isinstance(payload, dict):
+            raise ValueError("task list is not an array")
+        if "total" in payload:
+            candidate = payload["total"]
+            if type(candidate) is not int or candidate < 0:
+                raise ValueError("task list total is invalid")
+            if total is not None and total != candidate:
+                raise ValueError("task list total changed within response")
+            total = candidate
+        if "data" in payload:
+            payload = payload["data"]
+        elif "result" in payload:
+            payload = payload["result"]
+        else:
+            raise ValueError("task list wrapper has no data/result array")
+    if not isinstance(payload, list):
+        raise ValueError("task list payload is not an array")
+    if len(payload) > page_size:
+        raise ValueError("task list page exceeds requested limit")
+    rows=[]
+    for task in payload:
+        if not isinstance(task, dict):
+            raise ValueError("task list contains a non-object item")
+        upid = task.get("upid")
+        if not isinstance(upid, str) or not re.fullmatch(
+            r"UPID:[A-Za-z0-9][A-Za-z0-9.-]*:[0-9A-Fa-f]+:[0-9A-Fa-f]+:[0-9A-Fa-f]+:[A-Za-z0-9_-]+:[^:\s]*:[A-Za-z0-9_.@+-]+:", upid
+        ):
+            raise ValueError("task list item has an invalid UPID")
+        if not isinstance(task.get("type"), str):
+            raise ValueError("task list item has no task type")
+        if type(task.get("starttime")) is not int or task["starttime"] < 0:
+            raise ValueError("task list item has invalid starttime")
+        task_id = task.get("id", "")
+        if not isinstance(task_id, (str, int)) or isinstance(task_id, bool):
+            raise ValueError("task list item has invalid id")
+        parts = upid.split(":")
+        if (len(parts) != 9 or parts[0] != "UPID" or parts[1] != expected_node or
+            task["type"] != parts[5] or str(task_id) != parts[6] or
+            not str(task_id).isdigit() or int(task_id) != int(expected_target)):
+            raise ValueError("task list item identity disagrees with requested node/target and UPID")
+        # This is task-list text (e.g. RUNNING, OK, or TASK ERROR), not the
+        # status/exitstatus contract returned by /{upid}/status.
+        status = task.get("status", "")
+        if not isinstance(status, str):
+            raise ValueError("task list item has invalid list status")
+        row = {"upid": upid, "type": task["type"], "id": str(task_id),
+               "starttime": task["starttime"], "status": status,
+               "node": task.get("node", "")}
+        if row["node"] and not isinstance(row["node"], str):
+            raise ValueError("task list item has invalid node")
+        if row["node"] and row["node"] != parts[1]:
+            raise ValueError("task list node disagrees with UPID")
+        rows.append(row)
+    print("META\t{}\t{}".format(len(rows), "-" if total is None else total))
+    for row in rows:
+        print(json.dumps(row, separators=(",", ":"), sort_keys=True))
+except Exception as exc:
+    print(str(exc), file=sys.stderr)
+    raise SystemExit(1)
+' "$node" "$target" "$source" "$page_size" <<< "$raw" 2>&1) || {
+      PROXMOX_TASK_LIST_ABORT "task_list_response_invalid:source=$source;start=$offset"
+      return 1
+    }
+    metadata="${parsed%%$'\n'*}"
+    [[ "$metadata" == META$'\t'* ]] || {
+      PROXMOX_TASK_LIST_ABORT "task_list_response_missing_metadata:source=$source;start=$offset"
+      return 1
+    }
+    IFS=$'\t' read -r _ count total <<< "$metadata"
+    [[ "$count" =~ ^[0-9]+$ && ( "$total" == - || "$total" =~ ^[0-9]+$ ) ]] || {
+      PROXMOX_TASK_LIST_ABORT "task_list_pagination_metadata_invalid:source=$source;start=$offset"
+      return 1
+    }
+    if [[ "$total" != - ]]; then
+      if [[ -n "$expected_total" && "$expected_total" != "$total" ]]; then
+        PROXMOX_TASK_LIST_ABORT "task_list_total_changed_during_pagination:source=$source"
+        return 1
+      fi
+      expected_total="$total"
+    fi
+    rows="${parsed#*$'\n'}"
+    if (( count > 0 )); then
+      printf '%s\n' "$rows" >> "$PROXMOX_TASK_LIST_FILE" || {
+        PROXMOX_TASK_LIST_ABORT task_list_page_write_failed
+        return 1
+      }
+    fi
+    offset=$((offset + count))
+    page_number=$((page_number + 1))
+    if [[ "$total" != - ]]; then
+      (( offset <= total )) || {
+        PROXMOX_TASK_LIST_ABORT "task_list_total_exceeded:source=$source"
+        return 1
+      }
+      if (( offset == total )); then break; fi
+      if (( count < page_size )); then
+        PROXMOX_TASK_LIST_ABORT "task_list_incomplete_before_total:source=$source;start=$offset"
+        return 1
+      fi
+    elif (( count < page_size )); then
+      break
+    fi
+  done
+  if (( page_number >= max_pages )) && [[ "$count" -eq "$page_size" ]] &&
+    { [[ -z "$expected_total" ]] || (( offset < expected_total )); }; then
+    PROXMOX_TASK_LIST_ABORT "task_list_page_limit_reached:source=$source"
+    return 1
+  fi
+  python3 - "$PROXMOX_TASK_LIST_FILE" <<'PY' || {
+import json, sys
+seen=set()
+try:
+    with open(sys.argv[1], encoding="utf-8") as source_file:
+        for line in source_file:
+            row=json.loads(line)
+            upid=row["upid"]
+            if upid in seen:
+                raise ValueError("duplicate UPID across task-list pages")
+            seen.add(upid)
 except Exception:
     raise SystemExit(1)
-' "$allowed_upid" <<< "$raw"
+PY
+    PROXMOX_TASK_LIST_ABORT "task_list_pages_incomplete_or_unstable:source=$source"
+    return 1
+  }
+  PROXMOX_TASK_LAST_DIAGNOSTIC=""
+  return 0
+}
+
+PROXMOX_TASK_TARGET_NO_COMPETING_TASKS() {
+  local node="$1" target="$2" allowed_upid="${3:-}" row upid task_node task_status
+  PROXMOX_TASK_LIST_COLLECT "$node" "$target" active || return 1
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    IFS=$'\t' read -r upid task_node < <(python3 -c 'import json,sys; item=json.loads(sys.stdin.read()); print(item.get("upid", "") + "\t" + item.get("node", ""))' <<< "$row")
+    PROXMOX_TASK_EXTRACT_UPID "$upid" || { PROXMOX_TASK_LIST_ABORT invalid_active_task_upid; return 1; }
+    [[ -z "$task_node" || "${task_node,,}" == "${node,,}" ]] || { PROXMOX_TASK_LIST_ABORT active_task_node_mismatch; return 1; }
+    [[ "${PROXMOX_TASK_EXTRACTED_NODE,,}" == "${node,,}" ]] || { PROXMOX_TASK_LIST_ABORT active_task_upid_node_mismatch; return 1; }
+    [[ "$upid" != "$allowed_upid" ]] || continue
+    PROXMOX_TASK_STATUS_READ "$node" "$upid" || { PROXMOX_TASK_LIST_ABORT competing_task_status_unavailable; return 1; }
+    task_status="$PROXMOX_TASK_STATUS_STATE"
+    if [[ "$task_status" == running ]]; then
+      PROXMOX_TASK_LIST_ABORT competing_active_task_present
+      return 1
+    fi
+    [[ "$task_status" == stopped && -n "$PROXMOX_TASK_STATUS_EXIT" ]] || {
+      PROXMOX_TASK_LIST_ABORT competing_task_status_unverified
+      return 1
+    }
+  done < "$PROXMOX_TASK_LIST_FILE"
+  PROXMOX_TASK_REMOVE_TEMP_FILE "$PROXMOX_TASK_LIST_FILE" || return 1
+  PROXMOX_TASK_LIST_FILE=""
+  return 0
+}
+
+PROXMOX_TASK_FIND_RECOVERY_CANDIDATE() {
+  local kind="$1" target="$2" verb="$3" owner="$4" start_epoch="$5" result
+  PROXMOX_TASK_RECOVERY_UPID=""
+  # Search all retained and active tasks so a worker killed just after PVE
+  # accepted a submission can still recover its UPID. The individual status
+  # endpoint below remains authoritative and keeps an active task unresolved.
+  PROXMOX_TASK_LIST_COLLECT "$owner" "$target" all "$start_epoch" || return 1
+  if ! result=$(python3 - "$PROXMOX_TASK_LIST_FILE" "$kind" "$target" "$verb" "$owner" "$start_epoch" <<'PY'
+import json, re, sys
+path, kind, target, verb, owner, start_epoch = sys.argv[1:]
+start_epoch = int(start_epoch)
+allowed = {
+    "lxc": {"snapshot": {"vzsnapshot"}, "delsnapshot": {"vzdelsnapshot"},
+            "start": {"vzstart"}, "shutdown": {"vzshutdown"}, "stop": {"vzstop"},
+            "reboot": {"vzreboot"}, "push": {"push_file"}, "fstrim": {"fstrim", "vzfstrim"}},
+    "vm": {"snapshot": {"qmsnapshot"}, "delsnapshot": {"qmdelsnapshot"},
+           "start": {"qmstart"}, "shutdown": {"qmshutdown"}, "stop": {"qmstop"},
+           "reboot": {"qmreboot"}, "suspend": {"qmsuspend"}, "resume": {"qmresume"},
+           "fstrim": {"fstrim", "qmfstrim"}},
+    "guest": {"vzdump": {"vzdump"}},
+}
+types = allowed.get(kind, {}).get(verb)
+if not types:
+    raise SystemExit(1)
+matches=[]
+try:
+    with open(path, encoding="utf-8") as source:
+        for line in source:
+            item=json.loads(line)
+            upid=item["upid"]
+            parts=upid.split(":")
+            if len(parts) != 9 or parts[0] != "UPID":
+                raise ValueError("malformed UPID in task list")
+            upid_node, upid_type, upid_id = parts[1], parts[5], parts[6]
+            if item.get("node") and item["node"] != upid_node:
+                raise ValueError("task list node disagrees with UPID")
+            if item.get("type") != upid_type or str(item.get("id", "")) != upid_id:
+                raise ValueError("task list identity disagrees with UPID")
+            if (upid_node.lower() == owner.lower() and upid_id == target and
+                upid_type in types and item["starttime"] >= start_epoch):
+                matches.append(upid)
+except Exception:
+    raise SystemExit(1)
+if len(matches) != 1:
+    raise SystemExit(1)
+print(matches[0])
+PY
+) ; then
+    PROXMOX_TASK_LIST_ABORT task_recovery_candidate_missing_or_ambiguous
+    return 1
+  fi
+  PROXMOX_TASK_REMOVE_TEMP_FILE "$PROXMOX_TASK_LIST_FILE" || return 1
+  PROXMOX_TASK_LIST_FILE=""
+  PROXMOX_TASK_EXTRACT_UPID "$result" || return 1
+  [[ "${PROXMOX_TASK_EXTRACTED_NODE,,}" == "${owner,,}" ]] || return 1
+  PROXMOX_TASK_RECOVERY_UPID="$result"
 }
 
 PROXMOX_TASK_CONTEXT() {
