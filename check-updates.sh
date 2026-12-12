@@ -2026,36 +2026,68 @@ CHECK_RECONCILE_EXISTING_TASK() {
 }
 
 CHECK_RESTORE_STOPPED_GUEST() {
-  local kind="$1" target="$2" expected_marker="$3" observed state attempt
-  [[ -n "$expected_marker" ]] || return 44
-  observed=$(CHECK_GUEST_LIFECYCLE_PROBE "$kind" "$target") || return 41
-  [[ "${observed##*|}" == "$expected_marker" ]] || return 41
+  local kind="$1" target="$2" expected_marker="$3" observed state attempt probe_rc=0
+  [[ -n "$expected_marker" ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=restore_boot_marker_missing
+    return 44
+  }
+  if observed=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE "$kind" "$target"); then
+    :
+  else
+    probe_rc=$?
+    PROXMOX_TASK_LAST_DIAGNOSTIC="restore_readiness_probe_failed:rc=$probe_rc"
+    return "$probe_rc"
+  fi
+  [[ "${observed##*|}" == "$expected_marker" ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC=restore_boot_identity_changed
+    return 41
+  }
   if [[ "$kind" == lxc ]]; then
-    RUN_PROXMOX_COMMAND pct shutdown "$target" --timeout 60 || return 1
+    RUN_PROXMOX_COMMAND pct shutdown "$target" --timeout 60 || {
+      PROXMOX_TASK_LAST_DIAGNOSTIC=restore_shutdown_task_failed
+      return 1
+    }
     for attempt in {1..12}; do
-      state=$(timeout 10 pct status "$target" 2>/dev/null) || return 1
+      state=$(timeout 10 pct status "$target" 2>/dev/null) || {
+        PROXMOX_TASK_LAST_DIAGNOSTIC=restore_guest_state_query_failed
+        return 1
+      }
       if [[ "$state" == 'status: stopped' ]]; then
         PROXMOX_TASK_GUARD_RECONCILE lxc "$target" \
           "" \
           "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" stopped || return 44
         return 0
       fi
-      [[ "$state" == 'status: running' ]] || return 1
+      [[ "$state" == 'status: running' ]] || {
+        PROXMOX_TASK_LAST_DIAGNOSTIC=restore_guest_state_unexpected
+        return 1
+      }
       sleep 5
     done
+    PROXMOX_TASK_LAST_DIAGNOSTIC=restore_shutdown_timeout
   else
-    RUN_PROXMOX_COMMAND qm shutdown "$target" --timeout 60 || return 1
+    RUN_PROXMOX_COMMAND qm shutdown "$target" --timeout 60 || {
+      PROXMOX_TASK_LAST_DIAGNOSTIC=restore_shutdown_task_failed
+      return 1
+    }
     for attempt in {1..12}; do
-      state=$(timeout 10 qm status "$target" 2>/dev/null) || return 1
+      state=$(timeout 10 qm status "$target" 2>/dev/null) || {
+        PROXMOX_TASK_LAST_DIAGNOSTIC=restore_guest_state_query_failed
+        return 1
+      }
       if [[ "$state" == 'status: stopped' ]]; then
         PROXMOX_TASK_GUARD_RECONCILE vm "$target" \
           "" \
           "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" stopped || return 44
         return 0
       fi
-      [[ "$state" == 'status: running' ]] || return 1
+      [[ "$state" == 'status: running' ]] || {
+        PROXMOX_TASK_LAST_DIAGNOSTIC=restore_guest_state_unexpected
+        return 1
+      }
       sleep 5
     done
+    PROXMOX_TASK_LAST_DIAGNOSTIC=restore_shutdown_timeout
   fi
   return 1
 }
@@ -2128,7 +2160,7 @@ CHECK_SINGLE_CONTAINER () {
     if [[ "$lifecycle_failure" == 0 && "$restore_stopped" == true ]] &&
       ! CHECK_RESTORE_STOPPED_GUEST lxc "$target" "$lifecycle_marker"; then
       lifecycle_failure=1
-      lifecycle_message="LXC $target changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted"
+      lifecycle_message="LXC $target changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted (${PROXMOX_TASK_LAST_DIAGNOSTIC:-restore_unverified})"
     fi
     if [[ "$lifecycle_failure" -ne 0 ]]; then
       STATUS_MODEL_GUEST_NAME="$target"
@@ -2407,7 +2439,7 @@ CHECK_VM_LIFECYCLE () {
       if [[ "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == stopped && -n "$lifecycle_marker" ]] &&
         ! CHECK_RESTORE_STOPPED_GUEST vm "$VM" "$lifecycle_marker"; then
         lifecycle_failure=1
-        lifecycle_message="VM $VM could not be safely restored to its previously stopped state"
+        lifecycle_message="VM $VM could not be safely restored to its previously stopped state (${PROXMOX_TASK_LAST_DIAGNOSTIC:-restore_unverified})"
       fi
     else
       STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked RUNNING_DISABLED "VM $VM is running; configured check does not check running VMs" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"

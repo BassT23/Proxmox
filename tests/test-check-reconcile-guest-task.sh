@@ -37,9 +37,10 @@ STATUS_MODEL_GUEST_NAME=fixture CHECK_FAILURE=0
 INITIAL_INVENTORY=false STOPPED=true STOPPED_VM=true RUNNING=true RUNNING_VM=true
 PAUSED_VM=false VM_START_DELAY=0 SSH_START_DELAY_TIME=0
 CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown CHECK_RECOVERED_TASK_BOOT_MARKER=
+CHECK_PROBE_ATTEMPTS=0 CHECK_AFTER_CHECK=false
 printf '%s\n' "$SCENARIO" > "$EVENTS"
 PCT_STATE=stopped QM_STATE=running
-if [[ "$SCENARIO" == lxc-stopped-after-backup ]]; then
+if [[ "$SCENARIO" == lxc-stopped-after-backup* || "$SCENARIO" == lxc-unsafe-restore ]]; then
   PCT_STATE=stopped
   guard_target=984 guard_kind=lxc original=running
 else
@@ -110,7 +111,25 @@ PY
   return 0
 }
 CHECK_GUEST_LIFECYCLE_PROBE() {
-  local kind=$1 target=$2 state
+  local kind=$1 target=$2 state probe_attempts
+  probe_attempts=$(grep -c '^probe ' "$EVENTS" 2>/dev/null || true)
+  probe_attempts=$((probe_attempts + 1))
+  if [[ "$CHECK_AFTER_CHECK" == true ]]; then
+    case "$SCENARIO" in
+      lxc-stopped-after-backup-transient|vm-transient-restore)
+        if [[ "$probe_attempts" -eq 2 ]]; then
+          printf 'probe %s retryable\n' "$probe_attempts" >> "$EVENTS"
+          return 44
+        fi
+        ;;
+      lxc-unsafe-restore|vm-unsafe-restore)
+        printf 'probe %s unsafe\n' "$probe_attempts" >> "$EVENTS"
+        printf 'UU_GUEST_UNSAFE|systemd|shutdown.target-active\n'
+        return 41
+        ;;
+    esac
+  fi
+  printf 'probe %s ready\n' "$probe_attempts" >> "$EVENTS"
   if [[ "$kind" == lxc ]]; then state=$PCT_STATE; else state=$QM_STATE; fi
   [[ "$state" == running ]] || return 41
   if [[ "${CHECK_SKIP_TASK_GUARD_RECONCILE:-false}" != true ]]; then
@@ -118,8 +137,8 @@ CHECK_GUEST_LIFECYCLE_PROBE() {
   fi
   printf 'UU_GUEST_READY|systemd|fixture-boot-marker\n'
 }
-CHECK_CONTAINER() { printf 'check-lxc %s\n' "$1" >> "$EVENTS"; return 0; }
-CHECK_VM() { printf 'check-vm %s\n' "$1" >> "$EVENTS"; return 0; }
+CHECK_CONTAINER() { printf 'check-lxc %s\n' "$1" >> "$EVENTS"; CHECK_AFTER_CHECK=true; return 0; }
+CHECK_VM() { printf 'check-vm %s\n' "$1" >> "$EVENTS"; CHECK_AFTER_CHECK=true; return 0; }
 WAIT_FOR_QGA() { return 0; }
 VM_IS_WINDOWS() { return 1; }
 PROXMOX_TASK_LAST_DIAGNOSTIC=none
@@ -127,8 +146,10 @@ PROXMOX_TASK_LAST_DIAGNOSTIC=none
 # shellcheck source=/dev/null
 source "$FUNCTION_FILE"
 case "$SCENARIO" in
-  lxc-stopped-after-backup) CHECK_SINGLE_CONTAINER 984 ;;
-  vm-original-stopped) CHECK_VM_LIFECYCLE 983 ;;
+  lxc-stopped-after-backup|lxc-stopped-after-backup-transient) CHECK_SINGLE_CONTAINER 984 ;;
+  lxc-unsafe-restore) CHECK_SINGLE_CONTAINER 984 || : ;;
+  vm-original-stopped|vm-transient-restore) CHECK_VM_LIFECYCLE 983 ;;
+  vm-unsafe-restore) CHECK_VM_LIFECYCLE 983 || : ;;
 esac
 HARNESS
 chmod 750 "$WORK_DIR/harness.sh"
@@ -143,6 +164,39 @@ start_line=$(grep -n -F 'pct start 984' "$EVENTS_FILE" | cut -d: -f1)
 check_line=$(grep -n -F 'check-lxc 984' "$EVENTS_FILE" | cut -d: -f1)
 shutdown_line=$(grep -n -F 'pct shutdown 984' "$EVENTS_FILE" | cut -d: -f1)
 (( start_line < check_line && check_line < shutdown_line ))
+
+EVENTS_FILE="$WORK_DIR/lxc-transient.events"
+EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" lxc-stopped-after-backup-transient "$EVENTS_FILE" "$FUNCTIONS"
+grep -Fqx 'probe 2 retryable' "$EVENTS_FILE" || { cat "$EVENTS_FILE" >&2; exit 1; }
+grep -Fqx 'probe 3 ready' "$EVENTS_FILE"
+grep -Fqx 'pct shutdown 984' "$EVENTS_FILE"
+start_line=$(grep -n -F 'pct start 984' "$EVENTS_FILE" | cut -d: -f1)
+retry_line=$(grep -n -F 'probe 2 retryable' "$EVENTS_FILE" | cut -d: -f1)
+ready_line=$(grep -n -F 'probe 3 ready' "$EVENTS_FILE" | cut -d: -f1)
+shutdown_line=$(grep -n -F 'pct shutdown 984' "$EVENTS_FILE" | cut -d: -f1)
+(( start_line < retry_line && retry_line < ready_line && ready_line < shutdown_line ))
+
+EVENTS_FILE="$WORK_DIR/lxc-unsafe.events"
+EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" lxc-unsafe-restore "$EVENTS_FILE" "$FUNCTIONS"
+grep -Fqx 'probe 2 unsafe' "$EVENTS_FILE"
+! grep -Fq 'pct shutdown 984' "$EVENTS_FILE"
+grep -Fq 'restore_readiness_probe_failed:rc=41' "$EVENTS_FILE"
+
+EVENTS_FILE="$WORK_DIR/vm-transient.events"
+EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-transient-restore "$EVENTS_FILE" "$FUNCTIONS"
+grep -Fqx 'probe 2 retryable' "$EVENTS_FILE"
+grep -Fqx 'probe 3 ready' "$EVENTS_FILE"
+grep -Fqx 'qm shutdown 983' "$EVENTS_FILE"
+retry_line=$(grep -n -F 'probe 2 retryable' "$EVENTS_FILE" | cut -d: -f1)
+ready_line=$(grep -n -F 'probe 3 ready' "$EVENTS_FILE" | cut -d: -f1)
+shutdown_line=$(grep -n -F 'qm shutdown 983' "$EVENTS_FILE" | cut -d: -f1)
+(( retry_line < ready_line && ready_line < shutdown_line ))
+
+EVENTS_FILE="$WORK_DIR/vm-unsafe.events"
+EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-unsafe-restore "$EVENTS_FILE" "$FUNCTIONS"
+grep -Fqx 'probe 2 unsafe' "$EVENTS_FILE"
+! grep -Fq 'qm shutdown 983' "$EVENTS_FILE"
+grep -Fq 'restore_readiness_probe_failed:rc=41' "$EVENTS_FILE"
 
 EVENTS_FILE="$WORK_DIR/vm.events"
 EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-original-stopped "$EVENTS_FILE" "$FUNCTIONS"

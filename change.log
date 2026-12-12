@@ -21,6 +21,9 @@ Fixed:
   operation; a completed backup with the guest confirmed stopped preserves
   that state rather than treating vzdump's pre-backup state as the update's
   original lifecycle state.
+- Check recovery now reuses bounded guest-readiness retries immediately before
+  restoring a guest to stopped; shutdown and marker mismatches remain fail-safe
+  and their specific verification failure is recorded.
 - Stop-mode backups are now recognized as an authorized guest restart when
   the update job started an initially stopped LXC or VM. The changed boot
   identity is still accepted only after the guest is operational and the
