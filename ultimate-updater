@@ -1735,11 +1735,20 @@ print_global_check_summary() {
     return 1
   fi
   if [[ -r "$run_meta_file" ]]; then
-    python3 - "$run_meta_file" "$check_result" "$external_result" <<'PY'
+    python3 - "$STATUS_FILE" "$run_meta_file" "$check_result" "$external_result" <<'PY'
 import json
 import sys
 
-meta_file, check_result, external_result = sys.argv[1:]
+status_file, meta_file, check_result, external_result = sys.argv[1:]
+targets = []
+try:
+    with open(status_file, encoding="utf-8") as source:
+        payload = json.load(source)
+    targets = payload.get("targets", []) if isinstance(payload, dict) else []
+    if not isinstance(targets, list):
+        targets = []
+except (OSError, ValueError, TypeError):
+    targets = []
 try:
     with open(meta_file, encoding="utf-8") as source:
         meta = json.load(source)
@@ -1748,13 +1757,34 @@ try:
 except (OSError, ValueError, TypeError):
     checked = 0
     available = None
-if int(check_result) == 0 and int(external_result) == 0:
+check_result, external_result = int(check_result), int(external_result)
+if check_result == 0 and external_result == 0:
     if isinstance(available, int) and not isinstance(available, bool):
         print(f"CHECK all systems completed: {checked} targets checked, {available} updates available")
     else:
         print(f"CHECK all systems completed: {checked} targets checked")
+elif check_result == 10 or external_result == 10:
+    print("CHECK all systems completed with warnings")
 else:
     print("CHECK all systems failed")
+attention = 0
+for target in targets:
+    if not isinstance(target, dict) or target.get("check_status") not in {"error", "offline"}:
+        continue
+    attention += 1
+    identifier = str(target.get("id") or "unknown").removeprefix("host:")
+    name = str(target.get("name") or "")
+    label = identifier if not name or name in (identifier, f"host:{identifier}") else f"{identifier} · {name}"
+    error = target.get("error") if isinstance(target.get("error"), dict) else {}
+    code = str(error.get("code") or ("NETWORK_UNAVAILABLE" if target.get("check_status") == "offline" else "CHECK_FAILED"))
+    message = " ".join(str(error.get("message") or "").split())
+    suffix = f": {code} - {message}" if message else f": {code}"
+    outcome = "offline" if target.get("check_status") == "offline" else "failed"
+    print(f"CHECK {label} {outcome}{suffix}")
+if attention and (check_result == 10 or external_result == 10):
+    noun = "target" if attention == 1 else "targets"
+    verb = "requires" if attention == 1 else "require"
+    print(f"{attention} {noun} {verb} attention")
 PY
     rm -f -- "$run_meta_file"
     return 0
@@ -1777,18 +1807,22 @@ except (OSError, ValueError):
     raise SystemExit
 
 if check_result != 0 or external_result != 0:
-    attention = sum(
-        1 for target in payload.get("targets", [])
-        if isinstance(target, dict) and target.get("check_status") in {"error", "offline"}
-    )
     if check_result == 10 or external_result == 10:
-        suffix = "target" if attention == 1 else "targets"
         print("CHECK all systems completed with warnings")
-        if attention:
-            verb = "requires" if attention == 1 else "require"
-            print(f"{attention} {suffix} {verb} attention")
     else:
         print("CHECK all systems failed")
+    for target in payload.get("targets", []):
+        if not isinstance(target, dict) or target.get("check_status") not in {"error", "offline"}:
+            continue
+        identifier = str(target.get("id") or "unknown").removeprefix("host:")
+        name = str(target.get("name") or "")
+        label = identifier if not name or name in (identifier, f"host:{identifier}") else f"{identifier} · {name}"
+        error = target.get("error") if isinstance(target.get("error"), dict) else {}
+        code = str(error.get("code") or ("NETWORK_UNAVAILABLE" if target.get("check_status") == "offline" else "CHECK_FAILED"))
+        message = " ".join(str(error.get("message") or "").split())
+        suffix = f": {code} - {message}" if message else f": {code}"
+        outcome = "offline" if target.get("check_status") == "offline" else "failed"
+        print(f"CHECK {label} {outcome}{suffix}")
     raise SystemExit
 available = 0
 known = True

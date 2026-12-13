@@ -1965,6 +1965,10 @@ pending = result.get("pending_before")
 valid_pending = isinstance(pending, int) and not isinstance(pending, bool)
 if status == "unsupported":
     print("unsupported")
+elif status == "skipped" and valid_pending and pending == 0 and \
+        (not isinstance(result.get("skip_reason"), dict) or
+         result["skip_reason"].get("code") in (None, "", "NO_UPDATES_AVAILABLE")):
+    print("up_to_date")
 elif status == "skipped" and isinstance(result.get("skip_reason"), dict) and \
         isinstance(result["skip_reason"].get("code"), str) and \
         result["skip_reason"].get("code"):
@@ -2033,6 +2037,10 @@ for record in payload["targets"]:
     valid_pending = isinstance(pending, int) and not isinstance(pending, bool)
     if status == "unsupported":
         results.append("unsupported")
+    elif status == "skipped" and valid_pending and pending == 0 and \
+            (not isinstance(result.get("skip_reason"), dict) or
+             result["skip_reason"].get("code") in (None, "", "NO_UPDATES_AVAILABLE")):
+        results.append("up_to_date")
     elif status == "skipped" and isinstance(result.get("skip_reason"), dict) and \
             isinstance(result["skip_reason"].get("code"), str) and \
             result["skip_reason"].get("code"):
@@ -2056,6 +2064,8 @@ elif "positive_confirmed" in results:
     print("positive_confirmed")
 elif "positive_unconfirmed" in results:
     print("positive_unconfirmed")
+elif all(result == "up_to_date" for result in results):
+    print("up_to_date")
 else:
     print("noop")
 PY
@@ -2324,6 +2334,12 @@ run_job() {
         printf 'Update job skipped; no package mutation was required.\n' >&2
         send_update_notification "$STATUS_MODEL_FILE" "$started"
         ;;
+      up_to_date)
+        terminal_state="completed"
+        post_check_message="up to date; no package mutation was required"
+        printf '✅ Up to date; no package mutation was required.\n'
+        send_update_notification "$STATUS_MODEL_FILE" "$started"
+        ;;
       unsupported)
         terminal_state="skipped"
         post_check_message="update skipped; target is unsupported"
@@ -2496,6 +2512,13 @@ run_global_job() {
         terminal_state="skipped"
         post_check_message="update skipped; no package mutation was required"
         printf 'Update job skipped; no package mutation was required.\n' >&2
+        trace_external_event before_update_notification
+        send_update_notification "$STATUS_MODEL_FILE" "$started"
+        ;;
+      up_to_date)
+        terminal_state="completed"
+        post_check_message="up to date; no package mutation was required"
+        printf '✅ Up to date; no package mutation was required.\n'
         trace_external_event before_update_notification
         send_update_notification "$STATUS_MODEL_FILE" "$started"
         ;;

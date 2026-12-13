@@ -4592,8 +4592,11 @@ def update_line(target):
     if skipped is not None:
         return "💤", skipped
     if status == "skipped":
-        if result.get("pending_before") == 0:
-            return "💤", "No updates available"
+        skip_reason = result.get("skip_reason")
+        skip_code = str(skip_reason.get("code") or "") if isinstance(skip_reason, dict) else ""
+        if result.get("pending_before") == 0 and skip_code in ("", "NO_UPDATES_AVAILABLE") and \
+                update_result_has_evidence(target, result):
+            return "✅", "Up to date"
         return "💤", "Update skipped"
     if status != "success":
         return "⚠️", "Result unavailable"
@@ -4643,7 +4646,8 @@ if run_type == "update":
         elif result_status == "unknown":
             guest_unavailable.append(target)
         elif result_status == "skipped":
-            guest_skipped.append(target)
+            icon, message = update_line(target)
+            (guest_success if icon == "✅" and message == "Up to date" else guest_skipped).append(target)
         elif result_status == "unsupported":
             guest_skipped.append(target)
         elif result_status == "failed":

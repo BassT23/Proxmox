@@ -5741,6 +5741,9 @@ UPDATE_MAIL_BODY() {
     if [[ "${UPDATE_WARNING_REAL:-false}" == true ]]; then
       printf '⚠️ Update completed with warnings\n'
       printf 'One or more selected targets completed with warnings; see the run log for details.\n'
+    elif [[ "${SINGLE_UPDATE:-false}" == true && "${UPDATE_RESULT_RECORDED:-false}" == true &&
+      "${UPDATE_PENDING_BEFORE[${UPDATE_RESULT_TARGET:-}]-}" == 0 ]]; then
+      printf '✅ Up to date; no package mutation was required.\n'
     else
       printf '⏭️ Update skipped; no package mutation was required.\n'
     fi
@@ -5845,6 +5848,9 @@ EXIT () {
     if [[ "${UPDATE_WARNING_REAL:-false}" == true && "$RICM" != true ]]; then
       echo -e "${OR:-}⚠ Finished with warnings; no confirmed package mutation was recorded.${CL:-}\n"
       CLEAN_LOGFILE
+    elif [[ "${SINGLE_UPDATE:-false}" == true && "${UPDATE_RESULT_RECORDED:-false}" == true &&
+      "${UPDATE_PENDING_BEFORE[${UPDATE_RESULT_TARGET:-}]-}" == 0 && "$RICM" != true ]]; then
+      echo -e "${GN:-}✅ Up to date; no package mutation was required.${CL:-}\n"
     elif [[ "$RICM" != true ]]; then
       echo -e "${OR:-}⏭ Update skipped; no package mutation was required.${CL:-}\n"
     fi

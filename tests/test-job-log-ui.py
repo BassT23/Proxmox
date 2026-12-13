@@ -38,5 +38,6 @@ assert ".job > button[data-job], .job .job-download, .job .log-latest" in source
 assert ".job .log-actions { grid-column:5" in source
 assert ".job .log { grid-column:1 / -1" in source
 assert ".job > button[data-job] { grid-column:2; grid-row:3; width:auto }" in source
+assert "job?.type==='update'&&job.state==='completed'&&job.exit_code===10?'Up to date'" in source
 
 print("job log UI/download tests: PASS")

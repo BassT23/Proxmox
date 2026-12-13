@@ -75,8 +75,8 @@ HARNESS
 chmod 750 "$WORK_DIR/capability-harness.sh"
 (cd "$WORK_DIR" && bash capability-harness.sh)
 
-# A neutral update result must remain a skipped job.  It is not a completed
-# update and it is not a post-capture warning: no package mutation occurred.
+# A proven zero-update result is shown as up to date, while retaining the
+# established application exit code 10 and avoiding post-capture warnings.
 mkdir -p "$WORK_DIR/jobs"
 cat > "$WORK_DIR/update-skipped.sh" <<'UPDATE'
 #!/usr/bin/env bash
@@ -103,17 +103,18 @@ type=update
 message=
 source=
 STATE
-if UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_LOCAL_FILES="$WORK_DIR" \
+if update_output=$(UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_LOCAL_FILES="$WORK_DIR" \
     UU_STATUS_MODEL_FILE="$WORK_DIR/status-skipped.json" \
     "$ROOT_DIR/job-runner.sh" run ultimate-updater-update-115-skipped 115 \
-    "$WORK_DIR/update-skipped.sh" >/dev/null 2>&1; then
+    "$WORK_DIR/update-skipped.sh" 2>&1); then
   skipped_rc=0
 else
   skipped_rc=$?
 fi
 [[ "$skipped_rc" -eq 10 ]]
-grep -Fxq 'state=skipped' "$WORK_DIR/jobs/ultimate-updater-update-115-skipped.state"
+grep -Fxq 'state=completed' "$WORK_DIR/jobs/ultimate-updater-update-115-skipped.state"
 grep -Fxq 'exit_code=10' "$WORK_DIR/jobs/ultimate-updater-update-115-skipped.state"
+grep -Fq 'Up to date; no package mutation was required' <<<"$update_output"
 if grep -Fxq 'state=completed_with_warnings' "$WORK_DIR/jobs/ultimate-updater-update-115-skipped.state"; then
   echo 'neutral update result was exposed as completed_with_warnings' >&2
   exit 1
@@ -193,6 +194,13 @@ warning_mail=$(LOG_FILE="$WORK_DIR/update.log" ERROR_LOG_FILE="$WORK_DIR/errors.
   ID=fixture-vm NAME=fixture VM=fixture-vm bash -c 'source "$1"; UPDATE_MAIL_BODY' _ "$WORK_DIR/update-mail-body.sh")
 grep -Fq 'Update completed with warnings' <<< "$warning_mail"
 grep -Fq 'One or more selected targets completed with warnings; see the run log for details.' <<< "$warning_mail"
+up_to_date_mail=$(LOG_FILE="$WORK_DIR/update.log" ERROR_LOG_FILE="$WORK_DIR/errors.log" \
+  SINGLE_UPDATE=true UPDATE_RESULT_RECORDED=true UPDATE_RESULT_TARGET=fixture-vm \
+  EXIT_CODE=10 UPDATE_WARNING_REAL=false HOSTNAME=fixture ID=fixture-vm \
+  NAME=fixture VM=fixture-vm bash -c \
+  'declare -A UPDATE_PENDING_BEFORE=([fixture-vm]=0); source "$1"; UPDATE_MAIL_BODY' \
+  _ "$WORK_DIR/update-mail-body.sh")
+grep -Fq '✅ Up to date; no package mutation was required.' <<< "$up_to_date_mail"
 
 # Exercise the real VM inventory/update selection function with a VM that has
 # neither QGA nor an enabled Internal SSH profile. No lifecycle command may
@@ -200,7 +208,7 @@ grep -Fq 'One or more selected targets completed with warnings; see the run log 
 # "no update lifecycle was started" failure.
 awk '/^RECORD_INTENTIONAL_SKIP\(\) \{/{copy=1} copy{print} copy && /^}/{exit}' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/intentional-skip.sh"
-awk '/^VM_UPDATE_START \(\) \{/{copy=1} copy{print} copy && /^# Detect the Proxmox guest OS/{exit}' \
+awk '/^VM_UPDATE_START \(\) \{/{copy=1} /^UPDATE_VM \(\) \{/{if(copy) exit} copy{print}' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/vm-update-start.sh"
 cat > "$WORK_DIR/vm-skip-harness.sh" <<'HARNESS'
 #!/usr/bin/env bash
@@ -245,7 +253,7 @@ assert result["exit_code"] == 10
 assert result["skip_reason"]["code"] == "NO_SUPPORTED_TRANSPORT"
 PY
 
-# The global update aggregate uses the same neutral terminal state.
+# The global update aggregate uses the same display state and exit code.
 cat > "$WORK_DIR/jobs/ultimate-updater-update-all-systems-skipped.state" <<'STATE'
 schema_version=1
 unit=ultimate-updater-update-all-systems-skipped
@@ -258,17 +266,18 @@ type=update
 message=
 source=
 STATE
-if UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_LOCAL_FILES="$WORK_DIR" \
+if global_output=$(UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_LOCAL_FILES="$WORK_DIR" \
     UU_STATUS_MODEL_FILE="$WORK_DIR/status-skipped.json" \
     "$ROOT_DIR/job-runner.sh" run-global ultimate-updater-update-all-systems-skipped \
-    "$WORK_DIR/update-skipped.sh" >/dev/null 2>&1; then
+    "$WORK_DIR/update-skipped.sh" 2>&1); then
   global_skipped_rc=0
 else
   global_skipped_rc=$?
 fi
 [[ "$global_skipped_rc" -eq 10 ]]
-grep -Fxq 'state=skipped' "$WORK_DIR/jobs/ultimate-updater-update-all-systems-skipped.state"
+grep -Fxq 'state=completed' "$WORK_DIR/jobs/ultimate-updater-update-all-systems-skipped.state"
 grep -Fxq 'exit_code=10' "$WORK_DIR/jobs/ultimate-updater-update-all-systems-skipped.state"
+grep -Fq 'Up to date; no package mutation was required' <<<"$global_output"
 
 # An explicit unsupported target is also a neutral job result, even when the
 # child updater returns its target-level code instead of normalizing it first.

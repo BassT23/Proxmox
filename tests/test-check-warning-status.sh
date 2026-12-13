@@ -70,6 +70,35 @@ for context in direct scheduler; do
   grep -Fq 'CHECK all systems completed with warnings' <<<"$output"
 done
 
+# The summary path used after a run-meta check must preserve target-specific
+# QGA/connectivity failures instead of showing only an aggregate warning.
+mkdir -p "$WORK_DIR/temp"
+cat > "$WORK_DIR/status-summary.json" <<'JSON'
+{"schema_version":1,"targets":[
+  {"id":"980","type":"vm","node":"node2","name":"qga-vm","check_status":"error","error":{"code":"QGA_TRANSPORT","message":"Guest agent timed out"}},
+  {"id":"host:node3","type":"host","node":"node3","check_status":"offline","error":{"code":"SSH_UNREACHABLE","message":"Connection timed out"}}
+]}
+JSON
+printf '%s\n' '{"checked":2,"available":null}' > "$WORK_DIR/temp/check.run-meta"
+awk '/^check_run_sidecar\(\) \{/{copy=1} copy{print} copy && /^}/{exit}' \
+  "$ROOT_DIR/ultimate-updater" > "$WORK_DIR/summary-functions.sh"
+awk '/^print_global_check_summary\(\) \{/{copy=1} copy{print} copy && /^}/{exit}' \
+  "$ROOT_DIR/ultimate-updater" >> "$WORK_DIR/summary-functions.sh"
+summary_output=$(STATUS_FILE="$WORK_DIR/status-summary.json" \
+  UU_TEMP_STATE_DIR="$WORK_DIR/temp" bash -c \
+  'source "$1"; print_global_check_summary 10 0' _ "$WORK_DIR/summary-functions.sh")
+grep -Fxq 'CHECK all systems completed with warnings' <<<"$summary_output"
+grep -Fxq 'CHECK 980 · qga-vm failed: QGA_TRANSPORT - Guest agent timed out' <<<"$summary_output"
+grep -Fxq 'CHECK node3 offline: SSH_UNREACHABLE - Connection timed out' <<<"$summary_output"
+[[ $(grep -Fc 'QGA_TRANSPORT' <<<"$summary_output") -eq 1 ]]
+failed_summary=$(STATUS_FILE="$WORK_DIR/status-summary.json" \
+  UU_TEMP_STATE_DIR="$WORK_DIR/temp" bash -c \
+  'source "$1"; print_global_check_summary 1 0' _ "$WORK_DIR/summary-functions.sh")
+grep -Fxq 'CHECK all systems failed' <<<"$failed_summary"
+grep -Fxq 'CHECK 980 · qga-vm failed: QGA_TRANSPORT - Guest agent timed out' <<<"$failed_summary"
+grep -Fxq 'CHECK node3 offline: SSH_UNREACHABLE - Connection timed out' <<<"$failed_summary"
+[[ $(grep -Fc 'QGA_TRANSPORT' <<<"$failed_summary") -eq 1 ]]
+
 hard_unit=ultimate-updater-check-all-systems-hard
 write_running "$hard_unit" all-systems
 if UU_JOB_STATE_DIR="$WORK_DIR/jobs" bash "$ROOT_DIR/job-runner.sh" run-check \

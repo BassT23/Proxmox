@@ -62,6 +62,7 @@ shell_tests=(
   tests/test-cli-color-mode.sh
   tests/test-scheduled-success-heartbeat.sh
   tests/test-check-only-finalization.sh
+  tests/test-check-warning-status.sh
   tests/test-guest-lifecycle-probe.sh
   tests/test-guest-startup-readiness.sh
   tests/test-check-reconcile-guest-task.sh
@@ -85,6 +86,7 @@ shell_tests=(
   tests/test-proxmox-task-sync.sh
   tests/test-webui-reboot-lifecycle.sh
   tests/test-proxmox-output-debug.sh
+  tests/test-vm-shared-os-detection.sh
   tests/test-job-runner-log-filter.sh
   tests/test-windows-update-policy.sh
   tests/test-job-list-cache.sh

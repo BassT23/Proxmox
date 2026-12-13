@@ -206,12 +206,13 @@ assert_before() {
 
 # Unsupported snapshots are informational and never fail solely because of
 # Continue after errors. No implicit backup is started when none is configured.
-reset_case; BACKUP_LXC_MP=false; run CONTAINER_BACKUP 0; no_backup
+reset_case; BACKUP_LXC_MP=false; SNAPSHOT_MESSAGE=$'<root@pam> starting task UPID:node1:00000001:00000002:00000003:vzsnapshot:230:root@pam:\nsnapshot feature is not available'; run CONTAINER_BACKUP 0; no_backup
 [[ "$UPDATE_WARNING" == false && "$UPDATE_WARNING_REAL" == false ]]
 grep -Fq 'Snapshots are not supported for LXC 230' "$OUTPUT"
 grep -Fq 'Backups are disabled; continuing without snapshot' "$OUTPUT"
 assert_before 'Snapshots are not supported for LXC 230' 'Backups are disabled; continuing without snapshot'
 ! grep -Eq 'SNAPSHOT_UNSUPPORTED|OPTIONAL_PROTECTION_FAILED' "$OUTPUT"
+! grep -Fq 'UPID:' "$OUTPUT"
 FINALIZE_JOB_RUNTIME
 grep -Fq 'SNAPSHOT_UNSUPPORTED target=lxc:230' "$LOG_FILE"
 reset_case; EXIT_ON_ERROR=false; run VM_BACKUP 0; no_backup; [[ "$UPDATE_WARNING" == false ]]
@@ -323,6 +324,7 @@ for backup_kind in lxc vm; do
       run VM_BACKUP 0
     fi
     backup_count 1
+    [[ $(grep -Fc 'Creating backup for' "$OUTPUT") -eq 1 ]]
     grep -Fq -- "--mode $backup_mode" "$CALL_LOG"
   done
 done

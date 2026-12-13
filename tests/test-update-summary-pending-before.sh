@@ -9,7 +9,8 @@ cat > "$WORK_DIR/status.json" <<'JSON'
 {"targets":[
   {"id":"guest:5","type":"lxc","node":"node1","name":"updated","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","pending_before":5}},
   {"id":"guest:1","type":"vm","node":"node1","name":"updated-one","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","pending_before":1}},
-  {"id":"guest:0","type":"lxc","node":"node1","name":"current","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","pending_before":0}},
+  {"id":"guest:0","type":"lxc","node":"node1","name":"current","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"skipped","pending_before":0,"skip_reason":{"code":"NO_UPDATES_AVAILABLE","message":"No package updates were available."}}},
+  {"id":"guest:intentionally-skipped","type":"lxc","node":"node1","name":"intentionally-skipped","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"skipped","pending_before":null,"skip_reason":{"code":"UPDATE_SKIPPED","message":"Excluded by policy."}}},
   {"id":"guest:unknown","type":"lxc","node":"node1","name":"unknown-before","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success"}},
   {"id":"guest:failed","type":"lxc","node":"node1","name":"failed","check_status":"error","reachable":true,"updates":{"available":0},"last_update":{"status":"failed","exit_code":42,"pending_before":2}},
   {"id":"guest:reboot","type":"lxc","node":"node1","name":"reboot","check_status":"ok","reachable":true,"updates":{"available":0},"reboot_required":true,"last_update":{"status":"success","pending_before":1}},
@@ -23,6 +24,8 @@ LOCAL_FILES="$WORK_DIR" bash -c 'source "$1"; STATUS_MODEL_RENDER_NOTIFICATION "
 grep -Fq 'Successfully updated' "$WORK_DIR/rendered.txt"
 [[ $(grep -Fc '   Successfully updated' "$WORK_DIR/rendered.txt") -eq 3 ]]
 grep -Fq '   Up to date' "$WORK_DIR/rendered.txt"
+grep -Fq '✅ 🐧 0 · current' "$WORK_DIR/rendered.txt"
+grep -A1 -F 'intentionally-skipped' "$WORK_DIR/rendered.txt" | grep -Fq 'Update skipped'
 grep -Fq '   Update failed' "$WORK_DIR/rendered.txt"
 grep -Fq 'Updated – reboot required' "$WORK_DIR/rendered.txt"
 grep -Fq 'ext01' "$WORK_DIR/rendered.txt"

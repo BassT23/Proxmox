@@ -5,6 +5,18 @@ Changelog:
 
 - Add phase-scoped diagnostics for remote guest checks, preserve status JSON separately from worker errors, correctly source the staged status-model finalizer, and bound the QGA OS-information probe so an unresponsive agent cannot hold a remote check until the outer timeout.
 
+Fixed:
+- Check and update paths now share one Proxmox VM OS-type detector, keeping
+  Windows guests on the correct transport-specific check path.
+- Successfully processed update targets with a verified zero-update baseline
+  are shown as green “Up to date”; policy and transport skips remain distinct,
+  and the established exit code 10 is preserved.
+- Full-check summaries now identify individual failed or offline targets,
+  including QGA and connectivity failures, and report partial results as
+  completed with warnings.
+- The reboot action explains that another check is required to refresh the
+  reboot status after the guest restarts.
+
 Added:
 - Guest backups are authorized only by `BACKUP=true`; the retired implicit
   LXC mount-point fallback is ignored and removed during configuration merge.

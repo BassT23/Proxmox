@@ -18,6 +18,7 @@ assert "rebootTargetSupported(t)" in server
 assert "t.reboot_required===true" in server
 assert "Reboot now" in server
 assert 'class="reboot-detail-action"' in server
+assert "A new check is required after reboot to refresh the reboot status." in server
 assert "${rebootAction?`<div class=\"reboot-detail-action\">" in server
 assert ".details-heading" in server and "padding:6px 2px 10px" in server
 assert ".reboot-detail-action .danger" in server

@@ -74,7 +74,7 @@ assert 'id="internal-ssh-view"' not in overview
 assert 'id="targets"' in overview
 assert 'id="jobs"' in overview
 assert 'No active or recent jobs.' in page
-assert "jobStateLabel(j.state)" in page
+assert "jobStateLabel(j)" in page
 assert "Status unresolved" in page
 assert "Remote state unavailable" in page
 assert 'Starting another update is blocked until the existing job state has been resolved.' in page

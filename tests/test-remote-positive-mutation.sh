@@ -143,9 +143,10 @@ assert record["last_update"]["pending_before"] == 6
 assert record["package_data_invalidated"] is True
 PY
 
-# Explicit current no-op and unsupported results retain their neutral job
-# semantics.
-run_case noop noop 10 skipped 10
+# A current zero-update result is labeled up to date while preserving exit 10;
+# unsupported targets remain explicitly skipped.
+run_case noop noop 10 completed 10
+grep -Fq 'Up to date; no package mutation was required' "$WORK_DIR/noop.output"
 run_case unsupported unsupported 10 skipped 10
 
 # An exit-10 worker without a current terminal result is a failed handoff, not
