@@ -3,6 +3,17 @@ Changelog:
 
 **Unreleased**
 
+Documentation:
+- Reconciled the 5.2 README, release and upgrade notes, API, cluster, package,
+  backup, lifecycle, Web UI, and troubleshooting guidance with Beta 5 behavior.
+- Documented the `BACKUP_LXC_MP` retirement, optional Web UI service, scoped
+  API permissions, task recovery boundaries, and check-after-reboot requirement.
+- Marked lab inventory and reachability as dated historical observations,
+  translated the remaining image label, and clarified the English bug-report
+  template.
+
+**v5.2-beta.5** (13.12.2026)
+
 Added:
 - `WEB_UI_ENABLED=false` lets installations omit the Web UI service; the default
   remains enabled. `VM_DIST_UPGRADE=false` is an opt-in for Debian/Ubuntu VM

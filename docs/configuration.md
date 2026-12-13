@@ -120,12 +120,29 @@ only the guest's scripts instead of the built-in package-manager update.
 trimming on supported ext4 nodes. Exit tracking can run configured commands
 from `/etc/ultimate-updater/exit` after success or failure.
 
+`EXTRA_GLOBAL` is the master switch for the optional service-specific update
+integrations. `DOCKER_COMPOSE` enables the Docker Compose updater, and
+`COMPOSE_PATH` selects its search root (default `/home`). It recognizes
+`compose.yaml`, `compose.yml`, `docker-compose.yaml`, and
+`docker-compose.yml`; each containing directory is processed once, including
+paths with spaces. A working Compose v2 plugin is preferred. A validated
+Compose v1 executable is used only when v2 is unavailable or fails its
+capability check; a deployment failure does not trigger a second v1 attempt.
+For each project the updater checks command results and stops at the failed
+step. Cleaning runs only after all discovered project deployments succeed; a
+deployment failure skips cleaning to retain possible recovery resources.
+Compose is not installed, repaired, or migrated automatically. Review the
+project list and Docker cleanup behavior before enabling this mutating option.
+
 ## Web UI settings
 
 The Web UI port and HTTPS settings live in the root-owned
 `/etc/ultimate-updater/web-ui.conf`. The default port is `8765`. Use the
 provided CLI setter to change it, then restart
-`ultimate-updater-web.service`. `WEB_UI_ENABLED=false` in the same file keeps
-the installer from enabling or starting the service. See [Web UI](web-ui.md).
+`ultimate-updater-web.service`. `WEB_UI_ENABLED` defaults to `true`; setting
+it to `false` makes the installer skip port validation and service
+enable/start/restart. It does not stop an already running service and does not
+disable the CLI or job runner. See [Installation](installation.md) and
+[Web UI](web-ui.md).
 
 Related: [Checks and updates](checks-and-updates.md), [Advanced operation](advanced.md).

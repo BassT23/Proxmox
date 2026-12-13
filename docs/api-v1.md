@@ -1,8 +1,10 @@
 # Ultimate Updater integration API v1
 
-The integration API is a separate machine interface. Its API-1 read endpoints
-are read-only; API-2 adds explicitly permissioned action endpoints below. It
-does not replace the authenticated Web UI or create a second update engine.
+The integration API is a separate, authenticated machine interface. Every
+`/api/v1` endpoint requires a bearer token. Read-only endpoints require the
+`read` permission; scoped action endpoints require their specific permission.
+The API does not replace the authenticated Web UI or create a second update
+engine.
 
 ## Enablement and tokens
 
@@ -43,14 +45,15 @@ HTTPS is required; proxy headers do not enable an HTTP fallback. Responses use
 All responses are JSON and contain `api_version: 1` and `schema_version: 1`
 where a response object is returned.
 
-* `GET /api/v1/status-summary` — authenticated, read-only bounded aggregate status.
-* `GET /api/v1/status` — public target status records.
-* `GET /api/v1/jobs` — bounded cached job metadata. An optional
+* `GET /api/v1/status-summary` — read-only bounded aggregate status; requires
+  `read`.
+* `GET /api/v1/status` — read-only target status records; requires `read`.
+* `GET /api/v1/jobs` — bounded cached job metadata; requires `read`. An optional
   `?target=<managed-target>` filter is applied before the visible job limit.
-* `GET /api/v1/jobs/{id}` — one validated Ultimate Updater job.
+* `GET /api/v1/jobs/{id}` — one validated Ultimate Updater job; requires `read`.
 * `GET /api/v1/jobs/{id}/log` — bounded job output; requires `logs`.
 * `GET /api/v1/updater-version` — local build metadata and an already cached
-  public version result. It does not start a network version check.
+  public version result; requires `read`. It does not start a network version check.
 * `GET /api/v1/capabilities` — read-only configured lifecycle and API
   capability metadata.
 
@@ -310,10 +313,11 @@ An update result with `last_update.status: "skipped"` or `"unsupported"` is a
 neutral no-op/capability result, not a successful package mutation. An update
 job with no confirmed package mutation is exposed as terminal state `skipped`;
 it is not `completed` or `completed_with_warnings`. For update jobs, the
-`completed_with_warnings` state is reserved for an update that actually ran
-and completed, but whose required post-update status capture or result
-preservation could not be confirmed. Clients must therefore distinguish the
-terminal job state from a target's persisted `last_update` result.
+`completed_with_warnings` state indicates that an update run completed but a
+reportable optional-protection or post-update result/handback issue occurred.
+It does not mean that an unsafe guest lifecycle was allowed to continue.
+Clients must distinguish the terminal job state from a target's persisted
+`last_update` result and inspect the job output for the warning details.
 
 The API reads persisted status and cached job data. The API job list uses the
 existing `job-runner list --cached` path without scheduling remote
@@ -390,13 +394,14 @@ permission; it does not introduce a second credential mechanism. Browser
 cookies and WebUI sessions do not authorize it, and `logs` or action-only
 tokens do not imply `read`.
 
-## API-2 scoped actions
+## Scoped actions
 
-API-2 extends the versioned API with explicitly authorized actions. It does
-not replace the Web UI action handlers or create a second job engine. Every
-action is validated against the persisted managed inventory and is submitted
-to the existing job runner. A successful response means only that the job was
-accepted; follow its `job` identifier through the API-1 job endpoints.
+The versioned API exposes explicitly authorized actions alongside its
+read-only endpoints. Actions do not replace the Web UI handlers or create a
+second job engine. Every action is validated against the persisted managed
+inventory and is submitted to the existing job runner. A successful response
+means only that the job was accepted; follow its `job` identifier through the
+API job endpoints.
 
 Checks do not require a confirmation body and run with the existing
 `UU_JOB_SOURCE=initial-inventory` and `UU_NONINTERACTIVE=true` context. This
@@ -438,7 +443,7 @@ separate reboot endpoint remains protected by its existing target, reachability,
 reboot-required, and permission checks. Root-owned package maintainer scripts
 may still request or perform behavior outside Ultimate Updater's control; the
 API guarantee is limited to reboots initiated by the updater's controlled
-paths. API-2 does not expose global update-all or self-update.
+paths. The API does not expose global update-all or self-update.
 
 | Endpoint | Permission | Purpose |
 | --- | --- | --- |
@@ -473,4 +478,4 @@ action side effect; bearer tokens never authorize Web UI or CSRF-protected
 administrative endpoints.
 
 Recommended polling remains 2–5 minutes for status and 2–10 seconds only
-while an explicitly started job is active. API-2 adds no background polling.
+while an explicitly started job is active. The API adds no background polling.

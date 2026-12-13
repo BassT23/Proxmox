@@ -2,7 +2,7 @@
 
 # Ultimate Updater 5.2
 
-Status: Active development cycle for 5.2. Not a stable release.
+Status: 5.2 Beta 5 is the current pre-release. It is not a stable release.
 
 <img src="https://github.com/user-attachments/assets/df181f9c-683b-4e9b-9234-80c158c7da98"
        style="max-width: 100%; height: auto; display: block; margin: 0 auto;" />
@@ -48,20 +48,22 @@ existing 5.1 Web UI generation.
 
 ### 5.2
 
-The current development cycle is planned to focus on broader system support
-and continued UI evolution:
+5.2 Beta 5 is published for validation. The 5.2 line extends the 5.1
+stability work with broader system support, safer remote execution, and
+continued Web UI evolution. Beta 5's remaining installed-cluster acceptance
+items are listed in the [release notes](RELEASE_NOTES_5.2.md); this beta is not
+a stable-release recommendation.
 
-- Web UI evolution, now including Modern and Classic theme support while
-  preserving Ultimate Updater's independent visual identity.
-- More mature Windows integration through the existing QGA and PowerShell
-  direction, including update detection, execution, reboot-required state,
-  capability handling, and production-quality validation.
-- More complete first-class External system support, with consistent checks,
-  updates, package-manager capabilities, status integration, notifications,
-  and stronger APT/RPM handling.
-
-These remain broader planned focus areas, not guarantees of specific 5.2 scope
-or ordering.
+- Optional Web UI service management, Modern and Classic themes, scoped target
+  selection, and a permissioned integration API.
+- Windows Update Agent checks and opt-in updates through the documented SSH
+  and QEMU Guest Agent paths; full central product-path acceptance remains
+  subject to the limitations in the [Windows guide](docs/windows.md).
+- External APT/DNF checks and updates, package-manager improvements, and
+  provider-neutral notifications.
+- Target-bound package baselines, remote status handback, Proxmox task
+  synchronization, guest lifecycle verification, and explicit backup
+  authorization.
 
 ## What it does
 
@@ -74,6 +76,8 @@ Web UI.
 Key features include:
 
 - A central cluster-aware CLI and Web UI.
+- An optional Web UI service; CLI, scheduler, and job execution do not require
+  the Web UI service to be enabled.
 - Read-only checks separated from mutating updates.
 - APT, DNF/YUM, Pacman, APK, Windows, and FreeBSD/pfSense paths according to
   the current support matrix.
@@ -107,9 +111,11 @@ before deliberately starting an update.
 ## Web UI
 
 The authenticated Web UI is served by `ultimate-updater-web.service` on port
-8765, preferably over HTTPS. It provides the dashboard, target details,
-checks, updates, settings, Internal SSH management, persistent jobs/logs, and
-version/build information. See [Web UI](docs/web-ui.md).
+8765, preferably over HTTPS. `WEB_UI_ENABLED=false` opts out of installer
+service management without disabling the CLI or update engine. The UI provides
+the dashboard, target details, checks, updates, settings, Internal SSH
+management, persistent jobs/logs, and version/build information. See
+[Web UI](docs/web-ui.md).
 
 External read-only integrations can use the separately disabled-by-default
 [integration API v1](docs/api-v1.md).
@@ -122,10 +128,10 @@ External read-only integrations can use the separately disabled-by-default
 ## Supported systems
 
 Proxmox hosts and Linux LXC/VM guests are the primary supported paths. APT
-systems provide a normal/security split. `pkg` (FreeBSD/pfSense), Pacman,
-APK, DNF/YUM, and Windows use total-only update presentation where a reliable
-security split is not available. Windows remains experimental/deferred from
-the supported 5.1 baseline pending dedicated validation.
+systems provide a normal/security split. `pkg` (FreeBSD/pfSense), Pacman, APK,
+DNF/YUM, and Windows use total-only update presentation where a reliable
+security split is not available. Windows updates are opt-in and remain subject
+to the transport and acceptance limitations in the [Windows guide](docs/windows.md).
 
 External Linux systems can be configured over SSH. Read the complete matrix
 and limitations in [Supported systems](docs/supported-systems.md) and
@@ -138,8 +144,12 @@ and limitations in [Supported systems](docs/supported-systems.md) and
 - A check may temporarily start or resume a stopped/paused guest when enabled,
   then restores its original lifecycle state, including after errors.
 - `REBOOT_IF_NEEDED` applies to the update path only.
-- Snapshot and backup are independent controls. An invalid or inactive backup
-  storage is rejected rather than silently ignored.
+- Snapshots and backups are independent. Only `BACKUP=true` authorizes a
+  backup; `BACKUP=false` is an absolute prohibition. The retired
+  `BACKUP_LXC_MP` setting cannot authorize one. Optional-protection failures
+  never override guest lifecycle safety.
+- A reboot-required indicator is based on the last valid check. Run another
+  check after reboot to refresh that status.
 - Jobs run server-side and retain their status/log after the client disconnects.
 - Do not expose the action-enabled Web UI to an untrusted network.
 
@@ -171,7 +181,7 @@ Additional project documents: [Testing](TESTING.md), [5.2 release notes](RELEASE
 
 Report reproducible bugs through [GitHub Issues](https://github.com/BassT23/Proxmox/issues) or join the [Discord](https://discord.gg/nVpUg6BKn8). Keep secrets, private keys, and production credentials out of reports.
 
-[![grafik](https://user-images.githubusercontent.com/30832786/227482640-e7800e89-32a6-44fc-ad3b-43eef5cdc4d4.png)](https://ko-fi.com/basst)
+[![Support Ultimate Updater on Ko-fi](https://user-images.githubusercontent.com/30832786/227482640-e7800e89-32a6-44fc-ad3b-43eef5cdc4d4.png)](https://ko-fi.com/basst)
 
 ## Contributors
 

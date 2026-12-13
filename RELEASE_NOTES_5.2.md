@@ -1,106 +1,89 @@
-# Ultimate Updater 5.2
+# Ultimate Updater 5.2 — Beta 5
 
-Status: Unreleased development and Beta candidate documentation. This is not
-a stable release announcement.
+Status: Pre-release published on 2026-12-13. Beta 5 is for validation and is
+not a stable release. The current stable line remains 5.1.3 on `master`.
 
-Ultimate Updater 5.2 continues the 5.1 stability and safety work while
-extending the Web UI, integration API, Windows handling, remote operation, and
-notification paths.
+## Beta 5 highlights
 
-## Highlights
+- Package checks and remote status handback use target-bound identity,
+  operation provenance, freshness, and fail-closed reconciliation.
+- Proxmox task completion is synchronized and unresolved tasks are retained
+  for identity-bound recovery. Guest readiness and explicit reboot outcomes
+  are verified without globally serializing independent targets.
+- Backup execution requires `BACKUP=true`; `BACKUP=false` prohibits every
+  backup. The retired `BACKUP_LXC_MP` setting cannot authorize one.
+  Unsupported snapshots are informational, while unsafe guest lifecycle
+  states still block package mutation.
+- Docker Compose capability detection and error handling, package-manager
+  diagnostics, cluster target selection, partial status summaries, and
+  update-result presentation are improved.
+- Windows VM OS detection is shared between check and update paths. VMID
+  validation and the streamed single-target remote handoff are improved.
 
-### Web UI and target selection
+## 5.2 features retained from earlier betas
 
-- Modern and Classic themes are available as browser-local preferences.
-- Node actions remain separate from global Check-all and Update-all actions.
-- Target selection provides independent, labelled Default, Only, and Exclude
-  states for checks and updates, with immediate feedback and safe rollback on
-  persistence errors.
-- Jobs, live output, final output, status summaries, API management, and build
-  identity are presented through the current Web UI without changing the
-  underlying job and status model.
+- `WEB_UI_ENABLED=false` allows headless installations to keep the CLI and
+  update engine without installer-managed Web UI service activation. The
+  default remains enabled.
+- `VM_DIST_UPGRADE=false` is an opt-in for Debian/Ubuntu VM package upgrades
+  over SSH or QEMU Guest Agent. It is not an operating-system release upgrade.
+- The Web UI includes Modern and Classic themes, independent Check/Update
+  selection, persistent jobs, and a scoped integration API.
+- The versioned API exposes read-only and scoped action endpoints under
+  `/api/v1`; each endpoint requires a bearer token with the relevant
+  permission. It does not expose a general shell or arbitrary systemd
+  commands.
+- External APT/DNF paths, Apprise notifications, scheduled-check heartbeat,
+  Windows Update Agent handling, and scoped update results remain subject to
+  their individual requirements in the documentation.
 
-### Authentication and API
+## Package, check, and update behavior
 
-- Proxmox PAM authentication supports TOTP, recovery keys, and configured
-  YubiKey OTP, with WebAuthn support through short-lived server-side
-  challenges.
-- The versioned read-only integration API provides authenticated metadata,
-  status, package details, power-state reads, and scoped action capabilities.
-- API preflight validates target identity and lifecycle safety before a guest
-  can be started or updated.
-- Trusted reverse-proxy authentication uses explicit origin and allowlist
-  validation.
+APT checks refresh package metadata before producing structured counts and
+fail closed when refresh or counting fails. Updates establish a fresh,
+target-bound baseline before mutation. APK, DNF/YUM, and FreeBSD `pkg` paths
+use their documented package-manager queries; Pacman continues to use its
+existing sync database to avoid partial upgrades, so result freshness depends
+on that cache. Security splits are shown only where the package backend can
+reliably classify them.
 
-### Systems and remote operation
+Verified zero-update results are presented as **Up to date**. Intentional
+skips, unsupported targets, failures, and completed-with-warnings remain
+distinct. The update exit-code contract is unchanged. A reboot-required value
+comes from the last successful observation; run another check after reboot to
+refresh it.
 
-- Windows VM checks and opt-in updates use the Windows Update Agent through
-  the supported QEMU Guest Agent and SSH transport paths, with update history,
-  capability checks, bounded execution, and reboot-required reporting.
-- VM SSH is preferred where configured, with QEMU Guest Agent fallback and
-  target-bound context for local, remote, and global checks.
-- External systems support provider-neutral Apprise notifications and retain
-  their existing SSH, helper, privilege, and backup safety requirements.
-- Scheduled successful checks can emit an optional success heartbeat through
-  protected configuration.
+## Safety and security boundaries
 
-### Notifications and update results
+- Snapshot and backup are independent. Only `BACKUP=true` authorizes
+  `vzdump`; the legacy `BACKUP_LXC_MP` setting is ignored and removed during
+  configuration migration without enabling backups.
+- Optional snapshot/backup errors follow the configured error policy only
+  when the guest is verified operational. Lifecycle uncertainty, active or
+  unresolved Proxmox tasks, identity mismatches, and incomplete package
+  provenance continue to block unsafe mutation.
+- Cluster node names are canonical target identity. SSH addresses and
+  overrides are transport details and cannot change the selected node.
+- Temporary remote host workers do not check for or install Ultimate Updater
+  on the destination node; source self-updates remain a controller-side path.
+- The action-enabled Web UI and machine API require authentication. API
+  tokens are scoped; API actions use the normal update, lifecycle, identity,
+  reservation, and backup gates.
 
-- Status email uses UTF-8 multipart/alternative messages with plain-text and
-  escaped HTML parts. The existing `mail(1)` HTML/plaintext transport remains
-  available as a fallback when the sendmail-compatible interface is unavailable
-  or cannot deliver.
-- Notification delivery remains bounded and deduplicated across email and
-  Apprise providers.
-- Update results distinguish success, no-op, skipped, unsupported, failed,
-  and completed-with-warnings outcomes. Remote results retain their target
-  identity through handback and reconciliation.
-- Status and summary rendering is scoped to the current run and does not
-  resurrect stale or non-inventory results.
+## Known limitations and remaining acceptance
 
-## Safety and reliability
-
-- APT checks refresh package metadata before structured counts and fail closed
-  when a safe privileged refresh is unavailable or unsuccessful.
-- Host and guest updates require a current, target-bound package baseline
-  before package mutation.
-- Snapshot, backup, lifecycle, capability, identity, generation, operations-ID,
-  freshness, and invalidation gates remain fail-closed.
-- Source self-updates support explicit master, beta, and develop selection,
-  preserve build identity, and protect externally managed or trusted staged
-  sources from unsafe replacement.
-- Update-log cleanup waits for active capture and processes a separate copy so
-  complete logs are preserved during ANSI cleanup.
-
-## Notable fixes
-
-- Issue #383: refreshed APT metadata is required before structured update
-  counts, including safe privilege handling for External targets.
-- Issue #384: a blocked full update now explains the recent verified-backup
-  requirement without exposing untrusted diagnostics.
-- Issue #386: global checks retain the validated SSH context for remote VMs
-  without QEMU Guest Agent access.
-- Issue #387: update-log cleanup no longer truncates output while the active
-  terminal capture is still draining.
-- Issue #388: host updates establish a valid read-only baseline before
-  `pveupdate` or APT mutation.
-- Issue #389: remote VM results remain correlated as VMs through worker
-  handback and summary rendering.
-- Issue #390: Proxmox authentication failures receive safe operation and
-  failure-class diagnostics in the service journal without exposing secrets.
-- Issue #391: CSI and OSC terminal sequences are removed from notification
-  content while CLI output and persistent logs retain their normal behavior.
-- Issue #392: LXC internet preflight preserves the actual ping result through
-  SIGHUP-safe `pct exec` cleanup.
-
-## Known limitations
-
-- 5.2 is still an unreleased development/Beta candidate and is not a stable
-  production baseline.
-- Windows support remains subject to the documented transport, servicing, and
-  validation boundaries; unsupported or unverifiable paths fail closed.
-- External update safety still requires the configured recent verified-backup
-  condition. Automatic provider-specific backup orchestration is not part of
-  this release.
-- The integration API remains explicitly under development and its endpoint
-  names or semantics may change before a stable release.
+- Beta 5 is not a stable-release baseline. Installed-cluster validation is
+  still required for full and selective cluster updates, remote package
+  mutation, snapshot creation/deletion, explicitly authorized backup modes,
+  `fstrim`, Web UI guest reboots for LXC and VM, parallel jobs, and safe task
+  abort/reconciliation.
+- Windows has documented transport and servicing requirements. A complete
+  successful central product-path installation remains pending the stable QGA
+  acceptance described in the [Windows guide](docs/windows.md).
+- Pacman counts use the existing sync database; the check does not perform an
+  isolated `pacman -Sy` refresh.
+- External targets do not receive Proxmox `vzdump` backups. Their separate
+  verified-backup gate must be satisfied; automatic provider-specific backup
+  orchestration is not included.
+- Snapshot/backup support depends on Proxmox guest and storage capabilities.
+  Bind/device mount data excluded by Proxmox is not separately copied.

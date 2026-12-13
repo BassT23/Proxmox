@@ -1,23 +1,39 @@
 # Ultimate Updater test environments
 
 The canonical reusable real-cluster lab is documented in
-[`tests/e2e/TEST_LAB.md`](tests/e2e/TEST_LAB.md), with the verified fixture
-inventory in [`tests/e2e/test-lab-inventory.json`](tests/e2e/test-lab-inventory.json).
+[`tests/e2e/TEST_LAB.md`](tests/e2e/TEST_LAB.md), with the dated fixture
+inventory snapshot in [`tests/e2e/test-lab-inventory.json`](tests/e2e/test-lab-inventory.json).
 Run [`tests/e2e/test-lab-audit.sh`](tests/e2e/test-lab-audit.sh) on
-`Proxmox-Test-1` for a read-only live audit.
+`Proxmox-Test-1` only when the current task authorizes that read-only live
+audit and the endpoint identity is freshly verified.
 
 ## Safety
 
-- The dedicated cluster is `Test-Cluster`: `.101` Test-1, `.102` Test-2 and
-  `.103` Test-3.
-- Automatic or destructive guest changes are restricted to VMID/CTID 900–999.
-- Verify cluster identity and quorum before every mutation.
-- Production (`192.168.3.0/24`), PBS, pfSense, Mediacenter, HMC and bridge
-  infrastructure are forbidden.
+- The explicitly verified test endpoints are `192.168.10.101`
+  (Proxmox-Test-1) and `192.168.10.102` (Proxmox-Test-2), in `Test-Cluster`.
+  Do not infer that every address in `192.168.10.0/24` is test infrastructure.
+  Older inventory files mention Test-3 at `.103`; treat that mapping and
+  access as unverified until the current task independently authorizes and
+  confirms it.
+- VMID/CTID 900–999 is an additional fixture scope restriction, not
+  permission to mutate. Every live mutation still requires explicit
+  authorization for the current task and fresh verification of cluster
+  identity, quorum, node, and guest ownership.
+- `192.168.3.0/24` and node1 are production. Do not contact or mutate them
+  unless the current task explicitly requires a read-only check; a jump path
+  through node1 never authorizes a production change.
+- PBS is production infrastructure. Never change its configuration, jobs,
+  retention, or datastore contents. A backup of a specifically identified
+  test guest to an existing PBS is permitted only when the current task
+  explicitly authorizes that exact test; never delete, overwrite, or prune
+  backups. pfSense, Mediacenter, HMC, and bridge infrastructure are not test
+  targets.
 - Keep fixtures stopped unless a test requires them and restore their state.
-- CT921 is an intentional failure fixture: **DO NOT REPAIR**.
-- CT930 and several older guests are currently `UNKNOWN_DO_NOT_TOUCH` until
-  their purpose or connectivity is re-established.
+- The 2026-09-26 inventory marked CT921 as an intentional failure fixture;
+  do not repair or reuse it unless its role is explicitly revalidated.
+- The same inventory marked CT930 and several older guests
+  `UNKNOWN_DO_NOT_TOUCH`; treat those labels as historical and re-establish
+  purpose, identity, and authorization before any contact.
 
 ## Repository-owned source verification
 
@@ -38,10 +54,12 @@ proposal and implementation direction from X1/X1pheR in Issue #375 and PR
 #376. Reach, deployment, release, artifact, and downstream workflow logic is
 not included.
 
-## Current lab facts
+## Historical lab snapshot
 
-The 2026-09-26 audit found 29 stopped 9xx guests across the three-node
-cluster. The most important reusable roles are:
+The 2026-09-26 audit recorded 29 stopped 9xx guests across the then-observed
+cluster. This is a historical inventory snapshot, not current live state or
+authorization; re-discover every target under the safety rules above before
+any test. The most important candidate roles at that time were:
 
 | Fixture | Role |
 | --- | --- |
@@ -53,16 +71,17 @@ cluster. The most important reusable roles are:
 | CT921 | intentional failure |
 | CT927 | External-only Debian 13 APT |
 | CT928 | Test-2 remote Debian APT guest |
-| CT930 | Test-3 additional-node guest; SSH currently unverified |
+| CT930 | Test-3 additional-node guest; SSH was unverified in the historical snapshot |
 | VM971/978 | Linux QGA; 978 is the healthy SSH/QGA reference |
 | VM980 | Rocky 10 / #256 investigation; not a passing reference |
 | VM983 | Test-2 Debian VM/QGA |
 | CT984 | Rocky/CentOS DNF candidate |
 
-Templates are CT926 and VM972. Community-Scripts fixtures include CT900,
-CT913, CT923 and CT924. No guest was deleted during the audit because unique,
-stopped and legacy fixtures could not all be classified with sufficient
-confidence.
+That historical inventory also included CT926 and VM972 templates and CT900,
+CT913, CT923 and CT924 Community-Scripts fixtures. No guest was deleted during
+the audit because unique, stopped, and legacy fixtures could not all be
+classified with sufficient confidence. Current membership and guest ownership
+must be rechecked before any use; old Test-3 entries do not authorize contact.
 
 For the complete reset procedure, External-only selection rules, capability
 gaps, cleanup policy and addition/removal rules, use TEST_LAB.md.

@@ -14,7 +14,7 @@ The canonical live-lab inventory and reset procedure is
 [`tests/e2e/TEST_LAB.md`](e2e/TEST_LAB.md); the machine-readable inventory is
 [`tests/e2e/test-lab-inventory.json`](e2e/test-lab-inventory.json). This file
 defines the broader Hardcore-Test policy, while the canonical lab document
-defines which fixtures currently exist.
+records the last dated candidate inventory and reset guidance.
 
 The workflow is:
 
@@ -22,8 +22,9 @@ The workflow is:
 2. Record Git, CI, deployment, cluster, storage and target baselines.
 3. Create a persistent run with `ultimate-updater hardcore-test start`.
 4. Execute normal, unusual, contradictory and deliberately faulty cases.
-5. Journal every case, fix ordinary bugs minimally on `develop`, deploy and
-   targeted-retest, then continue the remaining run.
+5. Journal every case. Any source fix, deployment, or targeted retest requires
+   the applicable maintainer/release authorization; this test specification
+   does not itself grant deployment permission.
 6. Restore all injected state and run the final regression/cleanup phase.
 
 An all-green result after 60–90 minutes is not a completed Hardcore-Test.
@@ -31,25 +32,38 @@ An all-green result after 60–90 minutes is not a completed Hardcore-Test.
 ## Non-negotiable safety boundaries
 
 - Automatic or destructive guest modification is restricted to VMID/CTID
-  **900–999**.
+  **900–999**, but the range is only a scope guard and is not authorization.
+- Every live mutation requires explicit approval in the current task and fresh
+  verification of endpoint identity, cluster, node ownership, quorum, and
+  guest. Do not infer that the full `192.168.10.0/24` network is test-only.
+- The explicitly verified test endpoints are Proxmox-Test-1
+  (`192.168.10.101`) and Proxmox-Test-2 (`192.168.10.102`). The repository's
+  older Test-3 (`.103`) entry is historical and does not authorize contact or
+  mutation until reverified for that task. `192.168.3.0/24` and node1 are
+  production; a jump path through node1 does not authorize changes there.
 - Never modify non-9xx guests automatically.
 - The Mediacenter is **NO CONTACT** by default: no wake, SSH, check, update,
   helper installation, configuration write or reboot. It requires a separate,
   explicit owner authorization for a different run.
-- PBS is production infrastructure. Do not alter PBS jobs, retention or
-  datastore state.
+- PBS is production infrastructure. Do not alter its configuration, jobs,
+  retention, or datastore state. Backing up a specifically authorized 9xx test
+  guest to an existing PBS requires current-task approval; never delete,
+  overwrite, or prune backups.
 - Shared storage is not a test authorization. Check free space before every
   snapshot/backup phase and stop storage-heavy tests at the configured safety
   threshold.
 - Never reboot Proxmox-Test-1 and Proxmox-Test-2 simultaneously. Check quorum,
   reboot sequentially, and verify the first node is healthy before touching
-  the second. Proxmox-Test-3 is a cluster member and is not required for
-  ordinary tests; direct SSH currently remains unverified.
+  the second. Test-3 is not a generally authorized endpoint; its older
+  inventory entry and SSH reachability require fresh, task-specific
+  verification.
 - Do not patch PVE core/UI, alter cluster membership, firewalls or production
   networking, or use production systems as fixtures.
 - Work only on `develop`; no `master` changes, merge, tag, release or version
   bump.
-- No automatic Windows tests in this baseline; Windows is deferred.
+- This source-test baseline does not run automatic Windows mutation tests.
+  Windows remains subject to its transport/servicing requirements and the open
+  central product-path live acceptance in the 5.2 Beta 5 notes.
 
 ## Persistent run control
 
@@ -104,20 +118,22 @@ capability and intended purpose.
 | CT917 | CentOS/DNF investigation | Unknown; do not repair automatically |
 | CT918 | Fedora/DNF | Re-check OS and lifecycle |
 | CT920 | remote Node2/cluster target | Re-check Node2 reachability |
-| CT921 | intentional failure/error aggregation | **DO NOT REPAIR** |
+| CT921 | historical intentional-failure/error-aggregation role | Revalidate; do not repair or reuse without explicit approval |
 | CT922/925 | Ubuntu/Debian/filter fixtures | Re-check actual role |
 | CT927 | Debian 13 External-only APT | Keep stopped; reset package fixture |
 | CT928 | Debian remote guest on Node2 | Keep stopped; reset package fixture |
-| CT930 | Debian Node3 guest | SSH currently unverified; do not mutate casually |
+| CT930 | Debian guest historically recorded on Test-3 | Identity and SSH were unverified in the dated snapshot; no contact without task-specific verification |
 | CT984 | Rocky/CentOS DNF candidate | Re-check helper/user/config |
 | VM978 | healthy Ubuntu SSH/QGA reference | Keep stopped when unused |
 | VM980 | Rocky/QGA investigation | Do not alter Issue #256 setup casually |
 | VM983 | Debian/QGA/remote Node2 | Keep lifecycle reversible |
 
-Current known topology also includes CT900/913/923/924 community fixtures,
-CT914 Alpine, CT916 Arch, CT926/972 templates, CT915/919/971/973/974 VMs and
-CT930 on Node3. Discover all 900–999 guests before use; templates and
-non-purpose guests are not automatically suitable for destructive tests.
+The 2026-09-26 inventory snapshot also listed CT900/913/923/924 community
+fixtures, CT914 Alpine, CT916 Arch, CT926/972 templates, CT915/919/971/973/974
+VMs, and CT930 on Test-3. This is historical candidate information only:
+discover current membership, identity, ownership, lifecycle, and authorization
+before use. Do not infer Test-3 authorization from this document or its
+address.
 
 ## Test phases and minimum matrix
 

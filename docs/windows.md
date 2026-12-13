@@ -12,6 +12,11 @@ QEMU Guest Agent (QGA) path is used as the fallback.
 
 ## Validation status
 
+The results below are a recorded validation history, not a claim that every
+Windows VM or transport is currently accepted for production updates. The
+5.2 Beta 5 release notes retain the central product-path acceptance item as
+open.
+
 The live test environment validated Windows Server 2025 Standard Evaluation
 on VM 986 over the remote cluster path. QGA detection, `guest-exec`,
 PowerShell, the built-in Windows Update COM search, update result handling,

@@ -14,7 +14,32 @@ mutating path.
 | Arch Pacman | Total-only | Counts come from the Pacman path. |
 | Alpine APK | Total-only | Counts come from the APK path. |
 | FreeBSD/pfSense `pkg` | Total-only | Read-only `pkg version -U -l '<'` check. |
-| Windows | Total-only, validated for Windows Server 2025 checks | Uses a working key-based VM SSH/OpenSSH transport first and the existing QGA/`guest-exec` path as fallback; see the [Windows guide](windows.md). A complete mutating run remains subject to servicing and recovery-point validation. |
+| Windows | Total-only; Windows Server 2025 check path validated | Uses a working key-based VM SSH/OpenSSH transport first and the existing QGA/`guest-exec` path as fallback; see the [Windows guide](windows.md). Updates are opt-in. A complete central product-path mutating acceptance remains pending; follow the servicing and recovery-point requirements. |
+
+## Package-manager behavior
+
+APT checks refresh package metadata before calculating structured counts.
+Refresh or count failures remain errors with unknown package counts; they do
+not fall back to historical values or report a fabricated zero. Debian and
+Ubuntu paths can split security from normal updates when repository metadata
+supports that classification. `VM_DIST_UPGRADE` is an opt-in for Debian/Ubuntu
+VM updates only; it selects `apt-get dist-upgrade` instead of `apt-get
+upgrade` over SSH and QGA and may remove packages. It is not a distribution
+release upgrade. Host and LXC update strategies are separate from that VM
+setting.
+
+APK, DNF/YUM, and `pkg` checks use their own refresh/count lifecycle and report
+total-only values where a security split is not reliable. Pacman uses its
+existing sync database and the normal full upgrade strategy; the updater does
+not perform a standalone `pacman -Sy`, which can leave the displayed count
+dependent on the current local sync database. Do not treat different
+package-manager counts as directly comparable across hosts.
+
+Docker Compose is an optional extra update, not part of the OS package count.
+The updater validates Compose v2 first and prefers it when working, with a
+validated v1 legacy fallback only if v2 is unavailable. See
+[Configuration](configuration.md) for project discovery, failure, and cleanup
+behavior.
 
 ## FreeBSD and pfSense
 

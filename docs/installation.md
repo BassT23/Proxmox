@@ -65,8 +65,11 @@ deployment, release and downstream workflow logic are intentionally excluded.
 1. Review `/etc/ultimate-updater/update.conf`.
 2. Prepare VM access if VMs are included; see [SSH and VM access](ssh.md).
 3. Add external systems only when needed; see [External systems](external-systems.md).
-4. Confirm `ultimate-updater-web.service` is active.
-5. Open `https://<proxmox-node>:8765/` and run a check before an update.
+4. If `WEB_UI_ENABLED=true` (the default), confirm
+   `ultimate-updater-web.service` is active, then open
+   `https://<proxmox-node>:8765/` and run a check before an update. If the
+   setting is `false`, the installer leaves the service untouched; use the
+   CLI instead.
 
 To run without the Web UI, set `WEB_UI_ENABLED=false` in
 `/etc/ultimate-updater/web-ui.conf` (default `true`). The installer then no
