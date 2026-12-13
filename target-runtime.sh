@@ -26,6 +26,14 @@ PROXMOX_TASK_LIST_FILE=""
 PROXMOX_TASK_INITIAL_OPERATION_ID="${UU_PROXMOX_TASK_OPERATION_ID:-}"
 PROXMOX_TASK_LAST_ASSIGNED_OPERATION_ID=""
 
+# Shared by the check and update paths so Windows guests use the same
+# Proxmox OS-type detection regardless of which entrypoint probes them.
+VM_IS_WINDOWS() {
+  local vmid="$1" ostype
+  ostype=$(qm config "$vmid" 2>/dev/null | awk -F': ' '$1 == "ostype" {print tolower($2); exit}')
+  [[ "$ostype" =~ ^win ]]
+}
+
 PROXMOX_TASK_REMOTE_CHECK_PHASE() {
   [[ "${UU_REMOTE_TARGET_CHECK_DIAGNOSTICS:-false}" == true ]] || return 0
   declare -F STATUS_MODEL_DIAGNOSTIC >/dev/null 2>&1 || return 0

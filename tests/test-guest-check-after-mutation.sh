@@ -45,7 +45,7 @@ extract_function UPDATE_CHECK "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function PROXMOX_GUEST_WAIT_READY "$ROOT_DIR/target-runtime.sh" "$FUNCTIONS"
 extract_range 'CONTAINER_UPDATE_START () {' '# Container Update' "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_range 'UPDATE_CONTAINER () {' '############################' "$ROOT_DIR/update.sh" "$FUNCTIONS"
-extract_range 'VM_UPDATE_START () {' '# Detect the Proxmox guest OS' "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_range 'VM_UPDATE_START () {' 'UPDATE_VM () {' "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_range 'UPDATE_VM () {' '# Reuse the same Windows PowerShell/WUA lifecycle' "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_range 'UPDATE_VM_QEMU () {' 'UPDATE_VM_QEMU_WINDOWS () {' "$ROOT_DIR/update.sh" "$FUNCTIONS"
 

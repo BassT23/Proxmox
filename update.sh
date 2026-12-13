@@ -4891,15 +4891,6 @@ VM_UPDATE_START () {
   done
 }
 
-# Detect the Proxmox guest OS without contacting the guest.  This guard is
-# deliberately used before snapshot/backup so a disabled Windows install has
-# no protection side effects.
-VM_IS_WINDOWS() {
-  local vmid="$1" ostype
-  ostype=$(qm config "$vmid" 2>/dev/null | awk -F': ' '$1 == "ostype" {print tolower($2); exit}')
-  [[ "$ostype" =~ ^win ]]
-}
-
 # VM Update
 # shellcheck disable=SC2015
 # apt-get verb for Debian/Ubuntu VMs, shared by the SSH and QEMU Guest Agent

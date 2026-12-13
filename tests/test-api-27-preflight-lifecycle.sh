@@ -12,7 +12,7 @@ awk '/^SCRIPT_ONLY_ENABLED \(\) \{/{copy=1} /^SCRIPT_ONLY_FILES \(\) \{/{if(copy
   "$ROOT_DIR/update.sh" > "$WORK_DIR/api-functions.sh"
 awk '/^CONTAINER_UPDATE_START \(\) \{/{copy=1} /^# Container Update$/{if(copy) exit} copy{print}' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/container-start.sh"
-awk '/^VM_UPDATE_START \(\) \{/{copy=1} /^# Detect the Proxmox guest OS/{if(copy) exit} copy{print}' \
+awk '/^VM_UPDATE_START \(\) \{/{copy=1} /^UPDATE_VM \(\) \{/{if(copy) exit} copy{print}' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/vm-start.sh"
 
 cat > "$WORK_DIR/harness.sh" <<'EOF'
@@ -43,6 +43,17 @@ mkdir -p "$TEMP_STATE_DIR"
 REQUIRE_PACKAGE_DATA_INVALIDATION() { return 0; }
 MARK_PACKAGE_DATA_INVALIDATED() { return 0; }
 MARK_PACKAGE_DATA_MUTATION_COMPLETE() { return 0; }
+GUEST_LIFECYCLE_BEGIN() {
+  GUEST_LIFECYCLE_KIND=$1 GUEST_LIFECYCLE_TARGET=$2
+  GUEST_LIFECYCLE_ORIGINAL_STATE=$3 GUEST_LIFECYCLE_STARTED_BY_JOB=$4
+  GUEST_LIFECYCLE_BOOT_MARKER=fixture-boot GUEST_LIFECYCLE_ABORTED_TARGET=''
+  return 0
+}
+GUEST_LIFECYCLE_ASSERT_OPERATIONAL() { GUEST_LIFECYCLE_ERROR=''; return 0; }
+GUEST_LIFECYCLE_ABORT_UPDATE() { GUEST_LIFECYCLE_ABORTED_TARGET=$2; return 0; }
+GUEST_LIFECYCLE_MAY_RESTORE_STOPPED() { [[ "${GUEST_LIFECYCLE_ORIGINAL_STATE:-}" == stopped ]]; }
+RESTORE_STOPPED_LXC() { RUN_PROXMOX_COMMAND pct shutdown "$1"; }
+RESTORE_STOPPED_VM() { RUN_PROXMOX_COMMAND qm shutdown "$1"; }
 
 EVENTS="$PWD/events"
 : > "$EVENTS"
@@ -126,9 +137,9 @@ source "$PWD/container-start.sh"
 source "$PWD/vm-start.sh"
 
 if [[ "$KIND" == lxc ]]; then
-  CONTAINER_UPDATE_START
+  CONTAINER_UPDATE_START || true
 else
-  VM_UPDATE_START
+  VM_UPDATE_START || true
 fi
 
 printf 'failure=%s\n' "$UPDATE_FAILURE" >> "$EVENTS"
@@ -138,7 +149,10 @@ chmod 750 "$WORK_DIR/harness.sh"
 
 run_case() {
   local kind=$1 scenario=$2
-  (cd "$WORK_DIR" && bash harness.sh "$kind" "$scenario")
+  if ! (cd "$WORK_DIR" && bash harness.sh "$kind" "$scenario"); then
+    cat "$WORK_DIR/events" >&2
+    return 1
+  fi
 }
 
 # A stopped LXC with an optional guest path cannot be inspected while stopped.

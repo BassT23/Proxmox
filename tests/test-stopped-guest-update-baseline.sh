@@ -9,7 +9,7 @@ awk '/^CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE\(\) \{/{copy=1} /^# All updat
   "$ROOT_DIR/update.sh" > "$WORK_DIR/baseline-functions.sh"
 awk '/^CONTAINER_UPDATE_START \(\) \{/{copy=1} /^# Container Update$/{if(copy) exit} copy' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/container-start.sh"
-awk '/^VM_UPDATE_START \(\) \{/{copy=1} /^# Detect the Proxmox guest OS/{if(copy) exit} copy' \
+awk '/^VM_UPDATE_START \(\) \{/{copy=1} /^UPDATE_VM \(\) \{/{if(copy) exit} copy' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/vm-start.sh"
 
 cat > "$WORK_DIR/check.sh" <<'CHECK'
@@ -86,6 +86,9 @@ UPDATE_TARGET_CAPABILITY_GUARD() { return 0; }
 API_UPDATE_REJECT_UNSAFE_SCRIPT_PATH() { return 0; }
 ERROR() { UPDATE_FAILURE=true; printf 'error %s\n' "$ERROR_MSG" >> "$EVENTS"; return 0; }
 RECORD_UPDATE_RESULT() { printf 'result %s\n' "$*" >> "$EVENTS"; return 0; }
+GUEST_LIFECYCLE_PROBE() { printf 'UU_GUEST_READY|linux|fixture-boot\n'; }
+PROXMOX_GUEST_WAIT_READY() { "$1" "$2" "$3"; }
+PROXMOX_TASK_GUARD_RECONCILE() { return 0; }
 guest_id_matches() { return 1; }
 WAIT_FOR_BOOTUP_LXC() { printf 'wait-lxc\n' >> "$EVENTS"; return 0; }
 CAPTURE_POST_UPDATE_STATUS() { printf 'capture %s\n' "$*" >> "$EVENTS"; return 0; }
@@ -124,6 +127,11 @@ qm() {
 if [[ "$KIND" == lxc ]]; then
   LXC_STATE='status: stopped'
   UPDATE_CONTAINER() {
+    if ! CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE "$1" lxc node1; then
+      printf 'PENDING_BEFORE_UNAVAILABLE target=%s reason=%s\n' \
+        "$1" "${UPDATE_PENDING_BEFORE_FAILURE_REASON:-unknown}" >> "$EVENTS"
+      return 0
+    fi
     printf 'mutation lxc baseline=%s\n' "${UPDATE_PENDING_BEFORE[106]-}" >> "$EVENTS"
     [[ "${UPDATE_PENDING_BEFORE[106]-}" == "$BASELINE" ]]
     [[ "${UU_UPDATE_PENDING_BEFORE_TARGET:-}" == 106 ]]
@@ -137,6 +145,11 @@ else
   QGA_CONFIG_ENABLED() { return 0; }
   INTERNAL_SSH_TARGET_STATE() { return 1; }
   UPDATE_VM() {
+    if ! CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE "$1" vm node1; then
+      printf 'PENDING_BEFORE_UNAVAILABLE target=%s reason=%s\n' \
+        "$1" "${UPDATE_PENDING_BEFORE_FAILURE_REASON:-unknown}" >> "$EVENTS"
+      return 0
+    fi
     printf 'mutation vm baseline=%s\n' "${UPDATE_PENDING_BEFORE[106]-}" >> "$EVENTS"
     [[ "${UPDATE_PENDING_BEFORE[106]-}" == "$BASELINE" ]]
     [[ "${UU_UPDATE_PENDING_BEFORE_TARGET:-}" == 106 ]]
@@ -153,7 +166,7 @@ if [[ "$CHECK_RC" -eq 0 ]]; then
   grep -Fxq "$expected_command 106" "$CHECK_LOG"
   grep -Fq "mutation $KIND baseline=$BASELINE" "$EVENTS"
 else
-  if grep -Fq 'mutation ' "$EVENTS"; then
+  if grep -Eq '^mutation (lxc|vm) ' "$EVENTS"; then
     echo 'failed fresh baseline still reached package mutation' >&2
     exit 1
   fi

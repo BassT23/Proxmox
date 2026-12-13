@@ -5,7 +5,7 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "$WORK_DIR"' EXIT
 cp "$ROOT_DIR/internal-ssh.sh" "$WORK_DIR/internal-ssh.sh"
-awk '/^VM_UPDATE_START \(\) \{/{copy=1} /^# Detect the Proxmox guest OS/{if(copy) exit} copy' \
+awk '/^VM_UPDATE_START \(\) \{/{copy=1} /^UPDATE_VM \(\) \{/{if(copy) exit} copy' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/vm-update-start.sh"
 awk '/^QGA_CONFIG_ENABLED\(\) \{/{copy=1} copy; copy && /^\}/{exit}' \
   "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/qga-functions.sh"
@@ -18,6 +18,7 @@ INTERNAL_SSH_CONFIG_FILE="$PWD/internal-ssh.conf"
 USE_INTERNAL_TARGET_SELECTION=false SINGLE_UPDATE=false ONLY='' EXCLUDED=''
 RUNNING_VM=true STOPPED_VM=false
 LOG="$PWD/result"
+READ_CONFIG() { :; }
 guest_id_matches() { return 1; }
 TARGET_SELECTION_ALLOWS() { return 0; }
 UPDATE_VM() { printf 'update:%s\n' "$1" | tee -a "$LOG"; }
@@ -27,6 +28,7 @@ MARK_PACKAGE_DATA_MUTATION_COMPLETE() { :; }
 AUTO_REBOOT_GUEST() { :; }
 CAPTURE_POST_UPDATE_STATUS() { :; }
 FINALIZE_GUEST_POST_UPDATE_STATUS() { CAPTURE_POST_UPDATE_STATUS "$1" "$2"; }
+GUEST_LIFECYCLE_ASSERT_OPERATIONAL() { GUEST_LIFECYCLE_ERROR=''; return 0; }
 qm() {
   case "$1" in
     list) printf 'VMID NAME STATUS\n200 linux running\n' ;;
@@ -74,8 +76,12 @@ fi
 
 # The actual UPDATE_VM path must resolve an Internal-SSH-only VM even when no
 # legacy VMs/<id> profile exists, including its configured user and port.
-awk '/^VM_IS_WINDOWS\(\) \{/{copy=1} /^# QEMU$/{if(copy) exit} copy' \
-  "$ROOT_DIR/update.sh" > "$WORK_DIR/update-functions.sh"
+awk '/^VM_IS_WINDOWS\(\) \{/{copy=1} /^PROXMOX_TASK_REMOTE_CHECK_PHASE\(\)/{if(copy) exit} copy' \
+  "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/update-functions.sh"
+awk '/^UPDATE_VM \(\) \{/{copy=1} /^# Reuse the same Windows PowerShell\/WUA lifecycle/{if(copy) exit} copy' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/update-functions.sh"
+awk '/^UPDATE_VM_SSH_WINDOWS \(\) \{/{copy=1} /^# QEMU$/{if(copy) exit} copy' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/update-functions.sh"
 awk '/^UPDATE_VM_QEMU_WINDOWS \(\) \{/{copy=1} /^## General ##/{if(copy) exit} copy' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/windows-update-function.sh"
 cat "$WORK_DIR/windows-update-function.sh" >> "$WORK_DIR/update-functions.sh"
@@ -94,6 +100,12 @@ mkdir -p "$TEMP_STATE_DIR"
 REQUIRE_PACKAGE_DATA_INVALIDATION() { return 0; }
 MARK_PACKAGE_DATA_INVALIDATED() { return 0; }
 MARK_PACKAGE_DATA_MUTATION_COMPLETE() { return 0; }
+GUEST_LIFECYCLE_BEGIN() {
+  GUEST_LIFECYCLE_KIND=$1 GUEST_LIFECYCLE_TARGET=$2 GUEST_LIFECYCLE_BOOT_MARKER=fixture
+  return 0
+}
+GUEST_LIFECYCLE_ASSERT_OPERATIONAL() { GUEST_LIFECYCLE_ERROR=''; return 0; }
+GUEST_LIFECYCLE_MUTATION_GUARD() { return 0; }
 AUTO_REBOOT_GUEST() { return 0; }
 DPKG_REPAIR_PREPARE() { return 0; }
 UPDATE_GUEST_INTERNET_RETRY() { return 0; }
@@ -171,6 +183,12 @@ CAPTURE_UPDATE_PENDING_BEFORE() { :; }
 UPDATE_TARGET_CAPABILITY_GUARD() { return 0; }
 REQUIRE_PACKAGE_DATA_INVALIDATION() { return 0; }
 MARK_PACKAGE_DATA_INVALIDATED() { return 0; }
+GUEST_LIFECYCLE_BEGIN() {
+  GUEST_LIFECYCLE_KIND=$1 GUEST_LIFECYCLE_TARGET=$2 GUEST_LIFECYCLE_BOOT_MARKER=fixture
+  return 0
+}
+GUEST_LIFECYCLE_ASSERT_OPERATIONAL() { GUEST_LIFECYCLE_ERROR=''; return 0; }
+GUEST_LIFECYCLE_MUTATION_GUARD() { return 0; }
 VM_BACKUP() { printf 'backup\n' >> "$LOG"; return 0; }
 SCRIPT_ONLY_ENABLED() { return 1; }
 DPKG_REPAIR_PREPARE() { return 0; }

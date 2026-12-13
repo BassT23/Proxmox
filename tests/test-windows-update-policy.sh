@@ -9,9 +9,11 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 # The policy is opt-in, defaults false when absent, and is enforced before
 # VM_BACKUP. This fixture never invokes a Proxmox mutation or guest command.
-awk '/^VM_IS_WINDOWS\(\) \{/{copy=1} /^# QEMU$/{if(copy) exit} copy' \
-  "$ROOT_DIR/update.sh" > "$WORK_DIR/update-function.sh"
+awk '/^VM_IS_WINDOWS\(\) \{/{copy=1} /^PROXMOX_TASK_REMOTE_CHECK_PHASE\(\)/{if(copy) exit} copy' \
+  "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/update-function.sh"
 awk '/^RECORD_INTENTIONAL_SKIP\(\) \{/{copy=1} copy{print} copy && /^}/{exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/update-function.sh"
+awk '/^UPDATE_VM \(\) \{/{copy=1} /^# QEMU$/{if(copy) exit} copy' \
   "$ROOT_DIR/update.sh" >> "$WORK_DIR/update-function.sh"
 cat > "$WORK_DIR/policy-harness.sh" <<'HARNESS'
 #!/bin/bash
