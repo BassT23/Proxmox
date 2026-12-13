@@ -1591,9 +1591,14 @@ CONTAINER_CHECK_START () {
           CHECK_RECORD_LIFECYCLE_FAILURE lxc "$CONTAINER" "Could not start LXC $CONTAINER for check"
           continue
         fi
-        if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE lxc "$CONTAINER"); then
+        if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_READINESS_ONLY lxc "$CONTAINER"); then
           lifecycle_marker="${lifecycle_probe##*|}"
-          if ! CHECK_CONTAINER "$CONTAINER"; then CHECK_FAILURE=1; fi
+          if CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD lxc "$CONTAINER" "$lifecycle_marker"; then
+            if ! CHECK_CONTAINER "$CONTAINER"; then CHECK_FAILURE=1; fi
+          else
+            lifecycle_failure=1
+            lifecycle_message="LXC $CONTAINER task state could not be verified after start; package check was skipped (${PROXMOX_TASK_LAST_DIAGNOSTIC:-task_unverified})"
+          fi
         else
           lifecycle_failure=1
           lifecycle_message="LXC $CONTAINER did not reach a verified operational state; no package check or lifecycle restore was attempted"
@@ -1961,16 +1966,28 @@ CHECK_GUEST_LIFECYCLE_PROBE() {
   grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
   if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1 &&
     [[ "${CHECK_SKIP_TASK_GUARD_RECONCILE:-false}" != true ]]; then
-    local marker="${output##*|}"
-    PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" \
-      "" \
-      "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" "$marker" || {
-        printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=guest_state_or_task_unverified\n' \
-          "$kind" "$target" >&2
-        return 44
-      }
+    CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD "$kind" "$target" "${output##*|}" || return 44
   fi
   return 0
+}
+
+CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD() {
+  local kind="$1" target="$2" marker="$3" rc=0 reason owner
+  declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1 || return 0
+  owner="${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}"
+  CHECK_REMOTE_TARGET_PHASE task_guard_reconcile_start
+  if PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "" "$owner" "$marker"; then
+    CHECK_REMOTE_TARGET_PHASE task_guard_reconcile_end rc=0
+    return 0
+  else
+    rc=$?
+  fi
+  reason="${PROXMOX_TASK_LAST_DIAGNOSTIC:-unverified}"
+  [[ "$reason" =~ ^[A-Za-z0-9_.=:-]{1,160}$ ]] || reason=unverified
+  CHECK_REMOTE_TARGET_PHASE task_guard_reconcile_end "rc=$rc reason=$reason"
+  printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=%s rc=%s\n' \
+    "$kind" "$target" "$reason" "$rc" >&2
+  return 44
 }
 
 CHECK_GUEST_LIFECYCLE_READINESS_ONLY() {
@@ -2053,7 +2070,10 @@ CHECK_RESTORE_STOPPED_GUEST() {
     PROXMOX_TASK_LAST_DIAGNOSTIC=restore_boot_marker_missing
     return 44
   }
-  if observed=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE "$kind" "$target"); then
+  # Readiness is retried, but persistent task reconciliation is a separate
+  # one-shot safety decision. Do not retry a deterministic guard rejection as
+  # though it were a transient QGA/guest readiness failure.
+  if observed=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_READINESS_ONLY "$kind" "$target"); then
     :
   else
     probe_rc=$?
@@ -2063,6 +2083,10 @@ CHECK_RESTORE_STOPPED_GUEST() {
   [[ "${observed##*|}" == "$expected_marker" ]] || {
     PROXMOX_TASK_LAST_DIAGNOSTIC=restore_boot_identity_changed
     return 41
+  }
+  CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD "$kind" "$target" "${observed##*|}" || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC="restore_task_guard_unverified:${PROXMOX_TASK_LAST_DIAGNOSTIC:-unverified}"
+    return 44
   }
   if [[ "$kind" == lxc ]]; then
     RUN_PROXMOX_COMMAND pct shutdown "$target" --timeout 60 || {
@@ -2172,9 +2196,14 @@ CHECK_SINGLE_CONTAINER () {
     fi
     restore_stopped=true
     [[ "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == running ]] && restore_stopped=false
-    if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE lxc "$target"); then
+    if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_READINESS_ONLY lxc "$target"); then
       lifecycle_marker="${lifecycle_probe##*|}"
-      CHECK_CONTAINER "$target" || check_rc=$?
+      if CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD lxc "$target" "$lifecycle_marker"; then
+        CHECK_CONTAINER "$target" || check_rc=$?
+      else
+        lifecycle_failure=1
+        lifecycle_message="LXC $target task state could not be verified after start; package check was skipped (${PROXMOX_TASK_LAST_DIAGNOSTIC:-task_unverified})"
+      fi
     else
       lifecycle_failure=1
       lifecycle_message="LXC $target did not reach a verified operational state; no package check or lifecycle restore was attempted"
@@ -2407,12 +2436,17 @@ CHECK_VM_LIFECYCLE () {
     elif [[ "$ssh_configured" == true ]]; then
       sleep "$SSH_START_DELAY_TIME"
       CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_start transport=ssh
-      if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
+      if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_READINESS_ONLY vm "$VM"); then
         CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_end rc=0
         lifecycle_marker="${lifecycle_probe##*|}"
-        CHECK_REMOTE_TARGET_PHASE check_vm_start
-        CHECK_VM "$VM" || check_rc=$?
-        CHECK_REMOTE_TARGET_PHASE check_vm_end "rc=$check_rc"
+        if CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD vm "$VM" "$lifecycle_marker"; then
+          CHECK_REMOTE_TARGET_PHASE check_vm_start
+          CHECK_VM "$VM" || check_rc=$?
+          CHECK_REMOTE_TARGET_PHASE check_vm_end "rc=$check_rc"
+        else
+          lifecycle_failure=1
+          lifecycle_message="VM $VM task state could not be verified after start; package check was skipped (${PROXMOX_TASK_LAST_DIAGNOSTIC:-task_unverified})"
+        fi
       else
         local readiness_rc=$?
         CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_end "rc=$readiness_rc reason=unverified"
@@ -2421,12 +2455,17 @@ CHECK_VM_LIFECYCLE () {
       fi
     elif WAIT_FOR_QGA; then
       CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_start transport=qga
-      if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
+      if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_READINESS_ONLY vm "$VM"); then
         CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_end rc=0
         lifecycle_marker="${lifecycle_probe##*|}"
-        CHECK_REMOTE_TARGET_PHASE check_vm_start
-        CHECK_VM "$VM" || check_rc=$?
-        CHECK_REMOTE_TARGET_PHASE check_vm_end "rc=$check_rc"
+        if CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD vm "$VM" "$lifecycle_marker"; then
+          CHECK_REMOTE_TARGET_PHASE check_vm_start
+          CHECK_VM "$VM" || check_rc=$?
+          CHECK_REMOTE_TARGET_PHASE check_vm_end "rc=$check_rc"
+        else
+          lifecycle_failure=1
+          lifecycle_message="VM $VM task state could not be verified after start; package check was skipped (${PROXMOX_TASK_LAST_DIAGNOSTIC:-task_unverified})"
+        fi
       else
         local readiness_rc=$?
         CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_end "rc=$readiness_rc reason=unverified"

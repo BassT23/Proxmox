@@ -16,7 +16,7 @@ extract_function() {
 
 FUNCTIONS="$WORK_DIR/functions.sh"
 : > "$FUNCTIONS"
-for function_name in CHECK_GUEST_LIFECYCLE_READINESS_ONLY CHECK_RECONCILE_EXISTING_TASK CHECK_RESTORE_STOPPED_GUEST \
+for function_name in CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD CHECK_GUEST_LIFECYCLE_READINESS_ONLY CHECK_RECONCILE_EXISTING_TASK CHECK_RESTORE_STOPPED_GUEST \
   CHECK_SINGLE_CONTAINER CHECK_VM_LIFECYCLE; do
   extract_function "$function_name" "$ROOT_DIR/check-updates.sh" "$FUNCTIONS"
 done
@@ -38,6 +38,7 @@ INITIAL_INVENTORY=false STOPPED=true STOPPED_VM=true RUNNING=true RUNNING_VM=tru
 PAUSED_VM=false VM_START_DELAY=0 SSH_START_DELAY_TIME=0
 CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown CHECK_RECOVERED_TASK_BOOT_MARKER=
 CHECK_PROBE_ATTEMPTS=0 CHECK_AFTER_CHECK=false
+GUARD_CALLS=0
 CHECK_REMOTE_TARGET_PHASE() { :; }
 printf '%s\n' "$SCENARIO" > "$EVENTS"
 PCT_STATE=stopped QM_STATE=running
@@ -91,6 +92,12 @@ RUN_PROXMOX_COMMAND() { "$@"; }
 RUN_PROXMOX_CAPTURE() { "$@"; }
 PROXMOX_TASK_GUARD_RECONCILE() {
   local kind=$1 target=$2 marker=${5:-} state original
+  GUARD_CALLS=$((GUARD_CALLS + 1))
+  if [[ "$SCENARIO" == vm-guard-reconcile-failure && "$GUARD_CALLS" -eq 2 ]]; then
+    PROXMOX_TASK_LAST_DIAGNOSTIC=active_mutation_operation_mismatch
+    printf 'guard rejected %s %s\n' "$kind" "$target" >> "$EVENTS"
+    return 1
+  fi
   if [[ "$kind" == lxc ]]; then state=$PCT_STATE; else state=$QM_STATE; fi
   if [[ "$marker" == stopped && "$state" != stopped ]]; then
     PROXMOX_TASK_LAST_DIAGNOSTIC=guest_stopped_state_unverified; return 1
@@ -149,7 +156,7 @@ source "$FUNCTION_FILE"
 case "$SCENARIO" in
   lxc-stopped-after-backup|lxc-stopped-after-backup-transient) CHECK_SINGLE_CONTAINER 984 ;;
   lxc-unsafe-restore) CHECK_SINGLE_CONTAINER 984 || : ;;
-  vm-original-stopped|vm-transient-restore) CHECK_VM_LIFECYCLE 983 ;;
+  vm-original-stopped|vm-transient-restore|vm-guard-reconcile-failure) CHECK_VM_LIFECYCLE 983 ;;
   vm-unsafe-restore) CHECK_VM_LIFECYCLE 983 || : ;;
 esac
 HARNESS
@@ -198,6 +205,16 @@ EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-unsafe-restore 
 grep -Fqx 'probe 2 unsafe' "$EVENTS_FILE"
 ! grep -Fq 'qm shutdown 983' "$EVENTS_FILE"
 grep -Fq 'restore_readiness_probe_failed:rc=41' "$EVENTS_FILE"
+
+EVENTS_FILE="$WORK_DIR/vm-guard-rejected.events"
+if EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-guard-reconcile-failure "$EVENTS_FILE" "$FUNCTIONS" 2>>"$EVENTS_FILE"; then
+  printf 'expected the restore task-guard rejection to fail the check\n' >&2
+  exit 1
+fi
+grep -Fqx 'guard rejected vm 983' "$EVENTS_FILE"
+grep -Fq 'PROXMOX_TASK_RECONCILIATION_REJECTED target=vm:983 reason=active_mutation_operation_mismatch rc=1' "$EVENTS_FILE"
+! grep -Fq 'qm shutdown 983' "$EVENTS_FILE"
+[[ $(grep -c '^probe ' "$EVENTS_FILE") -eq 2 ]]
 
 EVENTS_FILE="$WORK_DIR/vm.events"
 EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-original-stopped "$EVENTS_FILE" "$FUNCTIONS"

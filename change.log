@@ -24,8 +24,10 @@ Fixed:
   that state rather than treating vzdump's pre-backup state as the update's
   original lifecycle state.
 - Check recovery now reuses bounded guest-readiness retries immediately before
-  restoring a guest to stopped; shutdown and marker mismatches remain fail-safe
-  and their specific verification failure is recorded.
+  restoring a guest to stopped, but validates persistent Proxmox task guards
+  once outside the retry loop. Deterministic guard failures now retain their
+  specific cause instead of consuming the remote-check timeout budget; shutdown
+  and boot-marker checks remain fail-safe.
 - Stop-mode backups are now recognized as an authorized guest restart when
   the update job started an initially stopped LXC or VM. The changed boot
   identity is still accepted only after the guest is operational and the
