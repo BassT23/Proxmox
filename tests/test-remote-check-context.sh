@@ -33,6 +33,7 @@ UU_API_EXPECTED_TARGET_LOCAL=false
 REMOTE_COMMAND_CAPTURE=""
 TIMEOUT_WITH_ARTIFACT=false
 IMPORT_COUNT=0
+IMPORT_ARGS=""
 ERROR_RECORD=""
 
 resolve_remote_node_transport() {
@@ -77,7 +78,7 @@ timeout() {
 }
 STATUS_MODEL_INIT() { : > "$STATUS_MODEL_RECORD_FILE"; }
 STATUS_MODEL_RECORD() { ERROR_RECORD="$*"; }
-STATUS_MODEL_IMPORT_FILE() { IMPORT_COUNT=$((IMPORT_COUNT + 1)); return 0; }
+STATUS_MODEL_IMPORT_FILE() { IMPORT_COUNT=$((IMPORT_COUNT + 1)); IMPORT_ARGS="$*"; return 0; }
 single_check_result() { return 0; }
 finish_partial_status() { return 0; }
 record_remote_target_error() { ERROR_RECORD="$*"; return "${6:-1}"; }
@@ -95,6 +96,10 @@ remote_target_check 930 container node2 ignored-host
 [[ "$REMOTE_COMMAND_CAPTURE" == *'UU_API_EXPECTED_TARGET_LOCAL=remote'* ]]
 [[ "$REMOTE_COMMAND_CAPTURE" == *'STATUS_MODEL_DIAGNOSTICS_FILE='* ]]
 [[ "$REMOTE_COMMAND_CAPTURE" == *'UU_REMOTE_TARGET_CHECK_DIAGNOSTICS=true'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'UU_REMOTE_TARGET_CHECK_TARGET_ID=930'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'UU_REMOTE_TARGET_CHECK_TARGET_KIND=lxc'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'UU_REMOTE_TARGET_CHECK_TARGET_NODE=node2'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'export UU_REMOTE_TARGET_CHECK_QUIESCENCE=true'* ]]
 [[ "$REMOTE_COMMAND_CAPTURE" == *'UU_WORKER_COMMIT=unknown'* ]]
 [[ "$REMOTE_COMMAND_CAPTURE" == *'bash -s -- ccontainer 930 >/dev/null 2>'* ]]
 [[ "$REMOTE_COMMAND_CAPTURE" == *'cat '*'/status.json'* ]]
@@ -107,6 +112,9 @@ status_model_file=${status_model_file%;}
 }
 [[ "$status_model_file" == "${status_file%/status.json}/status-model.sh" ]] || {
   printf 'remote status model path does not match artifact: %s vs %s\n' "$status_model_file" "$status_file" >&2; exit 1;
+}
+[[ "$IMPORT_ARGS" == *'remote-target-check 930 lxc node2' ]] || {
+  printf 'remote status import did not receive target identity context: %s\n' "$IMPORT_ARGS" >&2; exit 1;
 }
 [[ "$REMOTE_COMMAND_CAPTURE" == *"if [[ -f $status_model_file ]]; then STATUS_MODEL_NODE=node2; STATUS_MODEL_FILE=$status_file;"* ]] || {
   printf 'status finalizer does not test the staged status-model script\n' >&2; exit 1;

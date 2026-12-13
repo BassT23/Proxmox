@@ -28,6 +28,11 @@ Fixed:
   once outside the retry loop. Deterministic guard failures now retain their
   specific cause instead of consuming the remote-check timeout budget; shutdown
   and boot-marker checks remain fail-safe.
+- Individual remote guest checks now carry a controller snapshot and an
+  owner-node quiescence proof into status import. Orphaned package reservations
+  are reconciled only for a fresh, identity-matched result with no active
+  updater or unresolved Proxmox task guard; changed or unproven state remains
+  fail-closed.
 - Stop-mode backups are now recognized as an authorized guest restart when
   the update job started an initially stopped LXC or VM. The changed boot
   identity is still accepted only after the guest is operational and the

@@ -1378,6 +1378,7 @@ shutil.rmtree(p)'
 
 remote_target_check() {
   local target="$1" kind="$2" node="$3" host="$4" mode remote_check_dir remote_config
+  local remote_target_type remote_quiescence_env
   local remote_tag_filter remote_cluster_target remote_runtime remote_qga remote_windows_update remote_status_model remote_internal_ssh remote_internal_conf remote_status_file
   local tag_filter_script target_runtime_file target_selection_script qga_helper windows_update_file internal_ssh_file internal_ssh_conf legacy_profile local_file transport_rc
   local remote_diagnostics_file remote_stderr_file worker_commit
@@ -1386,6 +1387,10 @@ remote_target_check() {
   local remote_expected_kind="${UU_API_EXPECTED_TARGET_KIND:-}" remote_expected_node="${UU_API_EXPECTED_TARGET_NODE:-}"
   local -a ssh_args=("${REMOTE_NODE_ARGS[@]:-}")
   mode=$([[ "$kind" == container ]] && printf ccontainer || printf cvm)
+  remote_target_type=$([[ "$kind" == container ]] && printf lxc || printf vm)
+  printf -v remote_quiescence_env \
+    'UU_REMOTE_TARGET_CHECK_QUIESCENCE=true UU_REMOTE_TARGET_CHECK_TARGET_ID=%q UU_REMOTE_TARGET_CHECK_TARGET_KIND=%q UU_REMOTE_TARGET_CHECK_TARGET_NODE=%q ' \
+    "$target" "$remote_target_type" "$node"
   if ! resolve_remote_node_transport "$node" "$host"; then
     record_remote_target_error "$target" "$kind" "$node" SSH_UNREACHABLE "Could not resolve SSH transport for node $node" 1
     return 1
@@ -1505,12 +1510,12 @@ remote_target_check() {
       }
   fi
   # shellcheck disable=SC2016
-  printf -v remote_command 'printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=worker_start node=%%s commit=%%s\\n" %q %q %q >> %q; LOCAL_FILES=%q CONFIG_FILE=%q TAG_FILTER_FILE=%q CLUSTER_TARGET_FILE=%q TARGET_RUNTIME_FILE=%q PACKAGE_COUNT_SCRIPT=%q QGA_EXEC_SCRIPT=%q INTERNAL_SSH_FILE=%q INTERNAL_SSH_CONFIG_FILE=%q STATUS_MODEL_NODE=%q STATUS_MODEL_SCRIPT=%q STATUS_MODEL_FILE=%q STATUS_MODEL_RECORD_FILE=%q STATUS_MODEL_DIAGNOSTICS_FILE=%q UU_REMOTE_TARGET_CHECK_DIAGNOSTICS=true UU_WORKER_COMMIT=%q UU_JOB_SOURCE=%q UU_NONINTERACTIVE=%q UU_SCHEDULED_CHECK=%q UU_API_ACTION=%q UU_API_EXPECTED_TARGET_ID=%q UU_API_EXPECTED_TARGET_KIND=%q UU_API_EXPECTED_TARGET_NODE=%q UU_API_EXPECTED_TARGET_LOCAL=remote UU_DEFER_NOTIFICATION=true UU_REMOTE_DEFER_STATUS_FINISH=true UU_SINGLE_TARGET_CHECK=true STATUS_MODEL_PARTIAL=true bash -s -- %q %q >/dev/null 2> %q; remote_rc=$?; stderr_bytes=$(wc -c < %q 2>/dev/null || printf 0); printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=worker_end rc=%%s stderr_bytes=%%s\\n" %q "$remote_rc" "$stderr_bytes" >> %q; finish_rc=0; finish_error=0; printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=status_finish_start\\n" %q >> %q; if [[ -f %q ]]; then STATUS_MODEL_NODE=%q; STATUS_MODEL_FILE=%q; STATUS_MODEL_RECORD_FILE=%q; . %q; STATUS_MODEL_DIAGNOSTICS_FILE=%q; STATUS_MODEL_DIAGNOSTIC "REMOTE_TARGET_CHECK_PHASE target=%q phase=status_finish_worker_commit commit=%q"; STATUS_MODEL_FINISH >/dev/null 2> %q || { finish_rc=$?; finish_error=1; }; else finish_rc=88; finish_error=1; fi; printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=status_finish_end rc=%%s error=%%s\\n" %q "$finish_rc" "$finish_error" >> %q; if [[ ! -s %q ]]; then printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=artifact_missing rc=86\\n" %q >> %q; grep -E "^REMOTE_TARGET_CHECK_PHASE " %q >&2 2>/dev/null || true; printf "Remote guest status was not produced for %%s.\\n" %q >&2; exit 86; fi; grep -E "^REMOTE_TARGET_CHECK_PHASE " %q >&2 2>/dev/null || true; cat %q; rm -rf -- %q; if [[ "$finish_rc" -ne 0 ]]; then exit "$finish_rc"; fi; exit "$remote_rc"' \
+  printf -v remote_command 'printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=worker_start node=%%s commit=%%s\\n" %q %q %q >> %q; LOCAL_FILES=%q CONFIG_FILE=%q TAG_FILTER_FILE=%q CLUSTER_TARGET_FILE=%q TARGET_RUNTIME_FILE=%q PACKAGE_COUNT_SCRIPT=%q QGA_EXEC_SCRIPT=%q INTERNAL_SSH_FILE=%q INTERNAL_SSH_CONFIG_FILE=%q STATUS_MODEL_NODE=%q STATUS_MODEL_SCRIPT=%q STATUS_MODEL_FILE=%q STATUS_MODEL_RECORD_FILE=%q STATUS_MODEL_DIAGNOSTICS_FILE=%q UU_REMOTE_TARGET_CHECK_DIAGNOSTICS=true %s UU_WORKER_COMMIT=%q UU_JOB_SOURCE=%q UU_NONINTERACTIVE=%q UU_SCHEDULED_CHECK=%q UU_API_ACTION=%q UU_API_EXPECTED_TARGET_ID=%q UU_API_EXPECTED_TARGET_KIND=%q UU_API_EXPECTED_TARGET_NODE=%q UU_API_EXPECTED_TARGET_LOCAL=remote UU_DEFER_NOTIFICATION=true UU_REMOTE_DEFER_STATUS_FINISH=true UU_SINGLE_TARGET_CHECK=true STATUS_MODEL_PARTIAL=true bash -s -- %q %q >/dev/null 2> %q; remote_rc=$?; stderr_bytes=$(wc -c < %q 2>/dev/null || printf 0); printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=worker_end rc=%%s stderr_bytes=%%s\\n" %q "$remote_rc" "$stderr_bytes" >> %q; finish_rc=0; finish_error=0; printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=status_finish_start\\n" %q >> %q; if [[ -f %q ]]; then STATUS_MODEL_NODE=%q; STATUS_MODEL_FILE=%q; STATUS_MODEL_RECORD_FILE=%q; . %q; STATUS_MODEL_DIAGNOSTICS_FILE=%q; export %s; STATUS_MODEL_DIAGNOSTIC "REMOTE_TARGET_CHECK_PHASE target=%q phase=status_finish_worker_commit commit=%q"; STATUS_MODEL_FINISH >/dev/null 2> %q || { finish_rc=$?; finish_error=1; }; else finish_rc=88; finish_error=1; fi; printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=status_finish_end rc=%%s error=%%s\\n" %q "$finish_rc" "$finish_error" >> %q; if [[ ! -s %q ]]; then printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=artifact_missing rc=86\\n" %q >> %q; grep -E "^REMOTE_TARGET_CHECK_PHASE " %q >&2 2>/dev/null || true; printf "Remote guest status was not produced for %%s.\\n" %q >&2; exit 86; fi; grep -E "^REMOTE_TARGET_CHECK_PHASE " %q >&2 2>/dev/null || true; cat %q; rm -rf -- %q; if [[ "$finish_rc" -ne 0 ]]; then exit "$finish_rc"; fi; exit "$remote_rc"' \
     "$target" "$node" "$worker_commit" "$remote_diagnostics_file" \
     "$remote_check_dir" "$remote_config" "$remote_tag_filter" "$remote_cluster_target" \
     "$remote_runtime" "$remote_package_count" "$remote_qga" "$remote_internal_ssh" "$remote_internal_conf" "$node" "$remote_status_model" "$remote_status_file" \
-    "$remote_status_file.records" "$remote_diagnostics_file" "$worker_commit" "$remote_job_source" "$remote_noninteractive" "$remote_scheduled_check" "$remote_api_action" "$remote_expected_id" "$remote_expected_kind" "$remote_expected_node" "$mode" "$target" "$remote_stderr_file" "$remote_stderr_file" \
-    "$target" "$remote_diagnostics_file" "$target" "$remote_diagnostics_file" "$remote_status_model" "$node" "$remote_status_file" "$remote_status_file.records" "$remote_status_model" "$remote_diagnostics_file" "$target" "$worker_commit" "$remote_check_dir/status-finish.error" "$target" "$remote_diagnostics_file" \
+    "$remote_status_file.records" "$remote_diagnostics_file" "$remote_quiescence_env" "$worker_commit" "$remote_job_source" "$remote_noninteractive" "$remote_scheduled_check" "$remote_api_action" "$remote_expected_id" "$remote_expected_kind" "$remote_expected_node" "$mode" "$target" "$remote_stderr_file" "$remote_stderr_file" \
+    "$target" "$remote_diagnostics_file" "$target" "$remote_diagnostics_file" "$remote_status_model" "$node" "$remote_status_file" "$remote_status_file.records" "$remote_status_model" "$remote_diagnostics_file" "$remote_quiescence_env" "$target" "$worker_commit" "$remote_check_dir/status-finish.error" "$target" "$remote_diagnostics_file" \
     "$remote_status_file" "$target" "$remote_diagnostics_file" "$remote_diagnostics_file" "$target" "$remote_diagnostics_file" "$remote_status_file" "$remote_check_dir"
   timeout "${UU_CHECK_REMOTE_NODE_TIMEOUT:-300}" ssh "${ssh_args[@]}" -p "$port" "$user@$host" \
     "$remote_command" < "$CHECK_SCRIPT" > "$local_file"
@@ -1568,7 +1573,7 @@ PY
   fi
   # A filtered single-guest handback is not a host cluster check and does not
   # participate in host mutation-marker reconciliation.
-  if ! STATUS_MODEL_IMPORT_FILE "${local_file}.filtered" 2>/dev/null; then
+  if ! STATUS_MODEL_IMPORT_FILE "${local_file}.filtered" remote-target-check "$target" "$remote_target_type" "$node" 2>/dev/null; then
     rm -f -- "$local_file" "${local_file}.filtered"
     record_remote_target_error "$target" "$kind" "$node" REMOTE_STATUS_IMPORT_FAILED "Could not import remote guest status for $target" 1
     return 1

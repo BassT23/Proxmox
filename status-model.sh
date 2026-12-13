@@ -610,18 +610,32 @@ PY
 
 STATUS_MODEL_IMPORT_FILE() {
   local import_file="$1" import_context="${2:-}"
+  local expected_target_id="${3:-}" expected_target_type="${4:-}" expected_target_node="${5:-}"
   local import_has_host=false
-  import_has_host=$(python3 - "$import_file" "$STATUS_MODEL_RECORD_FILE" "$STATUS_MODEL_GENERATION_FILE" "$import_context" <<'PY'
+  import_has_host=$(python3 - "$import_file" "$STATUS_MODEL_RECORD_FILE" "$STATUS_MODEL_GENERATION_FILE" \
+    "$import_context" "$expected_target_id" "$expected_target_type" "$expected_target_node" <<'PY'
 import base64
 import json
+import re
 import sys
 
-import_file, record_file, generation_file, import_context = sys.argv[1:]
+import_file, record_file, generation_file, import_context, expected_target_id, expected_target_type, expected_target_node = sys.argv[1:]
 with open(import_file, encoding="utf-8") as source:
     payload = json.load(source)
 
 controller_snapshots = {}
-if import_context == "cluster-check":
+remote_target_check_context = None
+if import_context == "remote-target-check":
+    if (not re.fullmatch(r"[0-9]{1,9}", expected_target_id) or
+            expected_target_type not in {"lxc", "vm"} or
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", expected_target_node)):
+        raise ValueError("remote target-check identity context is invalid")
+    remote_target_check_context = {
+        "id": expected_target_id,
+        "type": expected_target_type,
+        "node": expected_target_node,
+    }
+if import_context in {"cluster-check", "remote-target-check"}:
     try:
         with open(generation_file, encoding="utf-8") as source:
             snapshot_payload = json.load(source)
@@ -633,6 +647,12 @@ if import_context == "cluster-check":
 targets = payload.get("targets") if isinstance(payload, dict) else None
 if not isinstance(targets, list):
     raise ValueError("status file has no target list")
+if remote_target_check_context is not None:
+    if (len(targets) != 1 or not isinstance(targets[0], dict) or
+            targets[0].get("id") != expected_target_id or
+            targets[0].get("type") != expected_target_type or
+            targets[0].get("node") != expected_target_node):
+        raise ValueError("remote target-check artifact identity mismatch")
 has_host = False
 
 def normalize_skip_reason(value):
@@ -739,6 +759,14 @@ with open(record_file, "a", encoding="utf-8") as records:
                 # the remote check. The merge can therefore reject a result
                 # if a new reservation replaced the old one in flight.
                 metadata["controller_check_snapshot"] = snapshot
+        elif import_context == "remote-target-check":
+            snapshot = controller_snapshots.get(expected_target_id)
+            if isinstance(snapshot, dict):
+                metadata["controller_check_snapshot"] = snapshot
+            # This context is created by the controller only after validating
+            # the single returned target against the requested canonical
+            # identity. It is not accepted from remote JSON.
+            metadata["remote_target_check_context"] = remote_target_check_context
         fields.append(encode(json.dumps(metadata, separators=(",", ":"))))
         records.write("\t".join(fields) + "\n")
 print("true" if has_host else "false")
@@ -902,12 +930,75 @@ print(f"{'true' if host_found else 'false'}\t{fresh_count}\t{completed_operation
 PY
 }
 
+# Validate the one fresh guest record emitted by an isolated remote-target
+# check before the owner node's mutation-quiescence probe may authorize it.
+STATUS_MODEL_REMOTE_TARGET_CHECK_CONTEXT() {
+  python3 - "${1:-$STATUS_MODEL_RECORD_FILE}" "$2" "$3" "$4" <<'PY'
+import base64
+import json
+import re
+import sys
+
+record_file, target_id, target_type, target_node = sys.argv[1:]
+reason = "record_unreadable"
+count = "unknown"
+try:
+    with open(record_file, encoding="utf-8") as source:
+        lines = [line.rstrip("\n") for line in source if line.strip()]
+    if len(lines) != 1:
+        reason = "record_count_mismatch"
+    else:
+        fields = lines[0].split("\t")
+        if len(fields) not in (16, 17, 18, 19, 20):
+            reason = "record_field_count"
+        else:
+            values = [base64.b64decode(value.encode("ascii"), validate=True).decode("utf-8")
+                      for value in fields]
+            record_id, record_type, _transport, reachable, _os, _updater, updates, _reboot, \
+                check_status, error_code, error_message, node = values[:12]
+            metadata = {}
+            for value in values[16:]:
+                try:
+                    candidate = json.loads(value)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(candidate, dict) and "package_checked_at" in candidate:
+                    metadata = candidate
+            if record_id != target_id or record_type != target_type or node != target_node:
+                reason = "record_identity_mismatch"
+            elif (not re.fullmatch(r"[0-9]{1,9}", target_id) or target_type not in {"lxc", "vm"} or
+                  not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", target_node)):
+                reason = "requested_identity_invalid"
+            elif reachable != "true" or check_status not in {"ok", "updates_available"}:
+                reason = "package_result_not_successful"
+            elif error_code or error_message or not re.fullmatch(r"[0-9]+", updates or ""):
+                reason = "package_result_invalid"
+            elif (metadata.get("package_checked_at") != "now" or
+                  metadata.get("package_data_invalidated") is not False or
+                  type(metadata.get("package_check_generation")) is not int or
+                  metadata.get("package_check_generation") < 0 or
+                  metadata.get("package_check_started_during_mutation") is not False):
+                reason = "package_provenance_incomplete"
+            else:
+                reason = "none"
+                count = updates
+except (OSError, UnicodeError, ValueError, TypeError, base64.binascii.Error):
+    reason = "record_unreadable"
+print(f"{'true' if reason == 'none' else 'false'}\t{count}\t{reason}")
+PY
+}
+
 STATUS_MODEL_FINISH() {
   local status_file="$STATUS_MODEL_FILE" record_file="$STATUS_MODEL_RECORD_FILE"
   local generation_file="$STATUS_MODEL_GENERATION_FILE"
   local status_lock_file="${status_file}.lock" status_lock_fd
   local local_package_mutation_quiescent=false
   local finish_context="" host_record_state=unknown fresh_package_count=unknown
+  local remote_target_context=false remote_target_fresh_package_count=unknown
+  local remote_target_context_reason=not_requested remote_target_quiescence=false
+  local remote_target_id="${UU_REMOTE_TARGET_CHECK_TARGET_ID:-}"
+  local remote_target_type="${UU_REMOTE_TARGET_CHECK_TARGET_KIND:-}"
+  local remote_target_node="${UU_REMOTE_TARGET_CHECK_TARGET_NODE:-}"
   local persisted_completed_operation_id=none operation_id_state=unknown
   local completed_operation_id="${STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID:-}"
   local quiescence_executed=false quiescence_result=skipped quiescence_reason=no_host_record
@@ -933,6 +1024,21 @@ STATUS_MODEL_FINISH() {
       operation_id_state=conflict
     fi
   fi
+  if [[ "${UU_REMOTE_TARGET_CHECK_QUIESCENCE:-false}" == true ]]; then
+    local remote_target_context_output=""
+    remote_target_context_output=$(STATUS_MODEL_REMOTE_TARGET_CHECK_CONTEXT \
+      "$record_file" "$remote_target_id" "$remote_target_type" "$remote_target_node") || \
+      remote_target_context_output=$'false\tunknown\tcontext_validation_failed'
+    IFS=$'\t' read -r remote_target_context remote_target_fresh_package_count \
+      remote_target_context_reason <<< "$remote_target_context_output" || true
+    if [[ "$remote_target_context" == true ]]; then
+      if STATUS_MODEL_PACKAGE_MUTATION_QUIESCENT /proc "$completed_operation_id"; then
+        remote_target_quiescence=true
+      else
+        remote_target_context_reason=owner_node_mutation_unproven
+      fi
+    fi
+  fi
   if [[ "$host_record_state" != false ]]; then
     quiescence_executed=true
     quiescence_reason=systemd_or_process_state_unproven
@@ -950,9 +1056,42 @@ STATUS_MODEL_FINISH() {
     "$quiescence_executed" "$host_record_state" \
     "${STATUS_MODEL_HAS_HOST_RECORD:-false}" "$quiescence_result" "$fresh_package_count" \
     "$operation_id_state" "$quiescence_reason" >&2
+  if [[ "${UU_REMOTE_TARGET_CHECK_QUIESCENCE:-false}" == true ]]; then
+    local remote_target_diag_target remote_target_diag_type remote_target_diag_node
+    remote_target_diag_target="$remote_target_id"
+    remote_target_diag_type="$remote_target_type"
+    remote_target_diag_node="$remote_target_node"
+    [[ "$remote_target_diag_target" =~ ^[0-9]{1,9}$ ]] || remote_target_diag_target=unknown
+    [[ "$remote_target_diag_type" =~ ^(lxc|vm)$ ]] || remote_target_diag_type=unknown
+    [[ "$remote_target_diag_node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || remote_target_diag_node=unknown
+    printf 'STATUS_MODEL_REMOTE_TARGET_QUIESCENCE executed=%s target_record=%s target=%s type=%s node=%s result=%s fresh_package_count=%s reason=%s\n' \
+      "$([[ "$remote_target_context" == true ]] && printf true || printf false)" \
+      "$([[ "$remote_target_context" == true ]] && printf true || printf false)" \
+      "$remote_target_diag_target" "$remote_target_diag_type" "$remote_target_diag_node" \
+      "$([[ "$remote_target_quiescence" == true ]] && printf proven || printf unproven)" \
+      "$remote_target_fresh_package_count" "$remote_target_context_reason" >&2
+    if [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]]; then
+      printf 'STATUS_MODEL_REMOTE_TARGET_QUIESCENCE executed=%s target_record=%s target=%s type=%s node=%s result=%s fresh_package_count=%s reason=%s\n' \
+        "$([[ "$remote_target_context" == true ]] && printf true || printf false)" \
+        "$([[ "$remote_target_context" == true ]] && printf true || printf false)" \
+        "$remote_target_diag_target" "$remote_target_diag_type" "$remote_target_diag_node" \
+        "$([[ "$remote_target_quiescence" == true ]] && printf proven || printf unproven)" \
+        "$remote_target_fresh_package_count" "$remote_target_context_reason" \
+        >> "$STATUS_MODEL_DIAGNOSTICS_FILE" 2>/dev/null || true
+      printf 'REMOTE_TARGET_CHECK_PHASE target=%s phase=package_quiescence_end executed=%s target_record=%s type=%s node=%s result=%s fresh_package_count=%s reason=%s\n' \
+        "$remote_target_diag_target" \
+        "$([[ "$remote_target_context" == true ]] && printf true || printf false)" \
+        "$([[ "$remote_target_context" == true ]] && printf true || printf false)" \
+        "$remote_target_diag_type" "$remote_target_diag_node" \
+        "$([[ "$remote_target_quiescence" == true ]] && printf proven || printf unproven)" \
+        "$remote_target_fresh_package_count" "$remote_target_context_reason" \
+        >> "$STATUS_MODEL_DIAGNOSTICS_FILE" 2>/dev/null || true
+    fi
+  fi
   python3 - "$record_file" "$status_file" "${STATUS_MODEL_PARTIAL:-false}" \
     "$local_package_mutation_quiescent" "$generation_file" \
-    "${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}" <<'PY'
+    "${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}" \
+    "$remote_target_quiescence" "$remote_target_id" "$remote_target_type" "$remote_target_node" <<'PY'
 import base64
 import copy
 import json
@@ -962,8 +1101,10 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
-record_file, status_file, partial, local_package_mutation_quiescent, generation_file, task_guard_dir = sys.argv[1:]
+record_file, status_file, partial, local_package_mutation_quiescent, generation_file, task_guard_dir, \
+    remote_target_quiescence, remote_target_id, remote_target_type, remote_target_node = sys.argv[1:]
 local_package_mutation_quiescent = local_package_mutation_quiescent == "true"
+remote_target_quiescence = remote_target_quiescence == "true"
 generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 targets = {}
 existing_targets = {}
@@ -1139,10 +1280,19 @@ def controller_snapshot_validation_reason(snapshot, existing_record, checked_at)
     if not isinstance(existing_record, dict):
         return "target_missing"
     target_id = existing_record.get("id")
+    target_type = existing_record.get("type")
     node = existing_record.get("node")
-    if (snapshot.get("target_id") != target_id or snapshot.get("target_type") != "host"
-            or existing_record.get("type") != "host" or not isinstance(node, str) or not node
-            or snapshot.get("node") != node or target_id != f"host:{node}"):
+    valid_target_identity = (
+        target_type == "host" and target_id == f"host:{node}"
+        if isinstance(node, str) and node else False
+    )
+    if target_type in {"lxc", "vm"}:
+        valid_target_identity = (
+            isinstance(target_id, str) and re.fullmatch(r"[0-9]{1,9}", target_id) is not None and
+            isinstance(node, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", node) is not None
+        )
+    if (snapshot.get("target_id") != target_id or snapshot.get("target_type") != target_type
+            or not valid_target_identity or snapshot.get("node") != node):
         return "identity_mismatch"
     captured_at = valid_timestamp(snapshot.get("captured_at"))
     checked_stamp = valid_timestamp(checked_at)
@@ -1246,6 +1396,7 @@ with open(record_file, encoding="utf-8") as records:
         imported_package_mutation_quiescent_present = False
         imported_package_mutation_quiescent_at = None
         controller_check_snapshot = None
+        imported_remote_target_check_context = None
         imported_status_metadata = False
 
         def parse_json_field(value):
@@ -1270,6 +1421,7 @@ with open(record_file, encoding="utf-8") as records:
                                        "package_mutation_quiescent",
                                        "package_mutation_quiescent_present",
                                        "package_mutation_quiescent_at",
+                                       "remote_target_check_context",
                                        "controller_check_snapshot",
                                        "packages", "packages_present"}):
                 return None, None, None, parsed
@@ -1330,6 +1482,7 @@ with open(record_file, encoding="utf-8") as records:
                 ) is True
                 imported_package_mutation_quiescent_at = metadata.get("package_mutation_quiescent_at")
                 controller_check_snapshot = metadata.get("controller_check_snapshot")
+                imported_remote_target_check_context = metadata.get("remote_target_check_context")
                 imported_status_metadata = metadata.get("source") == "status_import"
             cursor += 1
         else:
@@ -1363,6 +1516,7 @@ with open(record_file, encoding="utf-8") as records:
                     ) is True
                     imported_package_mutation_quiescent_at = metadata.get("package_mutation_quiescent_at")
                     controller_check_snapshot = metadata.get("controller_check_snapshot")
+                    imported_remote_target_check_context = metadata.get("remote_target_check_context")
                     imported_status_metadata = metadata.get("source") == "status_import"
                 cursor += 1
             elif cursor < len(optional_fields):
@@ -1401,6 +1555,7 @@ with open(record_file, encoding="utf-8") as records:
                     ) is True
                     imported_package_mutation_quiescent_at = metadata.get("package_mutation_quiescent_at")
                     controller_check_snapshot = metadata.get("controller_check_snapshot")
+                    imported_remote_target_check_context = metadata.get("remote_target_check_context")
                     imported_status_metadata = metadata.get("source") == "status_import"
                 elif imported_last_update is None:
                     imported_last_update = candidate_last
@@ -1563,12 +1718,21 @@ with open(record_file, encoding="utf-8") as records:
             controller_snapshot, existing_record, package_timestamp
         )
         controller_snapshot_unchanged = controller_snapshot_reason == "none"
+        remote_target_check_context_valid = (
+            imported_status_metadata and
+            isinstance(imported_remote_target_check_context, dict) and
+            imported_remote_target_check_context == {
+                "id": target_id, "type": target_type, "node": node,
+            }
+        )
         if imported_status_metadata:
             package_quiescence_proven = (
                 imported_package_mutation_quiescent_present and
                 imported_package_mutation_quiescent is True and
                 imported_package_mutation_quiescent_at == package_timestamp
             )
+            if target_type in {"lxc", "vm"}:
+                package_quiescence_proven = package_quiescence_proven and remote_target_check_context_valid
         else:
             package_quiescence_proven = target_type == "host" and local_package_mutation_quiescent
         imported_provenance_valid = (
@@ -1640,8 +1804,17 @@ with open(record_file, encoding="utf-8") as records:
             imported_package_data_invalidated_present and imported_package_data_invalidated is False and
             imported_provenance_valid and fresh_after_invalidation
         )
+        remote_guest_quiescent_invalidation_clear = (
+            imported_status_metadata and target_type in {"lxc", "vm"} and
+            remote_target_check_context_valid and existing_invalidated and package_result_ok and
+            package_quiescence_proven and controller_snapshot_unchanged and
+            incoming_started_during_mutation is False and
+            imported_package_data_invalidated_present and imported_package_data_invalidated is False and
+            imported_provenance_valid and fresh_after_invalidation
+        )
         quiescent_invalidation_clear = (
-            local_quiescent_invalidation_clear or remote_quiescent_invalidation_clear
+            local_quiescent_invalidation_clear or remote_quiescent_invalidation_clear or
+            remote_guest_quiescent_invalidation_clear
         )
         # Controller and remote workers maintain independent generations. A
         # matching number is therefore only meaningful for a local check.
@@ -1683,7 +1856,23 @@ with open(record_file, encoding="utf-8") as records:
             invalidation_clear_allowed and
             not task_guard_blocked
         )
-        if target_type == "host" and (existing_invalidated or imported_status_metadata and package_result_ok):
+        remote_target_quiescence_valid = (
+            remote_target_quiescence and
+            target_id == remote_target_id and target_type == remote_target_type and
+            node == remote_target_node and package_result_safe and package_result_ok and
+            incoming_started_during_mutation is False and package_timestamp is not None and
+            not task_guard_blocked
+        )
+        if remote_target_quiescence_valid:
+            # This proof is emitted only after the remote check finalizer has
+            # verified the owner-node process/systemd state and this merge has
+            # verified that the guest's persisted Proxmox task guard is
+            # terminal and the target identity matches the request.
+            record["package_mutation_quiescent"] = True
+            record["package_mutation_quiescent_at"] = package_timestamp
+        if target_type in {"host", "lxc", "vm"} and (
+            existing_invalidated or imported_status_metadata and package_result_ok
+        ):
             if not existing_invalidated:
                 reconciliation = "not_required"
                 reconciliation_reason = "none"
@@ -1765,7 +1954,7 @@ with open(record_file, encoding="utf-8") as records:
                 # Do not retain a stale operation ID that could make the
                 # repaired target look reserved again.
                 record.pop("package_mutation_operation_id", None)
-            if target_type == "host" and package_quiescence_proven:
+            if target_type in {"host", "lxc", "vm"} and package_quiescence_proven:
                 record["package_mutation_quiescent"] = True
                 record["package_mutation_quiescent_at"] = package_timestamp
             normalized_packages = normalize_packages(
