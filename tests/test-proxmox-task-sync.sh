@@ -379,12 +379,9 @@ done
 prepare_recovery_guard() {
   local target="$1" operation="$2" kind="${3:-lxc}" verb="${4:-snapshot}" original="${5:-running}"
   export FIXTURE_RECOVERY_TARGET FIXTURE_RECOVERY_UPID
-  PROXMOX_TASK_GUARD_FILE="$UU_PROXMOX_TASK_GUARD_DIR/target-$target.json"
-  PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
-  PROXMOX_TASK_GUARD_OWNER_NODE=node1
-  PROXMOX_TASK_GUARD_ORIGINAL_STATE="$original"
-  PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=''
-  PROXMOX_TASK_GUARD_WRITE "$kind" "$target" "$verb" submitting '' ''
+  UU_PROXMOX_TASK_OPERATION_ID="$operation"
+  FIXTURE_PVE_GUEST_STATE="$original" \
+    PROXMOX_TASK_GUARD_PREPARE "$kind" "$target" "$verb"
 }
 
 read_guard_field() {
@@ -418,6 +415,7 @@ PY
 FIXTURE_MUTATION_TARGET=900
 mutation_operation=uu-op-20261212T120010000000000-900-51
 PACKAGE_MUTATION_OPERATIONS["$FIXTURE_MUTATION_TARGET|lxc|node1"]="$mutation_operation"
+[[ "${PACKAGE_MUTATION_OPERATIONS["$FIXTURE_MUTATION_TARGET|lxc|node1"]}" == "$mutation_operation" ]]
 write_fixture_status_record "$FIXTURE_MUTATION_TARGET" "$mutation_operation"
 export UU_PROXMOX_TASK_OPERATION_ID=uu-op-20261212T120009000000000-899-50
 FIXTURE_MODE=ok RUN_PROXMOX_COMMAND pct start "$FIXTURE_MUTATION_TARGET" >"$WORK_DIR/mutation-start" 2>&1
