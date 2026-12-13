@@ -43,6 +43,7 @@ CHECK_RECONCILE_EXISTING_TASK() {
   CHECK_RECOVERED_TASK_BOOT_MARKER=""
   return 0
 }
+CHECK_REMOTE_TARGET_PHASE() { :; }
 CHECK_RECORD_LIFECYCLE_FAILURE() { record "lifecycle-failure $*"; return 1; }
 guest_id_matches() { return 1; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }

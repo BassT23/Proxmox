@@ -386,6 +386,19 @@ REMOTE_TRACE() {
   [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]] || printf 'REMOTE_TRACE %s\n' "$*" >&2
 }
 
+# The individual remote-target check keeps machine-readable status on stdout
+# and writes bounded execution phases to a separate diagnostics sidecar.
+# Values passed here are deliberately limited to stable tokens and numeric
+# return codes; never copy command output, credentials, or package URLs.
+CHECK_REMOTE_TARGET_PHASE() {
+  [[ "${UU_REMOTE_TARGET_CHECK_DIAGNOSTICS:-false}" == true ]] || return 0
+  local phase="${1:-unknown}" detail="${2:-}" target="${VM:-unknown}"
+  [[ "$phase" =~ ^[a-z0-9_]+$ ]] || phase=invalid
+  [[ "$target" =~ ^[0-9]{1,9}$ ]] || target=unknown
+  [[ -z "$detail" || ( ${#detail} -le 192 && "$detail" =~ ^[A-Za-z0-9_.=:-]+([[:space:]]+[A-Za-z0-9_.=:-]+)*$ ) ]] || detail=invalid
+  STATUS_MODEL_DIAGNOSTIC "REMOTE_TARGET_CHECK_PHASE target=$target phase=$phase${detail:+ }$detail"
+}
+
 # Tag filter
 TAG_FILTER_FILE="${TAG_FILTER_FILE:-$LOCAL_FILES/tag-filter.sh}"
 USE_INTERNAL_TARGET_SELECTION="${USE_INTERNAL_TARGET_SELECTION:-false}"
@@ -1974,19 +1987,23 @@ CHECK_RECOVERED_TASK_BOOT_MARKER=""
 # competing-task, and controller-snapshot validation.
 CHECK_RECONCILE_EXISTING_TASK() {
   local kind="$1" target="$2" guard_dir="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}"
-  local guard_file="$guard_dir/target-$target.json" status="" probe="" rc=0 owner
+  local guard_file="$guard_dir/target-$target.json" status="" probe="" rc=0 owner status_rc=0
   CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown
   CHECK_RECOVERED_TASK_BOOT_MARKER=""
   [[ -e "$guard_file" || -L "$guard_file" ]] || return 0
+  CHECK_REMOTE_TARGET_PHASE task_reconcile_pve_state_start
   case "$kind" in
-    lxc) status=$(timeout 10 pct status "$target" 2>/dev/null) || status= ;;
-    vm) status=$(timeout 10 qm status "$target" 2>/dev/null) || status= ;;
+    lxc) status=$(timeout 10 pct status "$target" 2>/dev/null) || { status_rc=$?; status=; } ;;
+    vm) status=$(timeout 10 qm status "$target" 2>/dev/null) || { status_rc=$?; status=; } ;;
     *) return 2 ;;
   esac
+  CHECK_REMOTE_TARGET_PHASE task_reconcile_pve_state_end "rc=$status_rc state=$([[ "$status" == 'status: running' ]] && printf running || [[ "$status" == 'status: stopped' ]] && printf stopped || printf unknown)"
   owner="${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}"
+  CHECK_REMOTE_TARGET_PHASE task_reconcile_guard_start
   case "$status" in
     'status: stopped')
       PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "" "$owner" stopped || {
+        CHECK_REMOTE_TARGET_PHASE task_reconcile_guard_end "rc=44 reason=${PROXMOX_TASK_LAST_DIAGNOSTIC:-unverified}"
         printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=%s\n' \
           "$kind" "$target" "${PROXMOX_TASK_LAST_DIAGNOSTIC:-guest_stopped_state_unverified}" >&2
         return 44
@@ -1996,24 +2013,29 @@ CHECK_RECONCILE_EXISTING_TASK() {
     'status: running')
       probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_READINESS_ONLY "$kind" "$target") || {
         rc=$?
+        CHECK_REMOTE_TARGET_PHASE task_reconcile_readiness_end "rc=$rc reason=unverified"
         printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=guest_readiness_unverified rc=%s\n' \
           "$kind" "$target" "$rc" >&2
         return "$rc"
       }
       CHECK_RECOVERED_TASK_BOOT_MARKER="${probe##*|}"
+      CHECK_REMOTE_TARGET_PHASE task_reconcile_guard_marker_ready
       PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "" "$owner" \
         "$CHECK_RECOVERED_TASK_BOOT_MARKER" || {
+        CHECK_REMOTE_TARGET_PHASE task_reconcile_guard_end "rc=44 reason=${PROXMOX_TASK_LAST_DIAGNOSTIC:-unverified}"
         printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=%s\n' \
           "$kind" "$target" "${PROXMOX_TASK_LAST_DIAGNOSTIC:-task_unverified}" >&2
         return 44
       }
       ;;
     *)
+      CHECK_REMOTE_TARGET_PHASE task_reconcile_guard_end "rc=44 reason=guest_state_unverified"
       printf 'PROXMOX_TASK_RECONCILIATION_REJECTED target=%s:%s reason=guest_state_unverified\n' \
         "$kind" "$target" >&2
       return 44
       ;;
   esac
+  CHECK_REMOTE_TARGET_PHASE task_reconcile_guard_end "rc=0 verb=${PROXMOX_TASK_LAST_VERB:-unknown}"
   CHECK_RECOVERED_TASK_ORIGINAL_STATE="${PROXMOX_TASK_LAST_ORIGINAL_STATE:-unknown}"
   if [[ "$status" == 'status: stopped' && "${PROXMOX_TASK_LAST_VERB:-}" == vzdump ]]; then
     # A backup guard records the guest state when vzdump was submitted, which
@@ -2292,7 +2314,7 @@ VM_CHECK_START () {
 CHECK_VM_LIFECYCLE () {
   local target="$1" status check_rc=0 lifecycle_failure=0 lifecycle_message="" resolved_guest_name
   local lifecycle_probe lifecycle_marker="" paused_marker="" ssh_configured=false ssh_state=3
-  local should_start=false restore_stopped=false
+  local should_start=false restore_stopped=false status_rc=0
   STATUS_MODEL_GUEST_NAME="$target"
   if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
     STATUS_MODEL_CAPTURE_TARGET_GENERATION "$target" || true
@@ -2315,7 +2337,9 @@ CHECK_VM_LIFECYCLE () {
   SSH_START_DELAY_TIME=$(SANITIZE_NUMBER "${VM_START_DELAY:-45}")
   SSH_START_DELAY_TIME=${SSH_START_DELAY_TIME:-45}
   VM="$target"
-  STATUS=$(qm status "$VM")
+  CHECK_REMOTE_TARGET_PHASE guest_state_query_start
+  STATUS=$(qm status "$VM") || status_rc=$?
+  CHECK_REMOTE_TARGET_PHASE guest_state_query_end "rc=$status_rc state=$([[ "$STATUS" == 'status: running' ]] && printf running || [[ "$STATUS" == 'status: stopped' ]] && printf stopped || printf unknown)"
   if [[ -f "$LOCAL_FILES/VMs/$VM" ]]; then
     IP=$(awk -F'"' '/^IP=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
     USER=$(awk -F'"' '/^USER=/ {print $2}' "$LOCAL_FILES/VMs/$VM")
@@ -2326,7 +2350,12 @@ CHECK_VM_LIFECYCLE () {
     SSH_START_DELAY_TIME=$(SANITIZE_NUMBER "$SSH_START_DELAY_TIME")
     SSH_START_DELAY_TIME="${SSH_START_DELAY_TIME:-$VM_START_DELAY}"
   fi
-  if ! CHECK_RECONCILE_EXISTING_TASK vm "$VM"; then
+  CHECK_REMOTE_TARGET_PHASE task_reconcile_start
+  if CHECK_RECONCILE_EXISTING_TASK vm "$VM"; then
+    CHECK_REMOTE_TARGET_PHASE task_reconcile_end "rc=0 recovered=${CHECK_RECOVERED_TASK_ORIGINAL_STATE:-unknown}"
+  else
+    local reconcile_rc=$?
+    CHECK_REMOTE_TARGET_PHASE task_reconcile_end "rc=$reconcile_rc reason=${PROXMOX_TASK_LAST_DIAGNOSTIC:-unverified}"
     STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error \
       PROXMOX_TASK_RECONCILIATION_UNVERIFIED \
       "Could not reconcile the previous Proxmox task for VM $VM (${PROXMOX_TASK_LAST_DIAGNOSTIC:-guest_state_unverified})" \
@@ -2345,6 +2374,7 @@ CHECK_VM_LIFECYCLE () {
     should_start=false
     [[ "$STOPPED_VM" == true || "$CHECK_RECOVERED_TASK_ORIGINAL_STATE" == running ]] && should_start=true
     if [[ "$should_start" != true ]]; then
+      CHECK_REMOTE_TARGET_PHASE check_skipped reason=stopped_policy
       STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" not_checked STOPPED_READ_ONLY "VM $VM is stopped; configured check does not start stopped VMs" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       return 0
     fi
@@ -2352,7 +2382,12 @@ CHECK_VM_LIFECYCLE () {
       echo -e "${OR}skip suspend VM${CL}"
       return 0
     fi
-    if ! RUN_PROXMOX_COMMAND qm start "$VM"; then
+    CHECK_REMOTE_TARGET_PHASE guest_start_task_start
+    if RUN_PROXMOX_COMMAND qm start "$VM"; then
+      CHECK_REMOTE_TARGET_PHASE guest_start_task_end rc=0
+    else
+      local start_rc=$?
+      CHECK_REMOTE_TARGET_PHASE guest_start_task_end "rc=$start_rc reason=task_failed"
       STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error LIFECYCLE_START_FAILED "Could not start VM $VM for check" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
       return 1
     fi
@@ -2371,18 +2406,30 @@ CHECK_VM_LIFECYCLE () {
       check_rc=1
     elif [[ "$ssh_configured" == true ]]; then
       sleep "$SSH_START_DELAY_TIME"
+      CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_start transport=ssh
       if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
+        CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_end rc=0
         lifecycle_marker="${lifecycle_probe##*|}"
+        CHECK_REMOTE_TARGET_PHASE check_vm_start
         CHECK_VM "$VM" || check_rc=$?
+        CHECK_REMOTE_TARGET_PHASE check_vm_end "rc=$check_rc"
       else
+        local readiness_rc=$?
+        CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_end "rc=$readiness_rc reason=unverified"
         lifecycle_failure=1
         lifecycle_message="VM $VM did not reach a verified operational state after start; package check was skipped"
       fi
     elif WAIT_FOR_QGA; then
+      CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_start transport=qga
       if lifecycle_probe=$(PROXMOX_GUEST_WAIT_READY CHECK_GUEST_LIFECYCLE_PROBE vm "$VM"); then
+        CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_end rc=0
         lifecycle_marker="${lifecycle_probe##*|}"
+        CHECK_REMOTE_TARGET_PHASE check_vm_start
         CHECK_VM "$VM" || check_rc=$?
+        CHECK_REMOTE_TARGET_PHASE check_vm_end "rc=$check_rc"
       else
+        local readiness_rc=$?
+        CHECK_REMOTE_TARGET_PHASE guest_readiness_probe_end "rc=$readiness_rc reason=unverified"
         lifecycle_failure=1
         lifecycle_message="VM $VM did not reach a verified operational state after start; package check was skipped"
       fi
@@ -2393,10 +2440,16 @@ CHECK_VM_LIFECYCLE () {
       lifecycle_failure=1
       lifecycle_message="VM $VM readiness was not verified after start; it was not shut down by the check"
     fi
-    if [[ "$lifecycle_failure" == 0 && "$restore_stopped" == true ]] &&
-      ! CHECK_RESTORE_STOPPED_GUEST vm "$VM" "$lifecycle_marker"; then
-      lifecycle_failure=1
-      lifecycle_message="VM $VM changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted"
+    if [[ "$lifecycle_failure" == 0 && "$restore_stopped" == true ]]; then
+      CHECK_REMOTE_TARGET_PHASE guest_restore_start
+      if CHECK_RESTORE_STOPPED_GUEST vm "$VM" "$lifecycle_marker"; then
+        CHECK_REMOTE_TARGET_PHASE guest_restore_end rc=0
+      else
+        local restore_rc=$?
+        CHECK_REMOTE_TARGET_PHASE guest_restore_end "rc=$restore_rc reason=${PROXMOX_TASK_LAST_DIAGNOSTIC:-unverified}"
+        lifecycle_failure=1
+        lifecycle_message="VM $VM changed lifecycle or could not be safely restored to stopped state; no forced stop was attempted"
+      fi
     fi
   elif [[ "$STATUS" == "status: paused" ]]; then
     if [[ "$PAUSED_VM" != true ]]; then
@@ -2723,17 +2776,33 @@ CHECK_VM () {
 }
 
 CHECK_VM_QEMU () {
-  local OS_INFO OS_NAME OS_NAME_LOWER OS_VERSION="" OS_INFO_ID=""
+  local OS_INFO OS_NAME OS_NAME_LOWER OS_VERSION="" OS_INFO_ID="" os_info_rc=0
   # A successful agent ping proves QGA transport without assuming that the
   # guest contains a Linux executable such as /bin/true.  FreeBSD/pfSense
   # commonly has a working agent but no Linux guest-exec environment.
-  if ! timeout 10 qm agent "$VM" ping >/dev/null 2>&1; then
+  CHECK_REMOTE_TARGET_PHASE qga_ping_start
+  if timeout 10 qm agent "$VM" ping >/dev/null 2>&1; then
+    CHECK_REMOTE_TARGET_PHASE qga_ping_end rc=0
+  else
+    local qga_ping_rc=$?
+    CHECK_REMOTE_TARGET_PHASE qga_ping_end "rc=$qga_ping_rc reason=transport_failed"
     local qga_message="QEMU Guest Agent ping failed"
     [[ -n "${CHECK_SSH_FALLBACK_ERROR:-}" ]] && qga_message="${CHECK_SSH_FALLBACK_ERROR}; ${qga_message}"
     STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error QGA_TRANSPORT "$qga_message"
     return 1
   fi
-  OS_INFO=$(qm guest cmd "$VM" get-osinfo 2>/dev/null || true)
+  CHECK_REMOTE_TARGET_PHASE qga_osinfo_start timeout=15
+  if OS_INFO=$(timeout --kill-after=2s 15 qm guest cmd "$VM" get-osinfo 2>/dev/null); then
+    os_info_rc=0
+  else
+    os_info_rc=$?
+  fi
+  CHECK_REMOTE_TARGET_PHASE qga_osinfo_end "rc=$os_info_rc"
+  if [[ "$os_info_rc" -eq 124 || "$os_info_rc" -eq 137 ]]; then
+    STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error QGA_OSINFO_TIMEOUT \
+      "QEMU Guest Agent OS information request timed out for VM $VM"
+    return 1
+  fi
   # Keep the raw name fields for guest-specific handlers such as Windows,
   # but derive one canonical display name from the QGA JSON.
   OS=$(printf '%s\n' "$OS_INFO" | grep name || true)
@@ -2849,7 +2918,9 @@ print(data.get("id") or "")
   # Use an explicit successful command for the QGA readiness probe.  The
   # shell builtin/executable `test` without arguments intentionally exits 1,
   # which must not be mistaken for a guest-agent transport failure.
+  CHECK_REMOTE_TARGET_PHASE qga_readiness_exec_start timeout=30
   QEMU_GUEST_EXEC_READONLY "$VM" --timeout 30 -- /bin/true
+  CHECK_REMOTE_TARGET_PHASE qga_readiness_exec_end "transport_rc=$QEMU_EXEC_TRANSPORT_RC guest_rc=${QEMU_EXEC_EXITCODE:-unknown} error=${QEMU_EXEC_ERROR_CLASS:-none}"
   if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
     STATUS_MODEL_RECORD "$VM" vm qga false "" "" "null" "null" error QGA_TRANSPORT "${QEMU_EXEC_OUTPUT}"
     return 1
@@ -2876,7 +2947,9 @@ print(data.get("id") or "")
           "APT count helper is unavailable for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
         return 1
       fi
+      CHECK_REMOTE_TARGET_PHASE apt_count_start timeout=120
       QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- bash -c "$apt_count_command"
+      CHECK_REMOTE_TARGET_PHASE apt_count_end "transport_rc=$QEMU_EXEC_TRANSPORT_RC guest_rc=${QEMU_EXEC_EXITCODE:-unknown} error=${QEMU_EXEC_ERROR_CLASS:-none}"
       if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 || "$QEMU_EXEC_EXITCODE" -ne 0 ]]; then
         STATUS_MODEL_RECORD "$VM" vm qga true "$OS" apt "null" "null" error APT_COUNT_UNAVAILABLE \
           "Could not determine APT update counts for VM $VM" "${STATUS_MODEL_NODE:-$HOSTNAME}" "$STATUS_MODEL_GUEST_NAME"
@@ -2888,7 +2961,9 @@ print(data.get("id") or "")
         return 1
       fi
       if [[ "$SECURITY_APT_UPDATES" -gt 0 ]]; then SECURITY_UPDATES_AVALABLE=true; fi
+      CHECK_REMOTE_TARGET_PHASE reboot_marker_start timeout=120
       QEMU_GUEST_EXEC_READONLY "$VM" --timeout 120 -- bash -c '[ -f /var/run/reboot-required.pkgs ]'
+      CHECK_REMOTE_TARGET_PHASE reboot_marker_end "transport_rc=$QEMU_EXEC_TRANSPORT_RC guest_rc=${QEMU_EXEC_EXITCODE:-unknown} error=${QEMU_EXEC_ERROR_CLASS:-none}"
       if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
         echo -e "${RD}QEMU reboot check failed for VM $VM: ${QEMU_EXEC_OUTPUT}${CL}"
         return 1
@@ -3421,6 +3496,7 @@ if [[ ! -f "$STATUS_MODEL_SCRIPT" ]]; then
   CHECK_FAILURE=1
   mark_check_hard_failure
 fi
+CHECK_REMOTE_TARGET_PHASE status_model_init_start
 if STATUS_MODEL_INIT; then
   STATUS_MODEL_ENABLED=true
 else
@@ -3428,6 +3504,7 @@ else
   CHECK_FAILURE=1
   mark_check_hard_failure
 fi
+CHECK_REMOTE_TARGET_PHASE status_model_init_end "rc=$status_model_init_rc enabled=$STATUS_MODEL_ENABLED"
 STATUS_MODEL_DIAGNOSTIC "STATUS_MODEL_INIT node=${STATUS_MODEL_NODE:-${HOSTNAME:-unknown}} script=${STATUS_MODEL_SCRIPT:-unknown} file=${STATUS_MODEL_FILE:-unknown} records=${STATUS_MODEL_RECORD_FILE:-unknown} enabled=$STATUS_MODEL_ENABLED rc=$status_model_init_rc"
 if [[ -n "${UU_JOB_SOURCE:-}" ]]; then
   STATUS_MODEL_DIAGNOSTIC "REMOTE_JOB_SOURCE=${UU_JOB_SOURCE} REMOTE_INITIAL_INVENTORY=$INITIAL_INVENTORY"

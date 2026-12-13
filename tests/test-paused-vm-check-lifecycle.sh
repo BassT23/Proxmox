@@ -60,6 +60,7 @@ CHECK_RECONCILE_EXISTING_TASK() {
   CHECK_RECOVERED_TASK_BOOT_MARKER=""
   return 0
 }
+CHECK_REMOTE_TARGET_PHASE() { :; }
 CHECK_VM() { printf 'check %s\n' "$1" >> "$EVENTS"; return 0; }
 sleep() { :; }
 source "$FUNCTION_FILE"

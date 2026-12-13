@@ -26,6 +26,16 @@ PROXMOX_TASK_LIST_FILE=""
 PROXMOX_TASK_INITIAL_OPERATION_ID="${UU_PROXMOX_TASK_OPERATION_ID:-}"
 PROXMOX_TASK_LAST_ASSIGNED_OPERATION_ID=""
 
+PROXMOX_TASK_REMOTE_CHECK_PHASE() {
+  [[ "${UU_REMOTE_TARGET_CHECK_DIAGNOSTICS:-false}" == true ]] || return 0
+  declare -F STATUS_MODEL_DIAGNOSTIC >/dev/null 2>&1 || return 0
+  local target="${2:-unknown}" phase="${1:-unknown}" detail="${3:-}"
+  [[ "$target" =~ ^[0-9]{1,9}$ ]] || target=unknown
+  [[ "$phase" =~ ^[a-z0-9_]+$ ]] || phase=invalid
+  [[ -z "$detail" || ( ${#detail} -le 192 && "$detail" =~ ^[A-Za-z0-9_.=:-]+([[:space:]]+[A-Za-z0-9_.=:-]+)*$ ) ]] || detail=invalid
+  STATUS_MODEL_DIAGNOSTIC "REMOTE_TARGET_CHECK_PHASE target=$target phase=task_$phase${detail:+ }$detail"
+}
+
 PROXMOX_TASK_GUARD_PREPARE() {
   local kind="$1" target="$2" verb="$3" owner operation original_state="unknown" original_boot_marker="" status=""
   local mutation_key mutation_operation="" lxc_operation="" vm_operation="" caller_task_operation=""
@@ -270,6 +280,7 @@ PROXMOX_TASK_GUARD_RECONCILE() {
     PROXMOX_TASK_LAST_DIAGNOSTIC=no_persisted_task_guard
     return 0
   fi
+  PROXMOX_TASK_REMOTE_CHECK_PHASE guard_load "$target"
 record=$(python3 - "$path" <<'PY'
 import json, os, sys
 try:
@@ -403,11 +414,14 @@ PY
   # for this exact owner, guest, task class, and persisted start time.
   if [[ -z "$upid" || "$state" == submitting || "$state" == submission-unknown || "$state" == task-running ]]; then
     if [[ -z "$upid" ]]; then
+      PROXMOX_TASK_REMOTE_CHECK_PHASE recovery_candidate_start "$target"
       PROXMOX_TASK_FIND_RECOVERY_CANDIDATE "$kind" "$target" "$verb" "$owner" "$start_epoch" || {
+        PROXMOX_TASK_REMOTE_CHECK_PHASE recovery_candidate_end "$target" rc=1
         PROXMOX_TASK_LAST_DIAGNOSTIC=task_recovery_candidate_unverified
         return 1
       }
       upid="$PROXMOX_TASK_RECOVERY_UPID"
+      PROXMOX_TASK_REMOTE_CHECK_PHASE recovery_candidate_end "$target" rc=0
       PROXMOX_TASK_GUARD_DIR="$(dirname -- "$path")"
       PROXMOX_TASK_GUARD_FILE="$path"
       PROXMOX_TASK_GUARD_OPERATION_ID="$operation"
@@ -431,10 +445,14 @@ PY
   }
   # A list row is discovery metadata only. The UPID status endpoint is the
   # authority for running/stopped and exitstatus, including archive recovery.
-  PROXMOX_TASK_STATUS_READ "$node" "$upid" || {
+  PROXMOX_TASK_REMOTE_CHECK_PHASE task_status_start "$target"
+  if PROXMOX_TASK_STATUS_READ "$node" "$upid"; then
+    PROXMOX_TASK_REMOTE_CHECK_PHASE task_status_end "$target" "rc=0 state=$PROXMOX_TASK_STATUS_STATE exit=$([[ -n "$PROXMOX_TASK_STATUS_EXIT" ]] && printf present || printf missing)"
+  else
+    PROXMOX_TASK_REMOTE_CHECK_PHASE task_status_end "$target" rc=1
     PROXMOX_TASK_LAST_DIAGNOSTIC=task_status_query_failed
     return 1
-  }
+  fi
   [[ "$PROXMOX_TASK_STATUS_STATE" == stopped && -n "$PROXMOX_TASK_STATUS_EXIT" ]] || {
     PROXMOX_TASK_LAST_DIAGNOSTIC=task_not_terminal_or_exitstatus_missing
     return 1
@@ -458,16 +476,22 @@ PY
       return 1
     }
   fi
-  PROXMOX_TASK_TARGET_NO_COMPETING_TASKS "$owner" "$target" "$upid" || {
+  PROXMOX_TASK_REMOTE_CHECK_PHASE competing_tasks_start "$target"
+  if PROXMOX_TASK_TARGET_NO_COMPETING_TASKS "$owner" "$target" "$upid"; then
+    PROXMOX_TASK_REMOTE_CHECK_PHASE competing_tasks_end "$target" rc=0
+  else
+    PROXMOX_TASK_REMOTE_CHECK_PHASE competing_tasks_end "$target" "rc=1 reason=${PROXMOX_TASK_LAST_DIAGNOSTIC:-unverified}"
     PROXMOX_TASK_LAST_DIAGNOSTIC=competing_task_or_task_list_unverified
     return 1
-  }
+  fi
   local pve_status=""
+  PROXMOX_TASK_REMOTE_CHECK_PHASE target_state_start "$target"
   case "$kind" in
     lxc) pve_status=$(timeout 10 pct status "$target" 2>/dev/null) || pve_status= ;;
     vm) pve_status=$(timeout 10 qm status "$target" 2>/dev/null) || pve_status= ;;
     *) PROXMOX_TASK_LAST_DIAGNOSTIC=task_target_type_invalid; return 1 ;;
   esac
+  PROXMOX_TASK_REMOTE_CHECK_PHASE target_state_end "$target" "state=$([[ "$pve_status" == 'status: running' ]] && printf running || [[ "$pve_status" == 'status: stopped' ]] && printf stopped || printf unknown)"
   if [[ "$marker" == stopped ]]; then
     [[ "$pve_status" == 'status: stopped' ]] || {
       PROXMOX_TASK_LAST_DIAGNOSTIC=guest_stopped_state_unverified
@@ -479,6 +503,7 @@ PY
       return 1
     }
   fi
+  PROXMOX_TASK_REMOTE_CHECK_PHASE guard_persist_start "$target"
   if python3 - "$path" "$kind" "$target" "$owner" "$operation" "$marker" <<'PY'
 import fcntl
 import json
@@ -537,9 +562,11 @@ with lock:
             pass
 PY
   then
+    PROXMOX_TASK_REMOTE_CHECK_PHASE guard_persist_end "$target" rc=0
     PROXMOX_TASK_LAST_DIAGNOSTIC=guest_ready
     return 0
   else
+    PROXMOX_TASK_REMOTE_CHECK_PHASE guard_persist_end "$target" rc=1
     PROXMOX_TASK_LAST_DIAGNOSTIC=guest_ready_guard_persist_failed
     return 1
   fi

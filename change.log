@@ -3,6 +3,8 @@ Changelog:
 
 **Unreleased**
 
+- Add phase-scoped diagnostics for remote guest checks, preserve status JSON separately from worker errors, correctly source the staged status-model finalizer, and bound the QGA OS-information probe so an unresponsive agent cannot hold a remote check until the outer timeout.
+
 Added:
 - Guest backups are authorized only by `BACKUP=true`; the retired implicit
   LXC mount-point fallback is ignored and removed during configuration merge.

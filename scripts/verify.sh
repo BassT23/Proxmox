@@ -65,6 +65,9 @@ shell_tests=(
   tests/test-guest-lifecycle-probe.sh
   tests/test-guest-startup-readiness.sh
   tests/test-check-reconcile-guest-task.sh
+  tests/test-qga-osinfo-timeout.sh
+  tests/test-remote-check-context.sh
+  tests/test-remote-target-check-diagnostics.sh
   tests/test-paused-vm-check-lifecycle.sh
   tests/test-guest-check-after-mutation.sh
   tests/test-post-update-refresh.sh

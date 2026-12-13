@@ -5,7 +5,7 @@ ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
-sed -n '/^remote_target_check() /,/^remote_target_update() /{ /^remote_target_update() /!p; }' \
+sed -n '/^remote_target_check_collect_diagnostics() /,/^remote_target_update() /{ /^remote_target_update() /!p; }' \
   "$ROOT_DIR/ultimate-updater" > "$WORK_DIR/remote-check.sh"
 
 cat > "$WORK_DIR/harness.sh" <<'HARNESS'
@@ -31,6 +31,9 @@ UU_API_EXPECTED_TARGET_KIND=lxc
 UU_API_EXPECTED_TARGET_NODE=node2
 UU_API_EXPECTED_TARGET_LOCAL=false
 REMOTE_COMMAND_CAPTURE=""
+TIMEOUT_WITH_ARTIFACT=false
+IMPORT_COUNT=0
+ERROR_RECORD=""
 
 resolve_remote_node_transport() {
   REMOTE_NODE_HOST=remote-test-node
@@ -43,17 +46,41 @@ resolve_remote_node_transport() {
 scp() { return 0; }
 ssh() {
   local command="${!#}"
-  if [[ "$command" == mkdir\ -p* || "$command" == rm\ -rf* ]]; then
+  if [[ "$command" == mkdir\ -m\ 700* || "$command" == mkdir\ -p* || "$command" == rm\ -rf* ]]; then
     return 0
   fi
+  if [[ "$command" == *'bash -s -- ccontainer 930'* ]]; then
+    REMOTE_COMMAND_CAPTURE="$command"
+    bash -n -c "$REMOTE_COMMAND_CAPTURE"
+    printf '{"schema_version":1,"targets":[{"id":"930","type":"lxc","transport":"ssh","reachable":true,"check_status":"ok"}]}\n'
+    return 0
+  fi
+  if [[ "$command" == *'grep -E "^REMOTE_TARGET_CHECK_PHASE "'* ]]; then
+    printf 'REMOTE_TARGET_CHECK_PHASE target=930 phase=qga_osinfo_end rc=124\n'
+    return 0
+  fi
+  if [[ "$command" == *'REMOTE_TARGET_CHECK_PROCESS_COUNT='* ]]; then
+    printf 'REMOTE_TARGET_CHECK_PROCESS_COUNT=0\n'
+    return 0
+  fi
+  if [[ "$command" == *'python3 -c '* ]]; then return 0; fi
   REMOTE_COMMAND_CAPTURE="$command"
+  bash -n -c "$REMOTE_COMMAND_CAPTURE"
   printf '{"schema_version":1,"targets":[{"id":"930","type":"lxc","transport":"ssh","reachable":true,"check_status":"ok"}]}\n'
 }
-timeout() { shift; "$@"; }
+timeout() {
+  local duration=$1
+  shift
+  "$@" || return $?
+  if [[ "$TIMEOUT_WITH_ARTIFACT" == true && "$duration" == 300 ]]; then return 124; fi
+  return 0
+}
 STATUS_MODEL_INIT() { : > "$STATUS_MODEL_RECORD_FILE"; }
-STATUS_MODEL_IMPORT_FILE() { return 0; }
+STATUS_MODEL_RECORD() { ERROR_RECORD="$*"; }
+STATUS_MODEL_IMPORT_FILE() { IMPORT_COUNT=$((IMPORT_COUNT + 1)); return 0; }
 single_check_result() { return 0; }
 finish_partial_status() { return 0; }
+record_remote_target_error() { ERROR_RECORD="$*"; return "${6:-1}"; }
 
 source "$WORK_DIR/remote-check.sh"
 remote_target_check 930 container node2 ignored-host
@@ -66,6 +93,37 @@ remote_target_check 930 container node2 ignored-host
 [[ "$REMOTE_COMMAND_CAPTURE" == *'UU_API_EXPECTED_TARGET_KIND=lxc'* ]]
 [[ "$REMOTE_COMMAND_CAPTURE" == *'UU_API_EXPECTED_TARGET_NODE=node2'* ]]
 [[ "$REMOTE_COMMAND_CAPTURE" == *'UU_API_EXPECTED_TARGET_LOCAL=remote'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'STATUS_MODEL_DIAGNOSTICS_FILE='* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'UU_REMOTE_TARGET_CHECK_DIAGNOSTICS=true'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'UU_WORKER_COMMIT=unknown'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'bash -s -- ccontainer 930 >/dev/null 2>'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'cat '*'/status.json'* ]]
+status_file=$(sed -nE 's/.*STATUS_MODEL_FILE=([^ ]+).*/\1/p' <<< "$REMOTE_COMMAND_CAPTURE")
+status_model_file=$(sed -nE 's/.*STATUS_MODEL_SCRIPT=([^ ]+).*/\1/p' <<< "$REMOTE_COMMAND_CAPTURE")
+status_file=${status_file%;}
+status_model_file=${status_model_file%;}
+[[ "$status_file" == /tmp/ultimate-updater-check-target-*/status.json ]] || {
+  printf 'unexpected remote status path: %s\n' "$status_file" >&2; exit 1;
+}
+[[ "$status_model_file" == "${status_file%/status.json}/status-model.sh" ]] || {
+  printf 'remote status model path does not match artifact: %s vs %s\n' "$status_model_file" "$status_file" >&2; exit 1;
+}
+[[ "$REMOTE_COMMAND_CAPTURE" == *"if [[ -f $status_model_file ]]; then STATUS_MODEL_NODE=node2; STATUS_MODEL_FILE=$status_file;"* ]] || {
+  printf 'status finalizer does not test the staged status-model script\n' >&2; exit 1;
+}
+
+TIMEOUT_WITH_ARTIFACT=true
+IMPORT_COUNT=0
+if remote_target_check 930 container node2 ignored-host; then
+  echo 'a timed-out remote check with a nonempty artifact was accepted' >&2
+  exit 1
+else
+  rc=$?
+fi
+[[ "$rc" -eq 124 ]]
+[[ "$IMPORT_COUNT" -eq 0 ]]
+[[ "$ERROR_RECORD" == *REMOTE_CHECK_TIMEOUT* ]]
+[[ "$ERROR_RECORD" == *'Remote guest check timed out on node node2'* ]]
 HARNESS
 
 chmod 750 "$WORK_DIR/harness.sh"

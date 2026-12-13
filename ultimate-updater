@@ -1304,10 +1304,83 @@ record_remote_target_error() {
   return "$result"
 }
 
+remote_target_check_collect_diagnostics() {
+  local workspace="$1" target="$2" node="$3" worker_commit="$4" remote_command="" result="" process_command="" process_output="" count="unknown" line
+  local port="${REMOTE_NODE_PORT:-22}" user="${REMOTE_NODE_USER:-root}" host="${REMOTE_NODE_HOST:-}"
+  local -a ssh_args=("${REMOTE_NODE_ARGS[@]:-}")
+  [[ "$workspace" =~ ^/tmp/ultimate-updater-check-target-[0-9]+-[0-9]+-[0-9]+$ &&
+    "$target" =~ ^[0-9]{1,9}$ && "$node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
+    ( "$worker_commit" == unknown || "$worker_commit" =~ ^[0-9a-f]{40}$ ) &&
+    "$host" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]*$ && "$port" =~ ^[0-9]{1,5}$ &&
+    "$user" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  printf -v remote_command 'if [[ -f %q ]]; then grep -E "^REMOTE_TARGET_CHECK_PHASE " %q; fi' \
+    "$workspace/check-diagnostics.log" "$workspace/check-diagnostics.log"
+  result=$(timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh "${ssh_args[@]}" -p "$port" \
+    "$user@$host" "$remote_command" 2>/dev/null) || result="${result:-}"
+  while IFS= read -r line; do
+    [[ "$line" =~ ^REMOTE_TARGET_CHECK_PHASE\ target=${target}\ phase=[a-z0-9_]+([[:space:]][A-Za-z0-9_.=:-]+)*$ ]] || continue
+    printf 'REMOTE_CHECK_DIAGNOSTIC node=%s commit=%s %s\n' "$node" "$worker_commit" "$line" >&2
+  done <<< "$result"
+
+  local process_code
+  process_code='import os,re,sys
+root=sys.argv[1]
+if not re.fullmatch(r"/tmp/ultimate-updater-check-target-[0-9]+-[0-9]+-[0-9]+", root): raise SystemExit(2)
+need={b"LOCAL_FILES="+root.encode(), b"STATUS_MODEL_FILE="+(root+"/status.json").encode()}
+try: uptime=float(open("/proc/uptime",encoding="ascii").read().split()[0])
+except Exception: uptime=0.0
+hz=os.sysconf("SC_CLK_TCK"); found=[]
+for name in os.listdir("/proc"):
+    if not name.isdigit(): continue
+    base="/proc/"+name
+    try:
+        env=set(open(base+"/environ","rb").read().split(b"\\0"))
+        if not (need & env): continue
+        stat=open(base+"/stat",encoding="ascii").read(); tail=stat[stat.rfind(")")+2:].split()
+        state=tail[0]; ppid=int(tail[1]); started=int(tail[19]); elapsed=max(0,int(uptime-started/hz))
+        comm=open(base+"/comm",encoding="utf-8",errors="replace").read().strip()
+        wchan=open(base+"/wchan",encoding="ascii",errors="replace").read().strip() or "unknown"
+        comm=re.sub(r"[^A-Za-z0-9_.-]","_",comm)[:32] or "unknown"
+        wchan=re.sub(r"[^A-Za-z0-9_.-]","_",wchan)[:48] or "unknown"
+        found.append((int(name),ppid,state,comm,wchan,elapsed))
+    except Exception: continue
+for pid,ppid,state,comm,wchan,elapsed in sorted(found):
+    print(f"REMOTE_TARGET_CHECK_PROCESS pid={pid} ppid={ppid} state={state} comm={comm} wchan={wchan} elapsed={elapsed}")
+print("REMOTE_TARGET_CHECK_PROCESS_COUNT="+str(len(found)))'
+  printf -v process_command 'python3 -c %q %q' "$process_code" "$workspace"
+  process_output=$(timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh "${ssh_args[@]}" -p "$port" \
+    "$user@$host" "$process_command" 2>/dev/null) || process_output="${process_output:-}"
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^REMOTE_TARGET_CHECK_PROCESS\ pid=[0-9]+\ ppid=[0-9]+\ state=[A-Za-z]\ comm=[A-Za-z0-9_.-]+\ wchan=[A-Za-z0-9_.-]+\ elapsed=[0-9]+$ ]]; then
+      printf 'REMOTE_CHECK_DIAGNOSTIC node=%s commit=%s %s\n' "$node" "$worker_commit" "$line" >&2
+    elif [[ "$line" =~ ^REMOTE_TARGET_CHECK_PROCESS_COUNT=([0-9]+)$ ]]; then
+      count="${BASH_REMATCH[1]}"
+    fi
+  done <<< "$process_output"
+  printf 'REMOTE_CHECK_DIAGNOSTIC node=%s commit=%s workspace=%s matching_processes=%s\n' \
+    "$node" "$worker_commit" "$workspace" "$count" >&2
+  if [[ "$count" == 0 ]]; then
+    process_code='import re,shutil,sys
+p=sys.argv[1]
+if not re.fullmatch(r"/tmp/ultimate-updater-check-target-[0-9]+-[0-9]+-[0-9]+",p): raise SystemExit(2)
+shutil.rmtree(p)'
+    printf -v process_command 'python3 -c %q %q' "$process_code" "$workspace"
+    if timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh "${ssh_args[@]}" -p "$port" \
+      "$user@$host" "$process_command" >/dev/null 2>&1; then
+      printf 'REMOTE_CHECK_DIAGNOSTIC node=%s commit=%s workspace_cleanup=complete\n' "$node" "$worker_commit" >&2
+    else
+      printf 'REMOTE_CHECK_DIAGNOSTIC node=%s commit=%s workspace_cleanup=unverified\n' "$node" "$worker_commit" >&2
+    fi
+  else
+    printf 'REMOTE_CHECK_DIAGNOSTIC node=%s commit=%s workspace_cleanup=deferred_active_worker\n' "$node" "$worker_commit" >&2
+  fi
+}
+
 remote_target_check() {
   local target="$1" kind="$2" node="$3" host="$4" mode remote_check_dir remote_config
   local remote_tag_filter remote_cluster_target remote_runtime remote_qga remote_windows_update remote_status_model remote_internal_ssh remote_internal_conf remote_status_file
   local tag_filter_script target_runtime_file target_selection_script qga_helper windows_update_file internal_ssh_file internal_ssh_conf legacy_profile local_file transport_rc
+  local remote_diagnostics_file remote_stderr_file worker_commit
   local remote_job_source="${UU_JOB_SOURCE:-}" remote_noninteractive="${UU_NONINTERACTIVE:-false}" remote_scheduled_check="${UU_SCHEDULED_CHECK:-false}"
   local remote_api_action="${UU_API_ACTION:-}" remote_expected_id="${UU_API_EXPECTED_TARGET_ID:-}"
   local remote_expected_kind="${UU_API_EXPECTED_TARGET_KIND:-}" remote_expected_node="${UU_API_EXPECTED_TARGET_NODE:-}"
@@ -1334,6 +1407,13 @@ remote_target_check() {
   remote_internal_ssh="$remote_check_dir/internal-ssh.sh"
   remote_internal_conf="$remote_check_dir/internal-ssh.conf"
   remote_status_file="$remote_check_dir/status.json"
+  remote_diagnostics_file="$remote_check_dir/check-diagnostics.log"
+  remote_stderr_file="$remote_check_dir/check-stderr.log"
+  worker_commit=unknown
+  if [[ -r "$LOCAL_FILES/build-metadata" ]]; then
+    worker_commit=$(awk -F'"' '/^commit=/ {print $2; exit}' "$LOCAL_FILES/build-metadata" 2>/dev/null || true)
+  fi
+  [[ "$worker_commit" =~ ^[0-9a-f]{40}$ ]] || worker_commit=unknown
   tag_filter_script="$LOCAL_FILES/tag-filter.sh"
   target_selection_script="$LOCAL_FILES/target-selection.sh"
   target_runtime_file="$LOCAL_FILES/target-runtime.sh"
@@ -1363,7 +1443,7 @@ remote_target_check() {
     return 1
   fi
   if ! timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" ssh "${ssh_args[@]}" -p "$port" "$user@$host" \
-    "mkdir -p -- '$remote_check_dir' '$remote_check_dir/VMs'" ||
+    "mkdir -m 700 -p -- '$remote_check_dir' '$remote_check_dir/VMs' && : > '$remote_diagnostics_file' && chmod 600 '$remote_diagnostics_file'" ||
     ! timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" scp -q "${ssh_args[@]}" -P "$port" \
       "$LOCAL_FILES/update.conf" "$user@$host:$remote_config" ||
     ! timeout "${UU_CHECK_SSH_COMMAND_TIMEOUT:-15}" scp -q "${ssh_args[@]}" -P "$port" \
@@ -1425,21 +1505,26 @@ remote_target_check() {
       }
   fi
   # shellcheck disable=SC2016
-  printf -v remote_command 'LOCAL_FILES=%q CONFIG_FILE=%q TAG_FILTER_FILE=%q CLUSTER_TARGET_FILE=%q TARGET_RUNTIME_FILE=%q PACKAGE_COUNT_SCRIPT=%q QGA_EXEC_SCRIPT=%q INTERNAL_SSH_FILE=%q INTERNAL_SSH_CONFIG_FILE=%q STATUS_MODEL_NODE=%q STATUS_MODEL_SCRIPT=%q STATUS_MODEL_FILE=%q STATUS_MODEL_RECORD_FILE=%q UU_JOB_SOURCE=%q UU_NONINTERACTIVE=%q UU_SCHEDULED_CHECK=%q UU_API_ACTION=%q UU_API_EXPECTED_TARGET_ID=%q UU_API_EXPECTED_TARGET_KIND=%q UU_API_EXPECTED_TARGET_NODE=%q UU_API_EXPECTED_TARGET_LOCAL=remote UU_DEFER_NOTIFICATION=true UU_REMOTE_DEFER_STATUS_FINISH=true UU_SINGLE_TARGET_CHECK=true STATUS_MODEL_PARTIAL=true bash -s -- %q %q >/dev/null 2>&1; remote_rc=$?; finish_rc=0; if [[ -f %q ]]; then STATUS_MODEL_NODE=%q; STATUS_MODEL_FILE=%q; STATUS_MODEL_RECORD_FILE=%q; . %q; STATUS_MODEL_FINISH >/dev/null 2>&1 || finish_rc=$?; fi; if [[ ! -s %q ]]; then printf "Remote guest status was not produced for %%s.\n" %q >&2; rm -rf -- %q; exit 86; fi; cat %q; rm -rf -- %q; if [[ "$finish_rc" -ne 0 ]]; then exit "$finish_rc"; fi; exit "$remote_rc"' \
+  printf -v remote_command 'printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=worker_start node=%%s commit=%%s\\n" %q %q %q >> %q; LOCAL_FILES=%q CONFIG_FILE=%q TAG_FILTER_FILE=%q CLUSTER_TARGET_FILE=%q TARGET_RUNTIME_FILE=%q PACKAGE_COUNT_SCRIPT=%q QGA_EXEC_SCRIPT=%q INTERNAL_SSH_FILE=%q INTERNAL_SSH_CONFIG_FILE=%q STATUS_MODEL_NODE=%q STATUS_MODEL_SCRIPT=%q STATUS_MODEL_FILE=%q STATUS_MODEL_RECORD_FILE=%q STATUS_MODEL_DIAGNOSTICS_FILE=%q UU_REMOTE_TARGET_CHECK_DIAGNOSTICS=true UU_WORKER_COMMIT=%q UU_JOB_SOURCE=%q UU_NONINTERACTIVE=%q UU_SCHEDULED_CHECK=%q UU_API_ACTION=%q UU_API_EXPECTED_TARGET_ID=%q UU_API_EXPECTED_TARGET_KIND=%q UU_API_EXPECTED_TARGET_NODE=%q UU_API_EXPECTED_TARGET_LOCAL=remote UU_DEFER_NOTIFICATION=true UU_REMOTE_DEFER_STATUS_FINISH=true UU_SINGLE_TARGET_CHECK=true STATUS_MODEL_PARTIAL=true bash -s -- %q %q >/dev/null 2> %q; remote_rc=$?; stderr_bytes=$(wc -c < %q 2>/dev/null || printf 0); printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=worker_end rc=%%s stderr_bytes=%%s\\n" %q "$remote_rc" "$stderr_bytes" >> %q; finish_rc=0; finish_error=0; printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=status_finish_start\\n" %q >> %q; if [[ -f %q ]]; then STATUS_MODEL_NODE=%q; STATUS_MODEL_FILE=%q; STATUS_MODEL_RECORD_FILE=%q; . %q; STATUS_MODEL_DIAGNOSTICS_FILE=%q; STATUS_MODEL_DIAGNOSTIC "REMOTE_TARGET_CHECK_PHASE target=%q phase=status_finish_worker_commit commit=%q"; STATUS_MODEL_FINISH >/dev/null 2> %q || { finish_rc=$?; finish_error=1; }; else finish_rc=88; finish_error=1; fi; printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=status_finish_end rc=%%s error=%%s\\n" %q "$finish_rc" "$finish_error" >> %q; if [[ ! -s %q ]]; then printf "REMOTE_TARGET_CHECK_PHASE target=%%s phase=artifact_missing rc=86\\n" %q >> %q; grep -E "^REMOTE_TARGET_CHECK_PHASE " %q >&2 2>/dev/null || true; printf "Remote guest status was not produced for %%s.\\n" %q >&2; exit 86; fi; grep -E "^REMOTE_TARGET_CHECK_PHASE " %q >&2 2>/dev/null || true; cat %q; rm -rf -- %q; if [[ "$finish_rc" -ne 0 ]]; then exit "$finish_rc"; fi; exit "$remote_rc"' \
+    "$target" "$node" "$worker_commit" "$remote_diagnostics_file" \
     "$remote_check_dir" "$remote_config" "$remote_tag_filter" "$remote_cluster_target" \
     "$remote_runtime" "$remote_package_count" "$remote_qga" "$remote_internal_ssh" "$remote_internal_conf" "$node" "$remote_status_model" "$remote_status_file" \
-    "$remote_status_file.records" "$remote_job_source" "$remote_noninteractive" "$remote_scheduled_check" "$remote_api_action" "$remote_expected_id" "$remote_expected_kind" "$remote_expected_node" "$mode" "$target" "$remote_status_file.records" \
-    "$node" "$remote_status_file" "$remote_status_file.records" "$remote_status_model" \
-    "$remote_status_file" "$target" "$remote_check_dir" "$remote_status_file" "$remote_check_dir"
+    "$remote_status_file.records" "$remote_diagnostics_file" "$worker_commit" "$remote_job_source" "$remote_noninteractive" "$remote_scheduled_check" "$remote_api_action" "$remote_expected_id" "$remote_expected_kind" "$remote_expected_node" "$mode" "$target" "$remote_stderr_file" "$remote_stderr_file" \
+    "$target" "$remote_diagnostics_file" "$target" "$remote_diagnostics_file" "$remote_status_model" "$node" "$remote_status_file" "$remote_status_file.records" "$remote_status_model" "$remote_diagnostics_file" "$target" "$worker_commit" "$remote_check_dir/status-finish.error" "$target" "$remote_diagnostics_file" \
+    "$remote_status_file" "$target" "$remote_diagnostics_file" "$remote_diagnostics_file" "$target" "$remote_diagnostics_file" "$remote_status_file" "$remote_check_dir"
   timeout "${UU_CHECK_REMOTE_NODE_TIMEOUT:-300}" ssh "${ssh_args[@]}" -p "$port" "$user@$host" \
     "$remote_command" < "$CHECK_SCRIPT" > "$local_file"
   transport_rc=$?
-  if [[ "$transport_rc" -ne 0 && ! -s "$local_file" ]]; then
+  if [[ "$transport_rc" -eq 124 || "$transport_rc" -eq 137 ||
+    ( "$transport_rc" -ne 0 && ! -s "$local_file" ) ]]; then
     rm -f -- "$local_file"
     if [[ "$transport_rc" -eq 124 ]]; then
       record_remote_target_error "$target" "$kind" "$node" REMOTE_CHECK_TIMEOUT "Remote guest check timed out on node $node" "$transport_rc"
+      remote_target_check_collect_diagnostics "$remote_check_dir" "$target" "$node" "$worker_commit" || \
+        printf 'REMOTE_CHECK_DIAGNOSTIC node=%s commit=%s diagnostics_fetch=failed workspace=%s\n' "$node" "$worker_commit" "$remote_check_dir" >&2
     else
       record_remote_target_error "$target" "$kind" "$node" REMOTE_CHECK_FAILED "Remote guest check failed on node $node" "$transport_rc"
+      remote_target_check_collect_diagnostics "$remote_check_dir" "$target" "$node" "$worker_commit" || true
     fi
     return "$transport_rc"
   fi
