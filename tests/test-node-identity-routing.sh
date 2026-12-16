@@ -160,6 +160,7 @@ STATUS_MODEL_NEW_OPERATION_ID() {
 }
 MARK_PACKAGE_DATA_INVALIDATED() { printf 'invalidate|%s|%s|%s\n' "$1" "$3" "$4" >> "$WORK_DIR/events"; }
 MARK_PACKAGE_DATA_MUTATION_COMPLETE() { printf 'complete|%s|%s|%s\n' "$1" "$3" "$4" >> "$WORK_DIR/events"; }
+STATUS_MODEL_EXPORT_REMOTE_NODE_TASK_CONTEXT() { printf '{"fixture":true}\n'; }
 EFFECTIVE_HEADLESS() { return 0; }
 ssh() { return 0; }
 scp() { return 0; }

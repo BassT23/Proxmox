@@ -7,6 +7,10 @@ Fixed:
 - Fixed POSIX-shell quoting for VM lifecycle probes over SSH and reboot paths,
   preserving embedded quotes, backslashes, newlines, and percent sequences.
   Reported by bwernli in issue #427.
+- Remote cluster-update workers now receive a validated controller snapshot
+  for node reservations and quiescent guest generations, allowing only fully
+  verified historical task guards to be reconciled on a subsequent operation.
+  Reported by bwernli in issue #427.
 - Global update runs now refresh only run-matched targets whose completed
   package mutation remains invalidated and inactive after a partial failure.
   Successful partial results are preserved monotonically, remote workers carry

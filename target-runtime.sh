@@ -277,6 +277,7 @@ PROXMOX_TASK_GUARD_RECONCILE() {
   local owner="${4:-${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}}" marker="${5:-}"
   local path="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}/target-$target.json"
   local record state upid verb start_epoch exitstatus persisted_exitstatus guard_kind guard_target guard_owner guard_operation
+  local guard_verification=""
   local node operation_mismatch=false requested_operation=""
   local status_file="${UU_STATUS_MODEL_FILE:-${STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}}"
   local status_context_file="" status_validation_file="$status_file" validation_error=""
@@ -306,6 +307,7 @@ try:
     if not isinstance(record, dict) or any(key not in record for key in fields):
         raise ValueError("incomplete guard")
     values = [record[key] for key in fields]
+    values.append(record.get("verification_state", ""))
     for value in values:
         if value is None: value = ""
         if not isinstance(value, (str, int)) or any(char in str(value) for char in ("\t", "\n", "\x1f")):
@@ -318,7 +320,8 @@ PY
     PROXMOX_TASK_LAST_DIAGNOSTIC=invalid_persisted_task_guard
     return 1
   }
-  IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus guard_original_state <<< "$record"
+  IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus guard_original_state \
+    guard_verification <<< "$record"
   persisted_exitstatus="$exitstatus"
   [[ "$guard_kind" == "$kind" && "$guard_target" == "$target" &&
     "$guard_owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
@@ -360,10 +363,22 @@ PY
   fi
   if [[ -e "$status_validation_file" ]]; then
     validation_error=$(python3 - "$status_validation_file" "$target" "$kind" "$owner" \
-      "$guard_operation" "$requested_operation" "$operation_mismatch" 2>&1 <<'PY'
+      "$guard_operation" "$requested_operation" "$operation_mismatch" \
+      "$state" "$persisted_exitstatus" "$guard_verification" 2>&1 <<'PY'
 import json, os, re, stat, sys
 from datetime import datetime
-path, target, kind, owner, guard_operation, requested_operation, operation_mismatch = sys.argv[1:]
+path, target, kind, owner, guard_operation, requested_operation, operation_mismatch, \
+    guard_state, guard_exitstatus, guard_verification = sys.argv[1:]
+
+def valid_timestamp(value):
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return stamp.tzinfo is not None
+
 try:
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     metadata = os.fstat(fd)
@@ -371,6 +386,43 @@ try:
         raise ValueError("controller_snapshot_invalid")
     with os.fdopen(fd, encoding="utf-8") as source:
         payload=json.load(source)
+    if (isinstance(payload, dict) and payload.get("schema_version") == 1 and
+            payload.get("scope") == "remote-node-update"):
+        if (guard_state != "task-completed" or guard_exitstatus != "OK" or
+                guard_verification != "guest-ready"):
+            raise ValueError("task_guard_not_fully_verified")
+        if (payload.get("node") != owner or
+                payload.get("operation_id") != requested_operation):
+            raise ValueError("controller_node_operation_mismatch")
+        host = payload.get("host_reservation")
+        if (not isinstance(host, dict) or host.get("id") != f"host:{owner}" or
+                host.get("type") != "host" or host.get("node") != owner or
+                host.get("active") is not True or host.get("invalidated") is not True or
+                host.get("operation_id") != requested_operation or
+                type(host.get("generation")) is not int or host.get("generation") < 1 or
+                not valid_timestamp(host.get("invalidated_at"))):
+            raise ValueError("controller_node_reservation_invalid")
+        targets = payload.get("targets")
+        if not isinstance(targets, list):
+            raise ValueError("controller_snapshot_targets_invalid")
+        matches = [item for item in targets
+                   if isinstance(item, dict) and str(item.get("id")) == target]
+        if len(matches) != 1:
+            raise ValueError("controller_snapshot_target_missing_or_ambiguous")
+        record = matches[0]
+        if record.get("type") != kind or record.get("node") != owner:
+            raise ValueError("controller_snapshot_identity_mismatch")
+        if (record.get("generation_present") is not True or
+                type(record.get("generation")) is not int or record.get("generation") < 0):
+            raise ValueError("controller_snapshot_generation_invalid")
+        if (record.get("active_present") is not True or record.get("active") is not False or
+                record.get("invalidated_present") is not True or
+                record.get("invalidated") is not False or
+                record.get("operation_id") not in (None, "")):
+            raise ValueError("controller_snapshot_target_not_quiescent")
+        if not valid_timestamp(record.get("package_checked_at")):
+            raise ValueError("controller_snapshot_package_state_missing")
+        raise SystemExit(0)
     targets=payload.get("targets") if isinstance(payload,dict) else None
     if not isinstance(targets,list): raise ValueError("controller_snapshot_targets_invalid")
     matches=[item for item in targets if isinstance(item,dict) and str(item.get("id")) == target]

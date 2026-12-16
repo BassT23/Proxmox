@@ -85,6 +85,7 @@ shell_tests=(
   tests/test-job-runtime-isolation.sh
   tests/test-snapshot-backup-semantics.sh
   tests/test-proxmox-task-sync.sh
+  tests/test-remote-global-task-guard-context.sh
   tests/test-webui-reboot-lifecycle.sh
   tests/test-proxmox-output-debug.sh
   tests/test-vm-shared-os-detection.sh

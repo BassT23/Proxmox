@@ -3919,7 +3919,7 @@ UPDATE_HOST () {
   local remote_workspace="" remote_job_unit="" remote_state_dir=""
   local remote_started_at="" remote_finished_at="" remote_state="" remote_workspace_setup=""
   local remote_finalize_command="" remote_handoff_rc=0
-  local controller_status_context_file="" expected_scope_env=""
+  local controller_status_context_file="" expected_scope_env="" context_exporter="" context_export_rc=0
   local apt_count_file rpm_count_file package_count_file product_metadata_file source
   local selected_pair selected_id selected_kind expected_kind previous_id index
   local -a selected_pairs=() selected_ids=()
@@ -4113,9 +4113,14 @@ UPDATE_HOST () {
       [[ -f "$source" ]] || continue
       scp "$source" "$HOST:$remote_workspace/exit/$(basename -- "$source")"
     done
-    if [[ "$remote_status_scope" == selected-guests ]]; then
-      declare -F STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXTS >/dev/null 2>&1 || {
-        printf 'Controller mutation context export is unavailable; refusing remote guest dispatch.\n' >&2
+    if [[ "$remote_status_scope" == selected-guests || "$remote_status_scope" == host ]]; then
+      if [[ "$remote_status_scope" == selected-guests ]]; then
+        context_exporter=STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXTS
+      else
+        context_exporter=STATUS_MODEL_EXPORT_REMOTE_NODE_TASK_CONTEXT
+      fi
+      declare -F "$context_exporter" >/dev/null 2>&1 || {
+        printf 'Controller task-reconciliation context export is unavailable; refusing remote dispatch.\n' >&2
         ssh -q -p "$SSH_PORT" "$HOST" \
           "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
         UPDATE_FAILURE=true
@@ -4135,13 +4140,28 @@ UPDATE_HOST () {
         UPDATE_FAILURE=true
         return 1
       }
-      if ! STATUS_MODEL_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" \
-        STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXTS "$host_node" "$remote_operation_id" \
-        "${selected_pairs[@]}" > "$controller_status_context_file"; then
+      if [[ "$remote_status_scope" == selected-guests ]]; then
+        if STATUS_MODEL_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" \
+          "$context_exporter" "$host_node" "$remote_operation_id" \
+          "${selected_pairs[@]}" > "$controller_status_context_file"; then
+          context_export_rc=0
+        else
+          context_export_rc=$?
+        fi
+      else
+        if STATUS_MODEL_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" \
+          "$context_exporter" "$host_node" "$remote_operation_id" \
+          > "$controller_status_context_file"; then
+          context_export_rc=0
+        else
+          context_export_rc=$?
+        fi
+      fi
+      if [[ "$context_export_rc" -ne 0 ]]; then
         rm -f -- "$controller_status_context_file"
         ssh -q -p "$SSH_PORT" "$HOST" \
           "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
-        printf 'Controller mutation context is invalid for selected guests on %s; refusing remote dispatch.\n' \
+        printf 'Controller task-reconciliation context is invalid for remote node %s; refusing dispatch.\n' \
           "$host_node" >&2
         UPDATE_FAILURE=true
         return 46

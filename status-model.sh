@@ -3043,6 +3043,102 @@ PY
   return "$result"
 }
 
+# Export a controller-owned node-update authorization and minimal guest state
+# under one consistent status snapshot for remote task-guard reconciliation.
+STATUS_MODEL_EXPORT_REMOTE_NODE_TASK_CONTEXT() {
+  local target_node="$1" operation_id="$2"
+  local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
+  local status_lock_file="${status_file}.lock" status_lock_fd
+  [[ "$target_node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
+    "$operation_id" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ]] || return 2
+  exec {status_lock_fd}>"$status_lock_file" || return 1
+  if ! flock -s "$status_lock_fd"; then
+    exec {status_lock_fd}>&-
+    return 1
+  fi
+  python3 - "$status_file" "$target_node" "$operation_id" <<'PY'
+import json
+import re
+import sys
+from datetime import datetime
+
+status_file, node, operation_id = sys.argv[1:]
+if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", node) or
+        not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation_id)):
+    raise SystemExit(46)
+try:
+    with open(status_file, encoding="utf-8") as source:
+        payload = json.load(source)
+except (FileNotFoundError, OSError, ValueError, TypeError):
+    raise SystemExit(1)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list):
+    raise SystemExit(1)
+
+host_matches = [item for item in targets
+                if isinstance(item, dict) and item.get("id") == f"host:{node}"]
+if len(host_matches) != 1:
+    raise SystemExit(46)
+host = host_matches[0]
+generation = host.get("package_mutation_generation")
+invalidated_at = host.get("package_data_invalidated_at")
+if (host.get("type") != "host" or host.get("node") != node or
+        host.get("package_mutation_in_progress") is not True or
+        host.get("package_data_invalidated") is not True or
+        host.get("package_mutation_operation_id") != operation_id or
+        type(generation) is not int or generation < 1 or
+        not isinstance(invalidated_at, str) or not invalidated_at):
+    raise SystemExit(46)
+try:
+    stamp = datetime.fromisoformat(invalidated_at.replace("Z", "+00:00"))
+except ValueError:
+    raise SystemExit(46)
+if stamp.tzinfo is None:
+    raise SystemExit(46)
+
+context_targets = []
+for item in targets:
+    if (not isinstance(item, dict) or item.get("node") != node or
+            not isinstance(item.get("id"), str) or
+            not re.fullmatch(r"[0-9]{1,9}", item["id"])):
+        continue
+    context_targets.append({
+        "id": item["id"],
+        "type": item.get("type"),
+        "node": item.get("node"),
+        "generation_present": "package_mutation_generation" in item,
+        "generation": item.get("package_mutation_generation"),
+        "active_present": "package_mutation_in_progress" in item,
+        "active": item.get("package_mutation_in_progress"),
+        "invalidated_present": "package_data_invalidated" in item,
+        "invalidated": item.get("package_data_invalidated"),
+        "operation_id": item.get("package_mutation_operation_id"),
+        "package_checked_at": item.get("package_checked_at"),
+    })
+
+context = {
+    "schema_version": 1,
+    "scope": "remote-node-update",
+    "node": node,
+    "operation_id": operation_id,
+    "host_reservation": {
+        "id": f"host:{node}", "type": "host", "node": node,
+        "generation": generation, "active": True,
+        "operation_id": operation_id, "invalidated": True,
+        "invalidated_at": invalidated_at,
+    },
+    "targets": context_targets,
+}
+encoded = json.dumps(context, separators=(",", ":"), sort_keys=True)
+if len(encoded.encode("utf-8")) > 1024 * 1024:
+    raise SystemExit(46)
+sys.stdout.write(encoded + "\n")
+PY
+  local result=$?
+  exec {status_lock_fd}>&-
+  return "$result"
+}
+
 STATUS_MODEL_UPDATE_RESULT() {
   local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
   local target_id="$1" update_status="$2" exit_code="$3"
