@@ -1669,12 +1669,123 @@ apply_pre_update_counts() {
 }
 
 preserve_update_results() {
-  local status_file="${1:-$STATUS_MODEL_FILE}" snapshot_file="$2" started_at="$3"
+  local status_file="${1:-$STATUS_MODEL_FILE}" snapshot_file="$2" started_at="$3" run_id="${4:-}"
   [[ -f "$STATUS_MODEL_SCRIPT" && -f "$status_file" && -f "$snapshot_file" ]] || return 1
   LOCAL_FILES=$(dirname -- "$status_file") \
     STATUS_MODEL_FILE="$status_file" \
-    bash -c 'source "$1" && STATUS_MODEL_PRESERVE_UPDATE_RESULTS "$2" "$3"' \
-      _ "$STATUS_MODEL_SCRIPT" "$snapshot_file" "$started_at"
+    bash -c 'source "$1" && STATUS_MODEL_PRESERVE_UPDATE_RESULTS "$2" "$3" "$4"' \
+      _ "$STATUS_MODEL_SCRIPT" "$snapshot_file" "$started_at" "$run_id"
+}
+
+global_post_update_refresh_targets() {
+  local status_file="$1" started_at="$2" run_id="$3"
+  python3 - "$status_file" "$started_at" "$run_id" <<'PY'
+import json
+import re
+import sys
+from datetime import datetime
+
+status_file, started_value, run_id = sys.argv[1:]
+try:
+    started = datetime.fromisoformat(started_value.replace("Z", "+00:00"))
+    with open(status_file, encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+if started.tzinfo is None or not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
+    raise SystemExit(1)
+
+operation_pattern = re.compile(r"uu-op-[A-Za-z0-9T_.:-]{8,160}")
+node_pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+guest_pattern = re.compile(r"[1-9][0-9]{2,8}")
+external_pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+for record in payload["targets"]:
+    if not isinstance(record, dict):
+        continue
+    target_id = record.get("id")
+    target_type = record.get("type")
+    result = record.get("last_update")
+    if not isinstance(target_id, str) or not isinstance(result, dict):
+        continue
+    if result.get("run_id") != run_id or result.get("status") not in {
+        "success", "completed", "completed_with_warnings"
+    }:
+        continue
+    pending = result.get("pending_before")
+    if type(pending) is not int or pending <= 0:
+        continue
+    if (record.get("package_data_invalidated") is not True or
+            record.get("package_mutation_in_progress") is not False):
+        continue
+    operation_id = record.get("package_mutation_operation_id")
+    generation = record.get("package_mutation_generation")
+    if (not isinstance(operation_id, str) or not operation_pattern.fullmatch(operation_id) or
+            type(generation) is not int or generation < 1):
+        continue
+    try:
+        result_time = datetime.fromisoformat(str(result.get("timestamp", "")).replace("Z", "+00:00"))
+        invalidated_time = datetime.fromisoformat(
+            str(record.get("package_data_invalidated_at", "")).replace("Z", "+00:00")
+        )
+    except (TypeError, ValueError):
+        continue
+    if (result_time.tzinfo is None or invalidated_time.tzinfo is None or
+            result_time < started or result_time < invalidated_time):
+        continue
+
+    node = record.get("node")
+    if target_type == "host":
+        if (not isinstance(node, str) or not node_pattern.fullmatch(node) or
+                target_id != f"host:{node}"):
+            continue
+    elif target_type in {"lxc", "vm"}:
+        if not guest_pattern.fullmatch(target_id) or not isinstance(node, str) or not node_pattern.fullmatch(node):
+            continue
+    elif target_type == "external":
+        if not external_pattern.fullmatch(target_id):
+            continue
+        node = ""
+    else:
+        continue
+    print("\t".join((target_type, target_id, node, operation_id, str(generation))))
+PY
+}
+
+refresh_completed_global_mutations() {
+  local status_file="$1" started_at="$2" run_id="$3"
+  local target_type target_id node operation_id generation refresh_rc failed=0 targets
+  local -a check_command=()
+  targets=$(global_post_update_refresh_targets "$status_file" "$started_at" "$run_id") || {
+    printf 'Could not validate run-scoped targets for targeted post-update status refresh.\n' >&2
+    return 1
+  }
+  [[ -n "$targets" ]] || return 0
+  [[ -x "$CHECK_CLI" ]] || {
+    printf 'Targeted post-update status refresh unavailable: check CLI is not executable.\n' >&2
+    return 127
+  }
+  while IFS=$'\t' read -r target_type target_id node operation_id generation; do
+    [[ -n "$target_id" ]] || continue
+    case "$target_type" in
+      host) check_command=("$CHECK_CLI" check-node "$node") ;;
+      lxc|vm|external) check_command=("$CHECK_CLI" check "$target_id") ;;
+      *) continue ;;
+    esac
+    printf 'Refreshing package status for completed mutation %s (operation %s, generation %s).\n' \
+      "$target_id" "$operation_id" "$generation"
+    if UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true "${check_command[@]}" </dev/null; then
+      refresh_rc=0
+    else
+      refresh_rc=$?
+    fi
+    if [[ "$refresh_rc" -ne 0 ]]; then
+      printf 'Targeted post-update status refresh failed for %s (exit code %s); package data remains subject to existing freshness gates.\n' \
+        "$target_id" "$refresh_rc" >&2
+      failed=1
+    fi
+  done <<< "$targets"
+  return "$failed"
 }
 
 trace_external_event() {
@@ -1996,13 +2107,13 @@ PY
 # fail-closed.  A positive mutation must therefore outrank a neutral no-op,
 # while an incomplete aggregate can never be rendered as skipped.
 classify_current_global_update_result() {
-  local started="$1"
-  python3 - "$STATUS_MODEL_FILE" "$started" <<'PY'
+  local started="$1" run_id="$2"
+  python3 - "$STATUS_MODEL_FILE" "$started" "$run_id" <<'PY'
 import json
 import sys
 from datetime import datetime
 
-status_file, started_value = sys.argv[1:]
+status_file, started_value, expected_run_id = sys.argv[1:]
 
 def stamp(value):
     if not isinstance(value, str) or not value:
@@ -2030,7 +2141,8 @@ for record in payload["targets"]:
         continue
     result = record.get("last_update")
     result_stamp = stamp(result.get("timestamp")) if isinstance(result, dict) else None
-    if result_stamp is None or result_stamp < started_at:
+    if (result_stamp is None or result_stamp < started_at or
+            result.get("run_id") != expected_run_id):
         continue
     status = str(result.get("status") or "").lower()
     pending = result.get("pending_before")
@@ -2393,7 +2505,7 @@ global_selection_noop_marker_valid() {
 
 run_global_job() {
   local unit="$1" update_script="$2" target=all-systems file started exit_code lock_file
-  local post_check_rc=0 preserve_rc=0 post_check_message="" update_result_snapshot="" pre_update_snapshot="" terminal_state job_exit_code local_result_class
+  local post_check_rc=0 preserve_rc=0 targeted_refresh_rc=0 post_check_message="" update_result_snapshot="" pre_update_snapshot="" terminal_state job_exit_code local_result_class
   valid_unit "$unit" || return 2
   valid_global_target "$target" || return 2
   file=$(state_file "$unit")
@@ -2450,6 +2562,11 @@ run_global_job() {
   list_jobs >/dev/null 2>&1 || true
   trace_external_event after_remote_sync
   [[ -z "$pre_update_snapshot" ]] || apply_pre_update_counts "$STATUS_MODEL_FILE" "$pre_update_snapshot" "$started" "$unit" || true
+  if [[ "$exit_code" -ne 0 ]]; then
+    trace_external_event before_targeted_post_check
+    refresh_completed_global_mutations "$STATUS_MODEL_FILE" "$started" "$unit" || targeted_refresh_rc=$?
+    trace_external_event after_targeted_post_check "$targeted_refresh_rc"
+  fi
   terminal_state="failed"
   if [[ "$exit_code" -eq 0 ]]; then
     # The following full check is the inventory authority and must be allowed
@@ -2480,7 +2597,7 @@ run_global_job() {
     preserve_rc=0
     trace_external_event before_preserve
     if [[ -n "$update_result_snapshot" ]]; then
-      preserve_update_results "$STATUS_MODEL_FILE" "$update_result_snapshot" "$started" || preserve_rc=$?
+      preserve_update_results "$STATUS_MODEL_FILE" "$update_result_snapshot" "$started" "$unit" || preserve_rc=$?
     else
       preserve_rc=1
     fi
@@ -2494,7 +2611,7 @@ run_global_job() {
     trace_external_event before_update_notification
     send_update_notification "$STATUS_MODEL_FILE" "$started"
   elif [[ "$exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
-    local_result_class=$(classify_current_global_update_result "$started" 2>/dev/null || printf 'incomplete')
+    local_result_class=$(classify_current_global_update_result "$started" "$unit" 2>/dev/null || printf 'incomplete')
     case "$local_result_class" in
       positive_confirmed|positive_unconfirmed)
         # The aggregate returned the neutral code even though at least one
@@ -2542,6 +2659,13 @@ run_global_job() {
   else
     trace_external_event before_update_notification
     send_update_notification "$STATUS_MODEL_FILE" "$started"
+  fi
+  if [[ "$targeted_refresh_rc" -ne 0 ]]; then
+    if [[ -n "$post_check_message" ]]; then
+      post_check_message+="; targeted post-update status refresh failed (exit code $targeted_refresh_rc)"
+    else
+      post_check_message="targeted post-update status refresh failed (exit code $targeted_refresh_rc)"
+    fi
   fi
   [[ -z "$pre_update_snapshot" ]] || rm -f -- "$pre_update_snapshot"
   cleanup_interactive_runtime "$unit" || true

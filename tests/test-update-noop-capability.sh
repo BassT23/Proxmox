@@ -88,7 +88,7 @@ cat > "$WORK_DIR/status-skipped.json" <<'JSON'
   {"id":"115","type":"lxc","check_status":"ok","reachable":true,
    "updates":{"available":0},"package_data_invalidated":false,
    "package_mutation_in_progress":false,
-   "last_update":{"status":"skipped","timestamp":"2026-10-18T00:00:01Z","exit_code":0,"pending_before":0}}
+   "last_update":{"status":"skipped","timestamp":"2026-10-18T00:00:01Z","exit_code":0,"pending_before":0,"run_id":"ultimate-updater-update-all-systems-skipped"}}
 ]}
 JSON
 cat > "$WORK_DIR/jobs/ultimate-updater-update-115-skipped.state" <<'STATE'

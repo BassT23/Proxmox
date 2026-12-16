@@ -2355,6 +2355,7 @@ PY
 
 STATUS_MODEL_PRESERVE_UPDATE_RESULTS() {
   local source_file="$1" started_at="$2"
+  local expected_run_id="${3:-}"
   local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
   local status_lock_file="${status_file}.lock" status_lock_fd
   exec {status_lock_fd}>"$status_lock_file" || return 1
@@ -2362,14 +2363,15 @@ STATUS_MODEL_PRESERVE_UPDATE_RESULTS() {
     exec {status_lock_fd}>&-
     return 1
   fi
-  python3 - "$source_file" "$status_file" "$started_at" <<'PY'
+  python3 - "$source_file" "$status_file" "$started_at" "$expected_run_id" <<'PY'
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime
 
-source_file, status_file, started_at = sys.argv[1:]
+source_file, status_file, started_at, expected_run_id = sys.argv[1:]
 try:
     with open(source_file, encoding="utf-8") as source:
         before = json.load(source)
@@ -2383,6 +2385,17 @@ before_targets = before.get("targets") if isinstance(before, dict) else None
 current_targets = current.get("targets") if isinstance(current, dict) else None
 if not isinstance(before_targets, list) or not isinstance(current_targets, list):
     raise SystemExit(1)
+if expected_run_id and not re.fullmatch(r"ultimate-updater-update-[A-Za-z0-9_.@:-]{1,180}", expected_run_id):
+    raise SystemExit(1)
+
+def parse_stamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 current_by_id = {
     str(item.get("id")): item for item in current_targets
@@ -2396,11 +2409,32 @@ for item in before_targets:
     timestamp = last_update.get("timestamp") if isinstance(last_update, dict) else None
     if not target_id or not isinstance(last_update, dict) or not timestamp:
         continue
-    try:
-        update_time = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
+    update_time = parse_stamp(timestamp)
+    if update_time is None or update_time < started or target_id not in current_by_id:
         continue
-    if update_time >= started and target_id in current_by_id:
+    if expected_run_id and last_update.get("run_id") != expected_run_id:
+        continue
+    current_result = current_by_id[target_id].get("last_update")
+    current_time = parse_stamp(current_result.get("timestamp")) if isinstance(current_result, dict) else None
+    if isinstance(current_result, dict) and current_time is None:
+        # A check may replace a same-run result with its explicit unknown
+        # placeholder. Restore that result, but do not overwrite a terminal or
+        # otherwise timestamped result whose ordering cannot be established.
+        if (current_result.get("status") not in (None, "", "unknown") or
+                current_result.get("timestamp") not in (None, "")):
+            continue
+    if current_time is not None and current_time > update_time:
+        continue
+    if current_time == update_time:
+        if not isinstance(current_result, dict) or current_result.get("run_id") != last_update.get("run_id"):
+            continue
+        # Preserve only fields that the same-timestamp current result lacks.
+        # Never replace values already supplied by the later status path.
+        merged = dict(last_update)
+        merged.update(current_result)
+        if merged != current_result:
+            current_by_id[target_id]["last_update"] = merged
+    else:
         current_by_id[target_id]["last_update"] = last_update
 
 directory = os.path.dirname(os.path.abspath(status_file)) or "."

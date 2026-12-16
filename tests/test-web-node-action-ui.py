@@ -72,6 +72,10 @@ function prepare() {{
   assert.equal(oldTransitionOnly(active, done), true);
   assert.equal(oldTransitionOnly(done, done), false);
   assert.equal(needsStatusRefresh(undefined, done), true);
+  const completedGlobal = {{unit:'global-unit', type:'update', target:'all-systems', state:'failed', remote:false}};
+  assert.equal(needsStatusRefresh(undefined, completedGlobal), true);
+  assert.equal(needsStatusRefresh(completedGlobal, completedGlobal), false);
+  assert.equal(needsStatusRefresh(undefined, {{...completedGlobal, target:'901'}}), false);
   assert.equal(needsStatusRefresh({{...active, remote:false}}, {{...active, remote:false, state:'completed'}}), true);
   assert.equal(needsStatusRefresh(undefined, {{...done, status_refresh:'pending'}}), false);
 
@@ -112,6 +116,25 @@ function prepare() {{
   nextJobs = [{{unit:'remote-update', type:'update', state:'completed', remote:true, status_refresh:'done'}}];
   await loadJobs(0);
   assert.equal(statusLoads, 2);
+  assert.equal(visibleSummary, '0 normal · 0 security');
+
+  // A browser reopened after the global job finished has no prior running
+  // observation; the first terminal job-list response must still refresh data.
+  currentStatus = {{targets:[oldHost]}};
+  nextStatus = {{targets:[freshHost]}};
+  const activeGlobal = {{...completedGlobal, state:'running'}};
+  const loadsBeforeClosedBrowser = statusLoads;
+  jobs = [];
+  nextJobs = [activeGlobal];
+  await loadJobs(0);
+  assert.equal(statusLoads, loadsBeforeClosedBrowser);
+
+  // Closing the browser drops only its in-memory observations; the server-side
+  // job continues. A new page sees the terminal state on its first poll.
+  jobs = [];
+  nextJobs = [completedGlobal];
+  await loadJobs(0);
+  assert.equal(statusLoads, loadsBeforeClosedBrowser + 1);
   assert.equal(visibleSummary, '0 normal · 0 security');
 
   prepare();

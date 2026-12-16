@@ -3,6 +3,13 @@ Changelog:
 
 **Unreleased**
 
+Fixed:
+- Global update runs now refresh only run-matched targets whose completed
+  package mutation remains invalidated and inactive after a partial failure.
+  Successful partial results are preserved monotonically, remote workers carry
+  the global run identity, and a Web UI opened after job completion reloads the
+  current backend status without releasing unresolved reservations.
+
 Documentation:
 - Reconciled the 5.2 README, release and upgrade notes, API, cluster, package,
   backup, lifecycle, Web UI, and troubleshooting guidance with Beta 5 behavior.

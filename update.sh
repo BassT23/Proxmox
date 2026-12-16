@@ -3945,6 +3945,10 @@ UPDATE_HOST () {
   if [[ "${UU_API_ACTION:-}" == update ]]; then
     API_UPDATE_REJECT_UNSAFE_SCRIPT_PATH "$HOST" host proxmox || return $?
   fi
+  if [[ -n "${UU_UPDATE_RUN_ID:-}" ]]; then
+    printf -v selected_scope_env 'UU_UPDATE_RUN_ID=%q ' "$UU_UPDATE_RUN_ID"
+    remote_update_env+="$selected_scope_env"
+  fi
   if [[ -z "$host_node" ]]; then
     host_node=$(cluster_target_node_for_host "$HOST") || {
       printf 'Could not determine the canonical node identity for host %s; update aborted.\n' "$HOST" >&2
