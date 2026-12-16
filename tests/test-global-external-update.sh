@@ -46,6 +46,16 @@ printf 'mock external update success: %s\n' "$1"
 if [[ "$1" == rocky-984 && "${UU_FAIL_EXTERNAL:-false}" == true ]]; then
   exit 42
 fi
+LOCAL_FILES="$UU_LOCAL_FILES" STATUS_MODEL_FILE="$UU_STATUS_MODEL_FILE" \
+  source "$UU_STATUS_MODEL_SCRIPT"
+STATUS_MODEL_CAPTURE_TARGET_GENERATION "$1"
+STATUS_MODEL_UPSERT "$1" external ssh true Debian 13 apt 1 false updates_available "" "" \
+  1 0 true now "$STATUS_MODEL_CHECK_GENERATION" \
+  "$STATUS_MODEL_CHECK_STARTED_DURING_MUTATION" ""
+operation_id=$(STATUS_MODEL_NEW_OPERATION_ID)
+STATUS_MODEL_INVALIDATE_PACKAGE_DATA "$1" external "" "$operation_id"
+STATUS_MODEL_COMPLETE_PACKAGE_MUTATION "$1" external "" "$operation_id"
+STATUS_MODEL_UPDATE_RESULT "$1" success 0 "" "" "" 1
 EXTERNAL
 chmod +x "$WORK_DIR"/{target-inventory.sh,update.sh,external-apt.sh}
 
@@ -53,6 +63,10 @@ run_global() {
   UU_LOCAL_FILES="$WORK_DIR" UU_UPDATE_SCRIPT="$WORK_DIR/update.sh" \
     UU_INVENTORY_SCRIPT="$WORK_DIR/target-inventory.sh" \
     UU_EXTERNAL_SCRIPT="$WORK_DIR/external-apt.sh" UU_EXTERNAL_CALLS="$WORK_DIR/calls" \
+    UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" STATUS_MODEL_FILE="$WORK_DIR/status.json" \
+    UU_STATUS_MODEL_SCRIPT="$ROOT_DIR/status-model.sh" \
+    UU_UPDATE_RUN_ID=ultimate-updater-update-global-external-fixture \
+    UU_UPDATE_RUN_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
     "$ROOT_DIR/global-update.sh"
 }
 

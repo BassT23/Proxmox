@@ -113,6 +113,7 @@ shell_tests=(
   tests/test-cluster-selected-guest-worker-scope.sh
   tests/test-cluster-empty-selection-job.sh
   tests/test-global-update-partial-results.sh
+  tests/test-global-external-result-semantics.sh
   tests/test-package-mutation-quiescence.sh
   tests/test-cli-post-update-capture-default.sh
   tests/test-welcome-age-from-status.sh

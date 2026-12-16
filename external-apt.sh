@@ -91,12 +91,13 @@ load_target() {
 }
 
 remote_check() {
-  local apt_count_command apt_count_command_no_refresh rpm_count_command
+  local apt_count_command apt_count_command_no_refresh rpm_count_command update_preflight_env=""
+  [[ "${1:-check}" == update ]] && update_preflight_env='UU_EXTERNAL_UPDATE_PREFLIGHT=true '
   apt_count_command=$(APT_COUNT_REMOTE_COMMAND) || return 1
   apt_count_command_no_refresh=$(UU_APT_COUNT_SKIP_REFRESH=true APT_COUNT_REMOTE_COMMAND) || return 1
   rpm_count_command=$(RPM_COUNT_REMOTE_COMMAND) || return 1
   RUN_SSH_IDENTITY_FILE="$EXTERNAL_IDENTITY_FILE" RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" \
-    "UU_EXTERNAL_TARGET_NAME=$EXTERNAL_TARGET UU_EXTERNAL_HELPER_PATH=$(printf '%q' "$EXTERNAL_HELPER_PATH") UU_EXTERNAL_HELPER_VERSION=$(printf '%q' "$EXTERNAL_HELPER_VERSION") UU_APT_COUNT_COMMAND=$(printf '%q' "$apt_count_command") UU_APT_COUNT_COMMAND_NO_REFRESH=$(printf '%q' "$apt_count_command_no_refresh") UU_RPM_COUNT_COMMAND=$(printf '%q' "$rpm_count_command") bash -s" <<'REMOTE_CHECK'
+    "${update_preflight_env}UU_EXTERNAL_TARGET_NAME=$EXTERNAL_TARGET UU_EXTERNAL_HELPER_PATH=$(printf '%q' "$EXTERNAL_HELPER_PATH") UU_EXTERNAL_HELPER_VERSION=$(printf '%q' "$EXTERNAL_HELPER_VERSION") UU_APT_COUNT_COMMAND=$(printf '%q' "$apt_count_command") UU_APT_COUNT_COMMAND_NO_REFRESH=$(printf '%q' "$apt_count_command_no_refresh") UU_RPM_COUNT_COMMAND=$(printf '%q' "$rpm_count_command") bash -s" <<'REMOTE_CHECK'
 set -u
 config=/etc/ultimate-updater/external.conf
 config_value() {
@@ -144,7 +145,12 @@ if ! awk -F= '
   printf 'UU_RESULT|error|unknown|unknown|null|null||EXTERNAL_CONFIG_INVALID|local External config is invalid\n'
   exit 27
 fi
-if ! filter_allows check "${UU_EXTERNAL_TARGET_NAME:-$(hostname)}"; then
+if [ "${UU_EXTERNAL_UPDATE_PREFLIGHT:-false}" = true ]; then
+  if ! filter_allows update "${UU_EXTERNAL_TARGET_NAME:-$(hostname)}"; then
+    printf 'UU_RESULT|skipped|unknown|unknown|null|null||EXTERNAL_TARGET_FILTERED|excluded by local update filter\n'
+    exit 0
+  fi
+elif ! filter_allows check "${UU_EXTERNAL_TARGET_NAME:-$(hostname)}"; then
   printf 'UU_RESULT|skipped|%s|%s|null|null||EXTERNAL_FILTERED|excluded by local check filter\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
   exit 0
 fi
@@ -208,6 +214,22 @@ EOF
   if [ -e "${UU_REBOOT_REQUIRED_FILE:-/var/run/reboot-required}" ] ||
     [ -e "${UU_REBOOT_REQUIRED_PACKAGES_FILE:-/var/run/reboot-required.pkgs}" ]; then reboot=true; fi
 else
+  if [ "${UU_EXTERNAL_UPDATE_PREFLIGHT:-false}" = true ]; then
+    refresh_manager=$(command -v dnf5 || command -v dnf || command -v yum || true)
+    [ -n "$refresh_manager" ] || {
+      printf 'UU_RESULT|error|%s|%s|null|null|dnf|RPM_REFRESH_UNAVAILABLE|no RPM metadata refresh command is available\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
+      exit 24
+    }
+    if "$refresh_manager" -q check-update >/dev/null 2>&1; then
+      refresh_rc=0
+    else
+      refresh_rc=$?
+    fi
+    if [ "$refresh_rc" -ne 0 ] && [ "$refresh_rc" -ne 100 ]; then
+      printf 'UU_RESULT|error|%s|%s|null|null|dnf|RPM_REFRESH_FAILED|RPM metadata refresh failed (exit %s)\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}" "$refresh_rc"
+      exit "$refresh_rc"
+    fi
+  fi
   rpm_counts=$(bash -c "$UU_RPM_COUNT_COMMAND") || {
     printf 'UU_RESULT|error|%s|%s|null|null|dnf|RPM_COUNT_FAILED|structured RPM metadata query failed\n' "${PRETTY_NAME:-unknown}" "${VERSION_ID:-}"
     exit 25
@@ -252,9 +274,14 @@ record_check_error() {
 check_target() {
   local result rc marker check_status os_name os_version updates reboot updater code message package_details_encoded package_details_json
   local normal_updates security_updates security_split_supported
-  result=$(remote_check 2>&1)
+  EXTERNAL_LAST_CHECK_STATUS=""
+  EXTERNAL_LAST_CHECK_UPDATES=""
+  EXTERNAL_LAST_CHECK_RC=0
+  result=$(remote_check "${1:-check}" 2>&1)
   rc=$?
+  EXTERNAL_LAST_CHECK_RC=$rc
   if [[ $rc -ne 0 && "$result" != UU_RESULT\|* ]]; then
+    EXTERNAL_LAST_CHECK_STATUS=error
     code=$(CLASSIFY_SSH_EXIT "$rc")
     if [[ "$code" == SSH_TIMEOUT || "$code" == SSH_CONNECTION_FAILED ]]; then
       record_check_error false offline "$code" "SSH transport failed: $result"
@@ -267,12 +294,23 @@ check_target() {
   IFS='|' read -r marker check_status os_name os_version updates reboot updater code message \
     normal_updates security_updates security_split_supported package_details_encoded <<< "$result"
   if [[ "$marker" != UU_RESULT ]]; then
+    EXTERNAL_LAST_CHECK_STATUS=error
+    [[ "$EXTERNAL_LAST_CHECK_RC" -ne 0 ]] || EXTERNAL_LAST_CHECK_RC=1
     record_check_error true error REMOTE_CHECK_FAILED "Unexpected remote check response"
     return 1
   fi
   case "$check_status" in
     ok)
       local state=ok
+      if [[ ! "$updates" =~ ^[0-9]+$ || "$updates" -lt 0 ]]; then
+        EXTERNAL_LAST_CHECK_STATUS=error
+        EXTERNAL_LAST_CHECK_RC=25
+        record_check_error true error APT_COUNT_INVALID "Remote check returned an invalid package count" || true
+        printf 'external-linux: %s: remote check returned an invalid package count\n' "$EXTERNAL_TARGET" >&2
+        return 1
+      fi
+      EXTERNAL_LAST_CHECK_STATUS=ok
+      EXTERNAL_LAST_CHECK_UPDATES="$updates"
       [[ "$updates" -gt 0 || "$reboot" == true ]] && state=updates_available
       package_details_json=""
       if [[ -n "$package_details_encoded" ]]; then
@@ -281,16 +319,32 @@ check_target() {
         package_details_json='[]'
       fi
       STATUS_MODEL_UPSERT "$EXTERNAL_TARGET" external ssh true "$os_name" "$os_version" "$updater" \
-        "$updates" "$reboot" "$state" "" "" "$normal_updates" "$security_updates" "$security_split_supported" now "" "" "$package_details_json"
+        "$updates" "$reboot" "$state" "" "" "$normal_updates" "$security_updates" "$security_split_supported" now "" "" "$package_details_json" || {
+          EXTERNAL_LAST_CHECK_STATUS=error
+          EXTERNAL_LAST_CHECK_RC=43
+          return 1
+        }
       printf '%s: %s, %s updates, reboot_required=%s\n' "$EXTERNAL_TARGET" "$os_name" "$updates" "$reboot"
       ;;
     unsupported|error)
-      STATUS_MODEL_UPSERT "$EXTERNAL_TARGET" external ssh true "$os_name" "$os_version" "" null null "$check_status" "${code:-REMOTE_CHECK_FAILED}" "${message:-Remote check failed}"
+      EXTERNAL_LAST_CHECK_STATUS="$check_status"
+      [[ "$check_status" != unsupported || "$EXTERNAL_LAST_CHECK_RC" -ne 0 ]] || EXTERNAL_LAST_CHECK_RC=21
+      [[ "$check_status" != error || "$EXTERNAL_LAST_CHECK_RC" -ne 0 ]] || EXTERNAL_LAST_CHECK_RC=1
+      STATUS_MODEL_UPSERT "$EXTERNAL_TARGET" external ssh true "$os_name" "$os_version" "" null null "$check_status" "${code:-REMOTE_CHECK_FAILED}" "${message:-Remote check failed}" || {
+        EXTERNAL_LAST_CHECK_STATUS=error
+        EXTERNAL_LAST_CHECK_RC=43
+        return 1
+      }
       printf 'external-linux: %s: %s\n' "$EXTERNAL_TARGET" "${message:-Remote check failed}" >&2
       return 1
       ;;
     skipped)
-      STATUS_MODEL_UPSERT "$EXTERNAL_TARGET" external ssh true "$os_name" "$os_version" "$updater" null null not_checked "$code" "$message"
+      EXTERNAL_LAST_CHECK_STATUS=skipped
+      STATUS_MODEL_UPSERT "$EXTERNAL_TARGET" external ssh true "$os_name" "$os_version" "$updater" null null not_checked "$code" "$message" || {
+        EXTERNAL_LAST_CHECK_STATUS=error
+        EXTERNAL_LAST_CHECK_RC=43
+        return 1
+      }
       printf '%s: check skipped by local External filter\n' "$EXTERNAL_TARGET"
       ;;
     *)
@@ -386,33 +440,67 @@ REMOTE_UPDATE
 }
 
 update_target() {
-  local output rc code operation_id="${UU_PACKAGE_MUTATION_OPERATION_ID:-}" pending_before=""
+  local output rc code operation_id="${UU_PACKAGE_MUTATION_OPERATION_ID:-}" pending_before="" check_rc=0
   local -a safety_args=("$EXTERNAL_SAFETY_SCRIPT" check "$EXTERNAL_TARGET")
   if [[ "${UU_EXTERNAL_BACKUP_OVERRIDE:-false}" == true ]]; then
     safety_args+=(--override)
   fi
+  # A cached controller count is not an update baseline. Refresh the remote
+  # package view first, bypassing check-only filters but honoring the target's
+  # update filter. This also distinguishes a genuine no-op from stale zero.
+  check_target update || check_rc=$?
+  case "$EXTERNAL_LAST_CHECK_STATUS" in
+    skipped)
+      STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" skipped 10 "" "" "" "" \
+        EXTERNAL_TARGET_FILTERED "Target is excluded by its local update filter." || return 43
+      printf '%s: update skipped by local External filter\n' "$EXTERNAL_TARGET"
+      STATUS_MODEL_TRACE_EVENT external_returned "$EXTERNAL_TARGET" "${UU_UPDATE_WARNING_RC:-10}" || true
+      return "${UU_UPDATE_WARNING_RC:-10}"
+      ;;
+    unsupported)
+      STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" unsupported 21 "" "" "" "" \
+        UNSUPPORTED_GUEST_OS "Target operating system is not supported." || return 43
+      printf '%s: update unsupported\n' "$EXTERNAL_TARGET"
+      STATUS_MODEL_TRACE_EVENT external_returned "$EXTERNAL_TARGET" "${UU_UPDATE_WARNING_RC:-10}" || true
+      return "${UU_UPDATE_WARNING_RC:-10}"
+      ;;
+    error)
+      rc="$EXTERNAL_LAST_CHECK_RC"
+      [[ "$rc" -gt 0 ]] || rc=1
+      STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" failed "$rc" || return 43
+      printf 'external-linux: %s: fresh package check failed (exit code %s)\n' "$EXTERNAL_TARGET" "$rc" >&2
+      return "$rc"
+      ;;
+    ok) pending_before="$EXTERNAL_LAST_CHECK_UPDATES" ;;
+    *)
+      STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" failed 43 || return 43
+      printf 'external-linux: %s: fresh package check result was unavailable\n' "$EXTERNAL_TARGET" >&2
+      return 43
+      ;;
+  esac
+  [[ "$check_rc" -eq 0 || "$EXTERNAL_LAST_CHECK_STATUS" != ok ]] || return 43
+  if [[ "$pending_before" == 0 ]]; then
+    STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" skipped 10 "" "" "" 0 \
+      NO_UPDATES_AVAILABLE "No package updates were available in the fresh remote check." || return 43
+    printf '✅ %s: up to date; no package mutation was required\n' "$EXTERNAL_TARGET"
+    STATUS_MODEL_TRACE_EVENT external_returned "$EXTERNAL_TARGET" "${UU_UPDATE_WARNING_RC:-10}" || true
+    return "${UU_UPDATE_WARNING_RC:-10}"
+  fi
+  [[ "$pending_before" =~ ^[0-9]+$ ]] || return 43
   [[ -x "$EXTERNAL_SAFETY_SCRIPT" ]] || {
     printf 'External update blocked: backup safety component is unavailable.\n' >&2
+    STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" failed 42 "" "" "" "$pending_before" || return 43
     return 42
   }
-  [[ -n "$operation_id" ]] || operation_id=$(STATUS_MODEL_NEW_OPERATION_ID) || return 43
-  pending_before=$(python3 - "${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" "$EXTERNAL_TARGET" <<'PY'
-import json
-import sys
-
-try:
-    payload = json.load(open(sys.argv[1], encoding="utf-8"))
-    target = next(item for item in payload.get("targets", [])
-                  if isinstance(item, dict) and str(item.get("id")) == sys.argv[2])
-    value = target.get("updates", {}).get("available")
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        print(value)
-except (OSError, ValueError, TypeError, StopIteration, json.JSONDecodeError):
-    pass
-PY
-  ) || pending_before=""
   STATUS_MODEL_TRACE_EVENT external_before_update "$EXTERNAL_TARGET" "" || true
-  "${safety_args[@]}" || return $?
+  if "${safety_args[@]}"; then
+    :
+  else
+    rc=$?
+    STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" failed "$rc" "" "" "" "$pending_before" || return 43
+    return "$rc"
+  fi
+  [[ -n "$operation_id" ]] || operation_id=$(STATUS_MODEL_NEW_OPERATION_ID) || return 43
   if declare -f STATUS_MODEL_INVALIDATE_PACKAGE_DATA >/dev/null 2>&1; then
     if ! STATUS_MODEL_INVALIDATE_PACKAGE_DATA "$EXTERNAL_TARGET" external "" "$operation_id"; then
       printf 'External update blocked: package freshness could not be invalidated.\n' >&2
@@ -430,7 +518,8 @@ PY
   if [[ $rc -eq 0 ]]; then
     if [[ "$output" == *EXTERNAL_FILTERED* ]]; then
       STATUS_MODEL_TRACE_EVENT external_before_result_write "$EXTERNAL_TARGET" "" || true
-      STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" skipped 0 "" "" "" "$pending_before"
+      STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" skipped 10 "" "" "" "" \
+        EXTERNAL_TARGET_FILTERED "Target was excluded by its local update filter before mutation."
       local result_rc=$?
       STATUS_MODEL_TRACE_EVENT external_result_write_rc "$EXTERNAL_TARGET" "$result_rc" || true
       STATUS_MODEL_TRACE_EVENT external_after_result_write "$EXTERNAL_TARGET" "" || true

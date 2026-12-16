@@ -44,7 +44,7 @@ UPDATE_FINAL_FUNCTIONS="$WORK_DIR/functions.sh"
 export UU_JOB_WORK_DIR UU_JOB_RUNTIME_MANAGED UPDATE_FINAL_FUNCTIONS
 CHECK_CLI="$WORK_DIR/check-cli"
 mkdir -p "$JOB_STATE_DIR/runtime" "$UU_JOB_WORK_DIR"
-printf 'schema_version=1\n' > "$STATUS_MODEL_FILE"
+printf '{"schema_version":1,"targets":[]}\n' > "$STATUS_MODEL_FILE"
 unit=ultimate-updater-update-global-empty
 file="$JOB_STATE_DIR/$unit.state"
 printf 'unit=%s\ntarget=all-systems\nstarted_at=2026-12-10T09:00:00Z\n' "$unit" > "$file"

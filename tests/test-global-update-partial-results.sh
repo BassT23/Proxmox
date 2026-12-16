@@ -14,10 +14,10 @@ new_case() {
   chmod 755 "$dir/local/job-runner.sh"
   cat > "$dir/local/status.json" <<'JSON'
 {"schema_version":1,"targets":[
-  {"id":"host:node1","type":"host","node":"node1","name":"node1","check_status":"ok","reachable":true,"updates":{"available":4},"package_checked_at":"2026-12-01T00:00:00Z","package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"last_update":{"status":"unknown","timestamp":null}},
-  {"id":"901","type":"lxc","node":"node1","name":"guest-901","check_status":"ok","reachable":true,"updates":{"available":2},"package_checked_at":"2026-12-01T00:00:00Z","package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"last_update":{"status":"unknown","timestamp":null}},
-  {"id":"902","type":"vm","node":"node1","name":"guest-902","check_status":"ok","reachable":true,"updates":{"available":2},"package_checked_at":"2026-12-01T00:00:00Z","package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"last_update":{"status":"unknown","timestamp":null}},
-  {"id":"903","type":"vm","node":"node1","name":"excluded-903","check_status":"ok","reachable":true,"updates":{"available":2},"package_checked_at":"2026-12-01T00:00:00Z","package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"last_update":{"status":"unknown","timestamp":null}}
+  {"id":"host:node1","type":"host","node":"node1","transport":"local","name":"node1","check_status":"ok","reachable":true,"updates":{"available":4},"package_checked_at":"2026-12-01T00:00:00Z","package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"last_update":{"status":"unknown","timestamp":null}},
+  {"id":"901","type":"lxc","node":"node1","transport":"pct","name":"guest-901","check_status":"ok","reachable":true,"updates":{"available":2},"package_checked_at":"2026-12-01T00:00:00Z","package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"last_update":{"status":"unknown","timestamp":null}},
+  {"id":"902","type":"vm","node":"node1","transport":"qga","name":"guest-902","check_status":"ok","reachable":true,"updates":{"available":2},"package_checked_at":"2026-12-01T00:00:00Z","package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"last_update":{"status":"unknown","timestamp":null}},
+  {"id":"903","type":"vm","node":"node1","transport":"qga","name":"excluded-903","check_status":"ok","reachable":true,"updates":{"available":2},"package_checked_at":"2026-12-01T00:00:00Z","package_data_invalidated":false,"package_mutation_generation":1,"package_mutation_in_progress":false,"last_update":{"status":"unknown","timestamp":null}}
 ]}
 JSON
   cat > "$dir/jobs/$unit.state" <<STATE
@@ -36,6 +36,12 @@ STATE
 #!/usr/bin/env bash
 exit 1
 SYSTEMCTL
+  cat > "$dir/bin/mail" <<'MAIL'
+#!/usr/bin/env bash
+cat >/dev/null
+exit 0
+MAIL
+  chmod 755 "$dir/bin/mail"
   chmod 755 "$dir/bin/systemctl"
   cat > "$dir/update.sh" <<'UPDATE'
 #!/usr/bin/env bash
@@ -57,14 +63,30 @@ targets = {item["id"]: item for item in payload["targets"]}
 def record(target_id, status, invalidated=False, active=False, result_run=run_id, pending=2):
     target = targets[target_id]
     target["last_update"] = {
-        "status": status, "timestamp": stamp, "exit_code": 0 if status != "failed" else 1,
+        "status": status, "timestamp": stamp,
+        "exit_code": 10 if status in {"skipped", "unsupported"} else (1 if status == "failed" else 0),
         "pending_before": pending, "run_id": result_run,
     }
+    if status in {"skipped", "unsupported"}:
+        target["last_update"]["skip_reason"] = {
+            "code": "NO_UPDATES_AVAILABLE" if status == "skipped" and pending == 0 else "UPDATE_SKIPPED",
+            "message": "Fixture neutral result",
+        }
     target["package_data_invalidated"] = invalidated
     target["package_data_invalidated_at"] = invalidated_at if invalidated else None
     target["package_mutation_generation"] = 2 if invalidated else 1
     target["package_mutation_in_progress"] = active
     target["package_mutation_operation_id"] = operation if invalidated else None
+    if status == "skipped" and pending == 0:
+        target["check_status"] = "ok"
+        target["reachable"] = True
+        target["updates"] = {"available": 0}
+        target["package_checked_at"] = stamp
+        target["last_check"] = stamp
+        target["package_data_invalidated"] = False
+        target["package_data_invalidated_at"] = None
+        target["package_mutation_in_progress"] = False
+        target["package_mutation_operation_id"] = None
 
 if scenario == "host-then-guest-fails":
     record("host:node1", "success", invalidated=True)
@@ -133,11 +155,16 @@ run_case() {
     UU_JOB_STATE_DIR="$dir/jobs" UU_LOCAL_FILES="$dir/local" \
     UU_STATUS_MODEL_FILE="$dir/local/status.json" \
     UU_STATUS_MODEL_SCRIPT="$dir/local/status-model.sh" \
+    UU_DEFER_NOTIFICATION=true \
     UU_CHECK_CLI="$dir/check-cli" \
     bash "$dir/local/job-runner.sh" run-global "$unit" "$dir/update.sh" >"$dir/output" 2>&1
   rc=$?
   set -e
-  [[ "$rc" -eq "$expected_runner_rc" ]] || { cat "$dir/output" >&2; return 1; }
+  [[ "$rc" -eq "$expected_runner_rc" ]] || {
+    cat "$dir/output" >&2
+    cat "$dir/local/status.json" >&2
+    return 1
+  }
 }
 
 unit=ultimate-updater-update-all-systems-host-success-guest-failure

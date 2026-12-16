@@ -2050,7 +2050,8 @@ def stamp(value):
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else None
     except (TypeError, ValueError):
         return None
 
@@ -2110,6 +2111,7 @@ classify_current_global_update_result() {
   local started="$1" run_id="$2"
   python3 - "$STATUS_MODEL_FILE" "$started" "$run_id" <<'PY'
 import json
+import re
 import sys
 from datetime import datetime
 
@@ -2119,7 +2121,8 @@ def stamp(value):
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else None
     except (TypeError, ValueError):
         return None
 
@@ -2136,6 +2139,11 @@ if started_at is None or not isinstance(payload, dict) or not isinstance(payload
     raise SystemExit(0)
 
 results = []
+intentional_skips = {
+    "EXTERNAL_TARGET_FILTERED", "TEMPLATE_TARGET", "STOPPED_UPDATE_DISABLED",
+    "RUNNING_UPDATE_DISABLED", "WINDOWS_UPDATES_DISABLED", "NO_SUPPORTED_TRANSPORT",
+    "UPDATE_SKIPPED",
+}
 for record in payload["targets"]:
     if not isinstance(record, dict):
         continue
@@ -2144,26 +2152,53 @@ for record in payload["targets"]:
     if (result_stamp is None or result_stamp < started_at or
             result.get("run_id") != expected_run_id):
         continue
+    target_id = record.get("id")
+    target_type = record.get("type")
+    target_node = record.get("node")
+    transport = record.get("transport")
+    exit_code = result.get("exit_code")
+    identity_valid = False
+    if isinstance(target_id, str) and target_type == "host":
+        identity_valid = bool(re.fullmatch(r"host:[A-Za-z0-9_.-]+", target_id) and
+                              target_node == target_id.removeprefix("host:") and
+                              transport in {"local", "ssh"})
+    elif isinstance(target_id, str) and target_type in {"lxc", "vm"}:
+        identity_valid = bool(re.fullmatch(r"[0-9]+", target_id) and
+                              isinstance(target_node, str) and target_node and
+                              transport in {"pct", "qga", "ssh"})
+    elif isinstance(target_id, str) and target_type == "external":
+        identity_valid = bool(re.fullmatch(r"[A-Za-z0-9_.-]+", target_id) and
+                              target_node in (None, "") and transport == "ssh")
+    if (not identity_valid or isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+        results.append("incomplete")
+        continue
     status = str(result.get("status") or "").lower()
     pending = result.get("pending_before")
     valid_pending = isinstance(pending, int) and not isinstance(pending, bool)
-    if status == "unsupported":
+    skip = result.get("skip_reason")
+    skip_code = skip.get("code") if isinstance(skip, dict) else None
+    if status == "unsupported" and exit_code == 10 and skip_code == "UNSUPPORTED_GUEST_OS":
         results.append("unsupported")
-    elif status == "skipped" and valid_pending and pending == 0 and \
-            (not isinstance(result.get("skip_reason"), dict) or
-             result["skip_reason"].get("code") in (None, "", "NO_UPDATES_AVAILABLE")):
-        results.append("up_to_date")
-    elif status == "skipped" and isinstance(result.get("skip_reason"), dict) and \
-            isinstance(result["skip_reason"].get("code"), str) and \
-            result["skip_reason"].get("code"):
+    elif status == "skipped" and exit_code == 10 and skip_code == "NO_UPDATES_AVAILABLE" and valid_pending and pending == 0:
+        updates = record.get("updates")
+        available = updates.get("available") if isinstance(updates, dict) else None
+        checked = stamp(record.get("package_checked_at"))
+        if (record.get("reachable") is True and record.get("check_status") in {"ok", "updates_available"} and
+                checked is not None and checked >= started_at and type(available) is int and available == 0 and
+                record.get("package_data_invalidated") is False and
+                record.get("package_mutation_in_progress") is False):
+            results.append("up_to_date")
+        else:
+            results.append("incomplete")
+    elif status == "skipped" and exit_code == 10 and isinstance(skip_code, str) and skip_code in intentional_skips:
         results.append("noop")
-    elif status == "skipped" and valid_pending and pending == 0:
-        results.append("noop")
-    elif status in {"success", "completed", "completed_with_warnings"} and valid_pending and pending > 0:
-        if status == "completed_with_warnings":
-            results.append("positive_unconfirmed")
-        elif record.get("package_data_invalidated") is False and \
-             record.get("package_mutation_in_progress") is False:
+    elif status == "completed_with_warnings" and exit_code == 0 and valid_pending and pending >= 0:
+        results.append("warning")
+    elif status in {"success", "completed"} and exit_code == 0 and valid_pending and pending > 0:
+        if record.get("package_mutation_in_progress") is True:
+            results.append("incomplete")
+        elif (record.get("package_mutation_in_progress") is False and
+              record.get("package_data_invalidated") is False):
             results.append("positive_confirmed")
         else:
             results.append("positive_unconfirmed")
@@ -2172,6 +2207,8 @@ for record in payload["targets"]:
 
 if not results or "incomplete" in results:
     print("incomplete")
+elif "warning" in results:
+    print("warning")
 elif "positive_confirmed" in results:
     print("positive_confirmed")
 elif "positive_unconfirmed" in results:
@@ -2280,24 +2317,28 @@ PY
 }
 
 explicitly_unsupported_global_result() {
-  local started_at="$1"
-  python3 - "${STATUS_MODEL_FILE:-}" "$started_at" <<'PY'
+  local started_at="$1" run_id="$2"
+  python3 - "${STATUS_MODEL_FILE:-}" "$started_at" "$run_id" <<'PY'
 import json
+import re
 import sys
 from datetime import datetime
 
-status_file, started_at = sys.argv[1:]
-if not status_file:
+status_file, started_value, expected_run_id = sys.argv[1:]
+if (not status_file or
+        not re.fullmatch(r"ultimate-updater-update-[A-Za-z0-9_.@:-]{1,180}", expected_run_id)):
     raise SystemExit(1)
 try:
     with open(status_file, encoding="utf-8") as source:
         payload = json.load(source)
-    started = datetime.fromisoformat(started_at.replace("Z", "+00:00")) if started_at else None
+    started = datetime.fromisoformat(started_value.replace("Z", "+00:00"))
 except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+if started.tzinfo is None or not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
     raise SystemExit(1)
 
 results = []
-for item in payload.get("targets", []) if isinstance(payload, dict) else []:
+for item in payload["targets"]:
     if not isinstance(item, dict):
         continue
     result = item.get("last_update")
@@ -2307,9 +2348,31 @@ for item in payload.get("targets", []) if isinstance(payload, dict) else []:
         timestamp = datetime.fromisoformat(str(result["timestamp"]).replace("Z", "+00:00"))
     except (TypeError, ValueError):
         continue
-    if started is not None and timestamp < started:
+    if timestamp.tzinfo is None or timestamp < started or result.get("run_id") != expected_run_id:
         continue
-    results.append(result.get("status"))
+    target_id = item.get("id")
+    target_type = item.get("type")
+    target_node = item.get("node")
+    transport = item.get("transport")
+    identity_valid = False
+    if isinstance(target_id, str) and target_type == "host":
+        identity_valid = bool(re.fullmatch(r"host:[A-Za-z0-9_.-]+", target_id) and
+                              target_node == target_id.removeprefix("host:") and
+                              transport in {"local", "ssh"})
+    elif isinstance(target_id, str) and target_type in {"lxc", "vm"}:
+        identity_valid = bool(re.fullmatch(r"[0-9]+", target_id) and
+                              isinstance(target_node, str) and target_node and
+                              transport in {"pct", "qga", "ssh"})
+    elif isinstance(target_id, str) and target_type == "external":
+        identity_valid = bool(re.fullmatch(r"[A-Za-z0-9_.-]+", target_id) and
+                              target_node in (None, "") and transport == "ssh")
+    skip = result.get("skip_reason")
+    if (identity_valid and result.get("status") == "unsupported" and
+            result.get("exit_code") == 10 and isinstance(skip, dict) and
+            skip.get("code") == "UNSUPPORTED_GUEST_OS"):
+        results.append("unsupported")
+    else:
+        results.append("incomplete")
 raise SystemExit(0 if results and all(status == "unsupported" for status in results) else 1)
 PY
 }
@@ -2495,17 +2558,40 @@ run_job() {
 }
 
 global_selection_noop_marker_valid() {
-  local unit="$1" directory marker
+  local unit="$1" directory marker status_file
   directory=$(job_runtime_dir "$unit") || return 1
   [[ "${UU_JOB_WORK_DIR:-}" == "$directory" && -d "$directory" && ! -L "$directory" ]] || return 1
   marker="$directory/cluster-selection-noop"
   [[ -f "$marker" && ! -L "$marker" ]] || return 1
-  grep -Fqx 'schema_version=1' "$marker" && grep -Fqx 'reason=no-selected-targets' "$marker"
+  grep -Fqx 'schema_version=1' "$marker" && grep -Fqx 'reason=no-selected-targets' "$marker" || return 1
+  # update.sh creates this provisionally for the Proxmox selection. External
+  # targets are dispatched afterwards, so any current External result proves
+  # that the global selection was not empty.
+  python3 - "$STATUS_MODEL_FILE" "$unit" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list):
+    raise SystemExit(1)
+for target in targets:
+    if not isinstance(target, dict) or target.get("type") != "external":
+        continue
+    result = target.get("last_update")
+    if isinstance(result, dict) and result.get("run_id") == sys.argv[2]:
+        raise SystemExit(1)
+raise SystemExit(0)
+PY
 }
 
 run_global_job() {
   local unit="$1" update_script="$2" target=all-systems file started exit_code lock_file
-  local post_check_rc=0 preserve_rc=0 targeted_refresh_rc=0 post_check_message="" update_result_snapshot="" pre_update_snapshot="" terminal_state job_exit_code local_result_class
+  local post_check_rc=0 preserve_rc=0 targeted_refresh_rc=0 post_check_message="" update_result_snapshot="" pre_update_snapshot="" terminal_state job_exit_code local_result_class global_result_class
   valid_unit "$unit" || return 2
   valid_global_target "$target" || return 2
   file=$(state_file "$unit")
@@ -2532,7 +2618,7 @@ run_global_job() {
       }
     fi
   fi
-  UU_DEFER_UPDATE_MAIL=true UU_UPDATE_RUN_ID="$unit" "$update_script"
+  UU_DEFER_UPDATE_MAIL=true UU_UPDATE_RUN_ID="$unit" UU_UPDATE_RUN_STARTED_AT="$started" "$update_script"
   exit_code=$?
   job_exit_code="$exit_code"
   trace_external_event after_global_dispatch "$exit_code"
@@ -2562,6 +2648,22 @@ run_global_job() {
   list_jobs >/dev/null 2>&1 || true
   trace_external_event after_remote_sync
   [[ -z "$pre_update_snapshot" ]] || apply_pre_update_counts "$STATUS_MODEL_FILE" "$pre_update_snapshot" "$started" "$unit" || true
+  global_result_class=$(classify_current_global_update_result "$started" "$unit" 2>/dev/null || printf 'incomplete')
+  if [[ "$exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
+    if [[ "$global_result_class" == positive_confirmed ]]; then
+      # Exit 10 can be the aggregate of neutral targets plus a real, fully
+      # reconciled mutation. Run the normal successful refresh/preservation
+      # path instead of reporting an error or a warning for a clean success.
+      exit_code=0
+      job_exit_code=0
+    fi
+  elif [[ "$exit_code" -eq 0 && "$global_result_class" == incomplete ]]; then
+    # A zero process status is not enough if this run has no complete,
+    # identity-bound terminal result for its selected work.
+    printf 'Global update returned success without a complete current result; refusing to finalize it as successful.\n' >&2
+    exit_code=1
+    job_exit_code=1
+  fi
   if [[ "$exit_code" -ne 0 ]]; then
     trace_external_event before_targeted_post_check
     refresh_completed_global_mutations "$STATUS_MODEL_FILE" "$started" "$unit" || targeted_refresh_rc=$?
@@ -2593,6 +2695,11 @@ run_global_job() {
       terminal_state="completed"
       printf 'Post-update status refresh completed successfully.\n'
     fi
+    if [[ "$global_result_class" == warning ]]; then
+      terminal_state="completed_with_warnings"
+      post_check_message="one or more selected targets completed with warnings; $post_check_message"
+      printf 'One or more selected targets completed with warnings.\n' >&2
+    fi
     trace_external_event after_post_check "$post_check_rc"
     preserve_rc=0
     trace_external_event before_preserve
@@ -2611,7 +2718,7 @@ run_global_job() {
     trace_external_event before_update_notification
     send_update_notification "$STATUS_MODEL_FILE" "$started"
   elif [[ "$exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
-    local_result_class=$(classify_current_global_update_result "$started" "$unit" 2>/dev/null || printf 'incomplete')
+    local_result_class="$global_result_class"
     case "$local_result_class" in
       positive_confirmed|positive_unconfirmed)
         # The aggregate returned the neutral code even though at least one
@@ -2622,6 +2729,14 @@ run_global_job() {
         terminal_state="completed_with_warnings"
         post_check_message="positive package mutation recorded; aggregate result requires post-update verification"
         printf 'Update completed with warnings; positive package mutation was recorded.\n' >&2
+        trace_external_event before_update_notification
+        send_update_notification "$STATUS_MODEL_FILE" "$started"
+        ;;
+      warning)
+        job_exit_code=0
+        terminal_state="completed_with_warnings"
+        post_check_message="one or more selected targets completed with warnings"
+        printf 'Update completed with warnings; inspect target results for details.\n' >&2
         trace_external_event before_update_notification
         send_update_notification "$STATUS_MODEL_FILE" "$started"
         ;;
@@ -2649,7 +2764,7 @@ run_global_job() {
         ;;
     esac
   elif [[ "$exit_code" -eq "$UPDATE_UNSUPPORTED_RC" ]] &&
-    explicitly_unsupported_global_result "$started"; then
+    explicitly_unsupported_global_result "$started" "$unit"; then
     terminal_state="skipped"
     job_exit_code="$UPDATE_WARNING_RC"
     post_check_message="update skipped; all current target results are unsupported"

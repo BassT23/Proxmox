@@ -4,6 +4,11 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Global update aggregation now treats External no-op, filter, and unsupported
+  results as neutral only when the current run has a matching, identity-bound
+  status result. Neutral targets no longer stop later External updates or hide
+  real failures; a fresh remote package check, not a cached zero count, proves
+  an External no-op. Reported by bwernli in issue #427.
 - Remote cluster updates can reconcile fully verified guest guards when the
   controller retains a valid historical mutation operation ID, and can safely
   continue from a verified stopped state before restoring initially stopped
