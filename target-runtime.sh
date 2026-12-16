@@ -20,6 +20,13 @@ PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
 PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=""
 PROXMOX_TASK_GUARD_TARGET_KIND=""
 PROXMOX_TASK_LIST_FILE=""
+# Quote an arbitrary command string for one POSIX shell word. Keep the printf
+# format fixed: probe contents may contain percent sequences and newlines.
+UU_SHELL_QUOTE_POSIX() {
+  local value="$1" sq="'\\''"
+  printf "'%s'" "${value//\'/$sq}"
+}
+
 # Keep the caller-provided task context separate from the value this module
 # updates after each task. Otherwise a later target can inherit an earlier
 # task's operation ID from the same shell.

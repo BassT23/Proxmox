@@ -623,7 +623,8 @@ GUEST_LIFECYCLE_VM_SSH_COMMAND() {
     RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" \
       "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $command_text"
   else
-    printf -v quoted_command "'${command_text//\'/\'\\\'\'}'"
+    declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || return 78
+    quoted_command=$(UU_SHELL_QUOTE_POSIX "$command_text") || return 78
     RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "sh -c $quoted_command"
   fi
 }

@@ -2809,8 +2809,8 @@ REBOOT_PVE_OUTPUT=""
 REBOOT_GUEST_PROBE_OUTPUT=""
 
 reboot_shell_quote() {
-  local value="$1"
-  printf "'%s'" "${value//\'/\'\\\'\'}"
+  declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || return 78
+  UU_SHELL_QUOTE_POSIX "$1"
 }
 
 reboot_run_pve_command() {
@@ -2857,7 +2857,7 @@ reboot_probe_vm_ssh() {
   if [[ "$windows" == true ]]; then
     command_text="powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $script"
   else
-    quoted=$(reboot_shell_quote "$script")
+    quoted=$(reboot_shell_quote "$script") || return $?
     command_text="sh -c $quoted"
   fi
   local -a ssh_command=(timeout "${UU_REBOOT_PROBE_TIMEOUT:-30}" ssh -q -o BatchMode=yes -o ConnectTimeout=5)
@@ -2875,7 +2875,7 @@ reboot_guest_probe() {
   if [[ "$kind" == lxc ]]; then
     reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "pct status $target" || return 44
     [[ "$REBOOT_PVE_OUTPUT" == 'status: running' ]] || return 41
-    quoted=$(reboot_shell_quote "$script")
+    quoted=$(reboot_shell_quote "$script") || return $?
     command_text="pct exec $target -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c $quoted"
     reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "$command_text" || return 44
     output="$REBOOT_PVE_OUTPUT"
@@ -2895,7 +2895,7 @@ reboot_guest_probe() {
         encoded=$(reboot_windows_probe_encoded) || return 44
         command_text="qm guest exec $target --synchronous 1 -- powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
       else
-        quoted=$(reboot_shell_quote "$script")
+        quoted=$(reboot_shell_quote "$script") || return $?
         command_text="qm guest exec $target --synchronous 1 -- sh -c $quoted"
       fi
       reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "$command_text" || return 44

@@ -1902,7 +1902,8 @@ CHECK_GUEST_LIFECYCLE_SSH_PROBE() {
     ip="${INTERNAL_SSH_HOST:-$ip}"; user="${INTERNAL_SSH_USER:-$user}"; port="${INTERNAL_SSH_PORT:-$port}"
     INTERNAL_SSH_USE_IDENTITY
   fi
-  printf -v quoted "'${script//\'/\'\\\'\'}'"
+  declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || return 78
+  quoted=$(UU_SHELL_QUOTE_POSIX "$script") || return 78
   RUN_SSH_COMMAND "$ip" "$port" "$user" "sh -c $quoted"
 }
 
