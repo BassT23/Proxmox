@@ -2589,6 +2589,66 @@ raise SystemExit(0)
 PY
 }
 
+append_global_target_failures_to_error_log() {
+  local unit="$1" runtime_dir error_log summary
+  valid_unit "$unit" || return 2
+  runtime_dir=$(job_runtime_dir "$unit") || return 2
+  error_log="$runtime_dir/error.log"
+  [[ "$runtime_dir" == "$JOB_STATE_DIR/runtime/$unit" && -d "$runtime_dir" &&
+    ! -L "$runtime_dir" && ! -L "$JOB_STATE_DIR/runtime" &&
+    ( ! -e "$error_log" || ( -f "$error_log" && ! -L "$error_log" ) ) ]] || return 1
+  summary=$(python3 - "$STATUS_MODEL_FILE" "$unit" <<'PY'
+import json
+import re
+import sys
+
+path, run_id = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(0)
+if not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
+    raise SystemExit(0)
+lines = []
+for target in payload["targets"]:
+    if not isinstance(target, dict):
+        continue
+    result = target.get("last_update")
+    if not isinstance(result, dict) or result.get("run_id") != run_id or result.get("status") != "failed":
+        continue
+    ident, kind, node = target.get("id"), target.get("type"), target.get("node")
+    if kind == "host":
+        valid = isinstance(ident, str) and re.fullmatch(r"host:[A-Za-z0-9_.-]+", ident) and node == ident[5:]
+    elif kind in {"lxc", "vm"}:
+        valid = isinstance(ident, str) and re.fullmatch(r"[0-9]{1,9}", ident) and isinstance(node, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", node)
+    elif kind == "external":
+        valid = isinstance(ident, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", ident) and node in (None, "")
+    else:
+        valid = False
+    code = "UPDATE_FAILED"
+    detail = result.get("error") or result.get("lifecycle_error")
+    if valid and isinstance(detail, dict) and isinstance(detail.get("code"), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", detail["code"]):
+        code = detail["code"]
+    exit_code = result.get("exit_code")
+    if not valid or isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        continue
+    safe_node = node if isinstance(node, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,63}", node) else "unknown"
+    lines.append(f"Target update failed: id={ident} type={kind} node={safe_node} code={code} exit_code={exit_code}")
+    if len(lines) >= 100:
+        break
+if lines:
+    print(f"Global update target failures (run={run_id}):")
+    print("\n".join(lines))
+PY
+) || return 1
+  [[ -n "$summary" ]] || return 0
+  {
+    [[ ! -s "$error_log" ]] || printf '\n'
+    printf '%s\n' "$summary"
+  } >> "$error_log" || return 1
+}
+
 run_global_job() {
   local unit="$1" update_script="$2" target=all-systems file started exit_code lock_file
   local post_check_rc=0 preserve_rc=0 targeted_refresh_rc=0 post_check_message="" update_result_snapshot="" pre_update_snapshot="" terminal_state job_exit_code local_result_class global_result_class
@@ -2782,6 +2842,8 @@ run_global_job() {
       post_check_message="targeted post-update status refresh failed (exit code $targeted_refresh_rc)"
     fi
   fi
+  append_global_target_failures_to_error_log "$unit" ||
+    printf 'Could not append the current run target-failure summary to its isolated error log.\n' >&2
   [[ -z "$pre_update_snapshot" ]] || rm -f -- "$pre_update_snapshot"
   cleanup_interactive_runtime "$unit" || true
   if [[ "$job_exit_code" -eq 0 || "$job_exit_code" -eq "$UPDATE_WARNING_RC" ]]; then

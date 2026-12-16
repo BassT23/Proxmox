@@ -441,6 +441,7 @@ REMOTE_UPDATE
 
 update_target() {
   local output rc code operation_id="${UU_PACKAGE_MUTATION_OPERATION_ID:-}" pending_before="" check_rc=0
+  local invalidation_output="" invalidation_rc=0
   local -a safety_args=("$EXTERNAL_SAFETY_SCRIPT" check "$EXTERNAL_TARGET")
   if [[ "${UU_EXTERNAL_BACKUP_OVERRIDE:-false}" == true ]]; then
     safety_args+=(--override)
@@ -502,8 +503,26 @@ update_target() {
   fi
   [[ -n "$operation_id" ]] || operation_id=$(STATUS_MODEL_NEW_OPERATION_ID) || return 43
   if declare -f STATUS_MODEL_INVALIDATE_PACKAGE_DATA >/dev/null 2>&1; then
-    if ! STATUS_MODEL_INVALIDATE_PACKAGE_DATA "$EXTERNAL_TARGET" external "" "$operation_id"; then
-      printf 'External update blocked: package freshness could not be invalidated.\n' >&2
+    if invalidation_output=$(STATUS_MODEL_INVALIDATE_PACKAGE_DATA \
+      "$EXTERNAL_TARGET" external "" "$operation_id" 2>&1); then
+      :
+    else
+      invalidation_rc=$?
+      [[ -z "$invalidation_output" ]] || printf '%s\n' "$invalidation_output" >&2
+      if [[ "$invalidation_output" == *'reason=external_status_record_missing'* ]]; then
+        printf 'External update blocked: %s has no registered status record. Run a successful check for this target, then retry.\n' \
+          "$EXTERNAL_TARGET" >&2
+      elif [[ "$invalidation_output" == *'reason=target_identity_mismatch_or_ambiguous'* ]]; then
+        printf 'External update blocked: the saved status identity for %s is ambiguous or inconsistent.\n' \
+          "$EXTERNAL_TARGET" >&2
+      elif [[ "$invalidation_output" == *'reason=status_unreadable_or_invalid'* ||
+        "$invalidation_output" == *'reason=status_target_list_invalid'* ]]; then
+        printf 'External update blocked: the saved status data for %s could not be safely validated.\n' \
+          "$EXTERNAL_TARGET" >&2
+      else
+        printf 'External update blocked: package freshness could not be invalidated (status model exit %s).\n' \
+          "$invalidation_rc" >&2
+      fi
       return 43
     fi
   else

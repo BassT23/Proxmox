@@ -850,17 +850,30 @@ PY
 
 PROXMOX_TASK_TARGET_NO_COMPETING_TASKS() {
   local node="$1" target="$2" allowed_upid="${3:-}" row upid task_node task_status
+  local task_type task_id task_diagnostic_node
   PROXMOX_TASK_LIST_COLLECT "$node" "$target" active || return 1
   while IFS= read -r row; do
     [[ -n "$row" ]] || continue
-    IFS=$'\t' read -r upid task_node < <(python3 -c 'import json,sys; item=json.loads(sys.stdin.read()); print(item.get("upid", "") + "\t" + item.get("node", ""))' <<< "$row")
+    IFS=$'\t' read -r upid task_node task_type task_id < <(
+      python3 -c 'import json,sys; item=json.loads(sys.stdin.read()); print("\t".join((item.get("upid", ""), item.get("node") or "-", item.get("type", ""), str(item.get("id", "")))))' <<< "$row"
+    )
+    [[ "$task_node" != "-" ]] || task_node=""
     PROXMOX_TASK_EXTRACT_UPID "$upid" || { PROXMOX_TASK_LIST_ABORT invalid_active_task_upid; return 1; }
+    task_diagnostic_node="${task_node:-$PROXMOX_TASK_EXTRACTED_NODE}"
     [[ -z "$task_node" || "${task_node,,}" == "${node,,}" ]] || { PROXMOX_TASK_LIST_ABORT active_task_node_mismatch; return 1; }
     [[ "${PROXMOX_TASK_EXTRACTED_NODE,,}" == "${node,,}" ]] || { PROXMOX_TASK_LIST_ABORT active_task_upid_node_mismatch; return 1; }
     [[ "$upid" != "$allowed_upid" ]] || continue
     PROXMOX_TASK_STATUS_READ "$node" "$upid" || { PROXMOX_TASK_LIST_ABORT competing_task_status_unavailable; return 1; }
     task_status="$PROXMOX_TASK_STATUS_STATE"
     if [[ "$task_status" == running ]]; then
+      if [[ "$task_type" =~ ^[A-Za-z0-9_-]{1,32}$ && "$task_id" =~ ^[0-9]{1,9}$ &&
+        "$task_diagnostic_node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]]; then
+        printf 'PROXMOX_TASK_BLOCKED type=%s target=%s node=%s reason=competing_active_task_present\n' \
+          "$task_type" "$task_id" "$task_diagnostic_node" >&2
+      else
+        PROXMOX_TASK_LIST_ABORT competing_task_identity_unverified
+        return 1
+      fi
       PROXMOX_TASK_LIST_ABORT competing_active_task_present
       return 1
     fi

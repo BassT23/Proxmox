@@ -988,6 +988,33 @@ print(f"{'true' if reason == 'none' else 'false'}\t{count}\t{reason}")
 PY
 }
 
+STATUS_MODEL_EXTERNAL_INVENTORY_CONTEXT() {
+  local inventory_file="${TARGET_INVENTORY_FILE:-${UU_TARGET_INVENTORY_FILE:-${LOCAL_FILES:-/etc/ultimate-updater}/targets.conf}}"
+  local inventory_script="${TARGET_INVENTORY_SCRIPT:-${UU_INVENTORY_SCRIPT:-${LOCAL_FILES:-/etc/ultimate-updater}/target-inventory.sh}}"
+  local external_ids=""
+  # Absence is a compatibility default, not authoritative evidence that every
+  # previously registered External target was removed.
+  [[ -f "$inventory_file" && -r "$inventory_file" && -f "$inventory_script" && -r "$inventory_script" ]] || {
+    printf 'unavailable\n'
+    return 0
+  }
+  external_ids=$(bash -c '
+    source "$1" || exit 1
+    TARGET_INVENTORY_VALIDATE "$2" || exit 1
+    for target in "${TARGET_NAMES[@]}"; do
+      [[ "${TARGET_TRANSPORT[$target]:-}" == ssh ]] && printf "%s\n" "$target"
+    done
+  ' _ "$inventory_script" "$inventory_file" 2>/dev/null) || {
+    printf 'unavailable\n'
+    return 0
+  }
+  if (( ${#external_ids} > 65536 )); then
+    printf 'unavailable\n'
+    return 0
+  fi
+  printf 'authoritative\n%s' "$external_ids"
+}
+
 STATUS_MODEL_FINISH() {
   local status_file="$STATUS_MODEL_FILE" record_file="$STATUS_MODEL_RECORD_FILE"
   local generation_file="$STATUS_MODEL_GENERATION_FILE"
@@ -1002,6 +1029,15 @@ STATUS_MODEL_FINISH() {
   local persisted_completed_operation_id=none operation_id_state=unknown
   local completed_operation_id="${STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID:-}"
   local quiescence_executed=false quiescence_result=skipped quiescence_reason=no_host_record
+  local external_inventory_context external_inventory_mode external_inventory_ids
+  external_inventory_context=$(STATUS_MODEL_EXTERNAL_INVENTORY_CONTEXT) || external_inventory_context=$'unavailable\n'
+  external_inventory_mode="${external_inventory_context%%$'\n'*}"
+  if [[ "$external_inventory_context" == *$'\n'* ]]; then
+    external_inventory_ids="${external_inventory_context#*$'\n'}"
+  else
+    external_inventory_ids=""
+  fi
+  [[ "$external_inventory_mode" == authoritative ]] || external_inventory_ids=""
   exec {status_lock_fd}>"$status_lock_file" || return 1
   if ! flock -x "$status_lock_fd"; then
     exec {status_lock_fd}>&-
@@ -1056,6 +1092,12 @@ STATUS_MODEL_FINISH() {
     "$quiescence_executed" "$host_record_state" \
     "${STATUS_MODEL_HAS_HOST_RECORD:-false}" "$quiescence_result" "$fresh_package_count" \
     "$operation_id_state" "$quiescence_reason" >&2
+  local external_inventory_count=0
+  if [[ -n "$external_inventory_ids" ]]; then
+    external_inventory_count=$(printf '%s\n' "$external_inventory_ids" | awk 'NF {count++} END {print count+0}')
+  fi
+  printf 'STATUS_MODEL_EXTERNAL_RETENTION mode=%s registered_count=%s\n' \
+    "$external_inventory_mode" "$external_inventory_count" >&2
   if [[ "${UU_REMOTE_TARGET_CHECK_QUIESCENCE:-false}" == true ]]; then
     local remote_target_diag_target remote_target_diag_type remote_target_diag_node
     remote_target_diag_target="$remote_target_id"
@@ -1091,7 +1133,8 @@ STATUS_MODEL_FINISH() {
   python3 - "$record_file" "$status_file" "${STATUS_MODEL_PARTIAL:-false}" \
     "$local_package_mutation_quiescent" "$generation_file" \
     "${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}" \
-    "$remote_target_quiescence" "$remote_target_id" "$remote_target_type" "$remote_target_node" <<'PY'
+    "$remote_target_quiescence" "$remote_target_id" "$remote_target_type" "$remote_target_node" \
+    "$external_inventory_mode" "$external_inventory_ids" <<'PY'
 import base64
 import copy
 import json
@@ -1102,9 +1145,11 @@ import tempfile
 from datetime import datetime, timezone
 
 record_file, status_file, partial, local_package_mutation_quiescent, generation_file, task_guard_dir, \
-    remote_target_quiescence, remote_target_id, remote_target_type, remote_target_node = sys.argv[1:]
+    remote_target_quiescence, remote_target_id, remote_target_type, remote_target_node, \
+    external_inventory_mode, external_inventory_ids = sys.argv[1:]
 local_package_mutation_quiescent = local_package_mutation_quiescent == "true"
 remote_target_quiescence = remote_target_quiescence == "true"
+registered_external_ids = set(external_inventory_ids.splitlines())
 generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 targets = {}
 existing_targets = {}
@@ -1140,6 +1185,21 @@ except (OSError, ValueError) as exc:
     if partial == "true":
         print(f"STATUS_MODEL_PARTIAL_REJECTED_EXISTING_STATE: {status_file}: {exc}", file=sys.stderr)
         raise SystemExit(94)
+
+# Full check finalization normally rebuilds the target list. External targets
+# are owned by their validated inventory, not by the Proxmox checker. Retain
+# their entire prior records (including history and mutation provenance) until
+# an authoritative inventory confirms removal. Do not refresh their package
+# timestamps or counts here.
+for target_id, item in existing_targets.items():
+    if not isinstance(item, dict) or item.get("type") != "external":
+        continue
+    if external_inventory_mode == "authoritative" and target_id not in registered_external_ids:
+        if partial == "true":
+            targets.pop(target_id, None)
+        continue
+    if partial != "true":
+        targets[target_id] = copy.deepcopy(item)
 
 def decode(value):
     return base64.b64decode(value.encode()).decode()
@@ -2643,7 +2703,10 @@ STATUS_MODEL_INVALIDATE_PACKAGE_DATA() {
   local target_id="$1" target_type="$2" target_node="${3:-}" operation_id="${4:-}"
   local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
   local status_lock_file="${status_file}.lock" status_lock_fd
-  [[ -n "$target_id" && -n "$target_type" ]] || return 2
+  [[ -n "$target_id" && -n "$target_type" ]] || {
+    printf 'STATUS_MODEL_INVALIDATE_REJECTED reason=target_identity_missing\n' >&2
+    return 2
+  }
   exec {status_lock_fd}>"$status_lock_file" || return 1
   if ! flock -x "$status_lock_fd"; then
     exec {status_lock_fd}>&-
@@ -2666,18 +2729,22 @@ except FileNotFoundError:
     status_exists = False
     payload = {"schema_version": 1, "generated_at": None, "targets": []}
 except (OSError, ValueError):
+    print("STATUS_MODEL_INVALIDATE_REJECTED reason=status_unreadable_or_invalid", file=sys.stderr)
     raise SystemExit(1)
 
 targets = payload.get("targets") if isinstance(payload, dict) else None
 if not isinstance(targets, list):
+    print("STATUS_MODEL_INVALIDATE_REJECTED reason=status_target_list_invalid", file=sys.stderr)
     raise SystemExit(1)
 
 requested = str(target_id)
 id_matches = [item for item in targets
               if isinstance(item, dict) and str(item.get("id")) == requested]
 if target_type != "external" and not target_node:
+    print("STATUS_MODEL_INVALIDATE_REJECTED reason=target_owner_missing", file=sys.stderr)
     raise SystemExit(46)
 if operation_id and not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation_id):
+    print("STATUS_MODEL_INVALIDATE_REJECTED reason=operation_id_invalid", file=sys.stderr)
     raise SystemExit(46)
 matches = [item for item in id_matches
            if item.get("type") == target_type and
@@ -2724,6 +2791,7 @@ elif not id_matches:
     # External targets have no equivalent authoritative local identity and
     # remain fail-closed when absent.
     if target_type == "external":
+        print("STATUS_MODEL_INVALIDATE_REJECTED reason=external_status_record_missing", file=sys.stderr)
         raise SystemExit(1)
     record = new_record()
     targets.append(record)
@@ -2744,6 +2812,7 @@ elif len(id_matches) == 1 and not matches and is_legacy_external_alias(id_matche
     record.setdefault("last_update", {"status": "unknown", "timestamp": None})
 elif len(id_matches) != len(matches) or len(matches) != 1:
     # Do not let an ID-only alias select an External, VM, LXC, or other node.
+    print("STATUS_MODEL_INVALIDATE_REJECTED reason=target_identity_mismatch_or_ambiguous", file=sys.stderr)
     raise SystemExit(1)
 else:
     record = matches[0]
@@ -3338,6 +3407,16 @@ if not baseline_error and reboot_required in ("true", "false"):
 if not baseline_error and processed not in ("", "null"):
     last_update["processed"] = int(processed)
 record["last_update"] = last_update
+if (not baseline_error and effective_status in {"success", "completed", "completed_with_warnings"} and
+        isinstance(record.get("error"), dict) and
+        record["error"].get("code") == "LIFECYCLE_UNSAFE_STATE"):
+    # This field describes the current lifecycle observation, not an archive
+    # of historical failures. A later successful, baseline-validated update
+    # proves that the target completed a usable lifecycle and supersedes only
+    # this specific current error. Do not claim that a package check ran.
+    record["error"] = None
+    if record.get("check_status") == "error":
+        record["check_status"] = "not_checked"
 payload["generated_at"] = timestamp
 directory = os.path.dirname(os.path.abspath(status_file)) or "."
 os.makedirs(directory, exist_ok=True)

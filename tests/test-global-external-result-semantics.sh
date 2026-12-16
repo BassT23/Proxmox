@@ -105,6 +105,7 @@ case "$UU_TEST_CORE_MODE" in
   success) record_host 2 success ;;
   noop|empty) printf 'schema_version=1\nreason=no-selected-targets\n' >"$UU_JOB_WORK_DIR/cluster-selection-noop"; exit 10 ;;
   current) record_host 0 skipped; exit 10 ;;
+  missing) exit 10 ;;
   failed) record_host 2 failed; exit 1 ;;
   warning) record_host 2 completed_with_warnings ;;
   *) exit 99 ;;
@@ -194,6 +195,24 @@ for exit_on_error in false true; do
   grep -Fxq 'update:ext-b.example' "$dir/remote.log"
   ! grep -Fxq 'update:ext-a.example' "$dir/remote.log"
 done
+
+# Core exit 10 without its own run-bound result or a validated empty-selection
+# marker is incomplete. A later successful External mutation cannot turn that
+# missing Core result into a verified aggregate success.
+dir=$(new_case i-core-missing)
+UU_TEST_COUNT_A=2 run_global "$dir" missing 1
+assert_state "$dir" failed
+grep -Fq 'without a verifiable current Proxmox result' "$dir/output"
+grep -Fxq 'update:ext-a.example' "$dir/remote.log"
+
+# EXIT_ON_ERROR stops before External dispatch when the Core result itself is
+# unverifiable, while preserving the same failed aggregate result.
+dir=$(new_case i-core-missing-stop)
+sed -i 's/EXIT_ON_ERROR="false"/EXIT_ON_ERROR="true"/' "$dir/local/update.conf"
+run_global "$dir" missing 1
+assert_state "$dir" failed
+grep -Fq 'without a verifiable current Proxmox result' "$dir/output"
+[[ ! -e "$dir/remote.log" ]]
 
 # E. No Proxmox selection plus a selected External mutation is not a no-op.
 dir=$(new_case e)

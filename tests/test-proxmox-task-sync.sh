@@ -103,6 +103,11 @@ if [[ "$path" == */tasks ]]; then
       task_json 'UPID:node1:00000011:00000012:00000013:vzsnapshot:101:root@pam:' node1 101 vzsnapshot "$(date +%s)" RUNNING
       printf ']\n'
       ;;
+    active-termproxy)
+      printf '['
+      task_json 'UPID:node1:00000011:00000012:00000013:termproxy:101:root@pam:' node1 101 termproxy "$(date +%s)" RUNNING
+      printf ']\n'
+      ;;
     paged-active)
       if [[ "$start" == 0 ]]; then
         printf '{"data":['
@@ -342,6 +347,16 @@ if FIXTURE_LIST_MODE=active-competing FIXTURE_RECOVERY_STATUS=running \
 fi
 [[ "$PROXMOX_TASK_LAST_DIAGNOSTIC" == competing_active_task_present ]]
 
+if task_diagnostic=$(FIXTURE_LIST_MODE=active-termproxy FIXTURE_RECOVERY_STATUS=running \
+  PROXMOX_TASK_TARGET_NO_COMPETING_TASKS node1 101 "$FIXTURE_ALLOWED_UPID" 2>&1); then
+  echo 'active termproxy task was not rejected' >&2
+  exit 1
+fi
+grep -Fq 'PROXMOX_TASK_BLOCKED type=termproxy target=101 node=node1 reason=competing_active_task_present' \
+  <<<"$task_diagnostic"
+! grep -Fq 'root@pam' <<<"$task_diagnostic"
+! grep -Fq 'UPID:' <<<"$task_diagnostic"
+
 # Competing-task checks paginate every full page. The second page contains a
 # distinct active UPID and must prevent reconciliation.
 FIXTURE_ALLOWED_UPID='UPID:node1:00000011:00000012:00000013:vzsnapshot:606:root@pam:'
@@ -458,6 +473,27 @@ recovery_guard="$UU_PROXMOX_TASK_GUARD_DIR/target-$FIXTURE_RECOVERY_TARGET.json"
 [[ "$(read_guard_field "$recovery_guard" exitstatus)" == OK ]]
 [[ "$(read_guard_field "$recovery_guard" verification_state)" == guest-ready ]]
 grep -Fq '/nodes/node1/tasks --vmid 707 --source all --start 0 --limit 100 --since ' "$FIXTURE_QUERIES"
+grep -Fq "/tasks/$FIXTURE_RECOVERY_UPID/status" "$FIXTURE_QUERIES"
+
+# A lifecycle probe may fail after the Proxmox task is already terminal,
+# leaving a durable task-completed guard with verification_state=pending. The
+# next ordinary status reconciliation must prove the same terminal UPID,
+# absence of competing tasks, and current guest state before marking it ready.
+FIXTURE_RECOVERY_TARGET=706
+FIXTURE_RECOVERY_UPID='UPID:node1:00000049:0000004a:0000004b:vzsnapshot:706:root@pam:'
+recovery_operation=uu-op-20261211T120000900000000-706-45
+prepare_recovery_guard "$FIXTURE_RECOVERY_TARGET" "$recovery_operation" lxc snapshot running
+PROXMOX_TASK_GUARD_WRITE lxc "$FIXTURE_RECOVERY_TARGET" snapshot task-running \
+  "$FIXTURE_RECOVERY_UPID" ""
+PROXMOX_TASK_GUARD_WRITE lxc "$FIXTURE_RECOVERY_TARGET" snapshot task-completed \
+  "$FIXTURE_RECOVERY_UPID" OK
+recovery_guard="$UU_PROXMOX_TASK_GUARD_DIR/target-$FIXTURE_RECOVERY_TARGET.json"
+[[ "$(read_guard_field "$recovery_guard" state)" == task-completed ]]
+[[ "$(read_guard_field "$recovery_guard" verification_state)" == pending ]]
+FIXTURE_LIST_MODE=empty FIXTURE_RECOVERY_STATUS=success FIXTURE_PVE_GUEST_STATE=running \
+  PROXMOX_TASK_GUARD_RECONCILE lxc "$FIXTURE_RECOVERY_TARGET" "" node1 fixture-ready-marker
+[[ "$(read_guard_field "$recovery_guard" verification_state)" == guest-ready ]]
+[[ "$(read_guard_field "$recovery_guard" guest_boot_marker)" == fixture-ready-marker ]]
 grep -Fq "/tasks/$FIXTURE_RECOVERY_UPID/status" "$FIXTURE_QUERIES"
 
 FIXTURE_RECOVERY_TARGET=708

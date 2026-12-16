@@ -172,13 +172,105 @@ run_external_updates() {
   return 0
 }
 
+classify_core_neutral_result() {
+  local run_id="${UU_UPDATE_RUN_ID:-}" started="${UU_UPDATE_RUN_STARTED_AT:-}"
+  local state_dir="${UU_JOB_STATE_DIR:-}" work_dir="${UU_JOB_WORK_DIR:-}" marker expected marker_size=999
+  if [[ "$run_id" =~ ^ultimate-updater-update-[A-Za-z0-9_.@:-]{1,180}$ && -n "$state_dir" && -n "$work_dir" ]]; then
+    expected="$state_dir/runtime/$run_id"
+    marker="$expected/cluster-selection-noop"
+    [[ ! -f "$marker" ]] || marker_size=$(wc -c < "$marker" 2>/dev/null || printf 999)
+    if [[ "$work_dir" == "$expected" && -d "$expected" && ! -L "$expected" &&
+      ! -L "$state_dir/runtime" && -f "$marker" && ! -L "$marker" && "$marker_size" -le 256 ]] &&
+      grep -Fqx 'schema_version=1' "$marker" && grep -Fqx 'reason=no-selected-targets' "$marker"; then
+      printf 'verified_no_targets\n'
+      return 0
+    fi
+  fi
+  python3 - "${UU_STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" "$run_id" "$started" <<'PY'
+import json, re, sys
+from datetime import datetime
+path, run_id, started_value = sys.argv[1:]
+def stamp(value):
+    try:
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value if value.tzinfo else None
+    except (AttributeError, TypeError, ValueError):
+        return None
+started = stamp(started_value)
+try:
+    with open(path, encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    print("incomplete"); raise SystemExit(0)
+if (started is None or not re.fullmatch(r"ultimate-updater-update-[A-Za-z0-9_.@:-]{1,180}", run_id) or
+    not isinstance(payload, dict) or not isinstance(payload.get("targets"), list)):
+    print("incomplete"); raise SystemExit(0)
+results = []
+intentional = {"EXTERNAL_TARGET_FILTERED", "TEMPLATE_TARGET", "STOPPED_UPDATE_DISABLED",
+    "RUNNING_UPDATE_DISABLED", "WINDOWS_UPDATES_DISABLED", "NO_SUPPORTED_TRANSPORT",
+    "UPDATE_SKIPPED", "TARGET_FILTERED", "CLUSTER_TARGET_FILTERED"}
+for target in payload["targets"]:
+    if not isinstance(target, dict) or target.get("type") not in {"host", "lxc", "vm"}:
+        continue
+    result = target.get("last_update")
+    if not isinstance(result, dict) or result.get("run_id") != run_id:
+        continue
+    when = stamp(result.get("timestamp"))
+    if when is None or when < started:
+        continue
+    ident, kind, node, transport = target.get("id"), target.get("type"), target.get("node"), target.get("transport")
+    if kind == "host":
+        valid = isinstance(ident, str) and re.fullmatch(r"host:[A-Za-z0-9_.-]+", ident) and node == ident[5:] and transport in {"local", "ssh"}
+    else:
+        valid = isinstance(ident, str) and re.fullmatch(r"[0-9]{1,9}", ident) and isinstance(node, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", node) and transport in {"pct", "qga", "ssh"}
+    status, rc, pending = result.get("status"), result.get("exit_code"), result.get("pending_before")
+    skip = result.get("skip_reason")
+    skip_code = skip.get("code") if isinstance(skip, dict) else None
+    if not valid or isinstance(rc, bool) or not isinstance(rc, int):
+        results.append("incomplete")
+    elif status == "unsupported" and rc == 10 and skip_code == "UNSUPPORTED_GUEST_OS":
+        results.append("neutral")
+    elif status == "skipped" and rc == 10 and skip_code in intentional:
+        results.append("neutral")
+    elif status == "skipped" and rc == 10 and skip_code == "NO_UPDATES_AVAILABLE" and type(pending) is int and pending == 0:
+        updates = target.get("updates")
+        count = updates.get("available") if isinstance(updates, dict) else None
+        checked = stamp(target.get("package_checked_at"))
+        results.append("neutral" if target.get("reachable") is True and target.get("check_status") in {"ok", "updates_available"} and checked is not None and checked >= started and type(count) is int and count == 0 and target.get("package_data_invalidated") is False and target.get("package_mutation_in_progress") is False else "incomplete")
+    elif status == "completed_with_warnings" and rc == 0 and type(pending) is int and pending >= 0:
+        results.append("warning")
+    elif status in {"success", "completed"} and rc == 0 and type(pending) is int and pending > 0 and target.get("package_mutation_in_progress") is False and target.get("package_data_invalidated") is False:
+        results.append("verified")
+    else:
+        results.append("incomplete")
+if not results or "incomplete" in results:
+    print("incomplete")
+elif "warning" in results:
+    print("warning")
+elif "verified" in results:
+    print("verified")
+else:
+    print("neutral")
+PY
+}
+
 main() {
-  local core_result external_result exit_on_error
+  local core_result external_result exit_on_error core_neutral_class=not_applicable
   [[ -x "$UPDATE_SCRIPT" ]] || { printf 'Global update script is unavailable: %s\n' "$UPDATE_SCRIPT" >&2; return 1; }
   exit_on_error=$(external_selection_config_value EXIT_ON_ERROR)
   export EXIT_ON_ERROR="$exit_on_error"
   "$UPDATE_SCRIPT"
   core_result=$?
+  if [[ "$core_result" -eq "$UPDATE_WARNING_RC" ]]; then
+    core_neutral_class=$(classify_core_neutral_result) || core_neutral_class=incomplete
+    if [[ "$core_neutral_class" == incomplete ]]; then
+      printf 'Core update returned exit code %s without a verifiable current Proxmox result; External results cannot validate the missing Core result.\n' \
+        "$core_result" >&2
+      if [[ "$exit_on_error" == true ]]; then
+        return 1
+      fi
+    fi
+  fi
   if [[ "$core_result" -ne 0 && "$core_result" -ne "$UPDATE_WARNING_RC" && "$exit_on_error" == true ]]; then
     return "$core_result"
   fi
@@ -190,6 +282,8 @@ main() {
     if [[ "$external_result" -ne 0 && "$external_result" -ne "$UPDATE_WARNING_RC" ]]; then
       return "$external_result"
     fi
+    [[ "$core_neutral_class" != incomplete ]] || return 1
+    [[ "$core_neutral_class" != warning ]] || return "$UPDATE_WARNING_RC"
     if [[ "$external_result" -eq 0 && "$EXTERNAL_DISPATCH_HAS_SUCCESS" == true ]]; then
       # A selected External target with a current successful update result
       # makes the aggregate non-neutral even when Proxmox had no selected work.

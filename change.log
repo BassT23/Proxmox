@@ -4,6 +4,25 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Full and partial Proxmox check finalization now retains registered External
+  status records without refreshing their historical package observations.
+  Records are pruned only when a present, valid target inventory confirms that
+  an External target was removed; absent or invalid inventory is not treated as
+  removal. External mutation failures now report a safe, specific status or
+  identity rejection cause while preserving exit code 43 and fail-closed
+  behavior. Reported by bwernli in issue #427.
+- Global update exit code 10 is no longer neutralized by a later External
+  success unless a current, identity-bound Proxmox result or the validated
+  empty-selection marker proves the Core outcome. A missing or unverifiable
+  Core result remains a failed aggregate. Reported by bwernli in issue #427.
+- A later baseline-validated successful update clears only a stale current
+  `LIFECYCLE_UNSAFE_STATE` observation, without claiming a fresh package check
+  or changing package provenance. Global job error logs now include bounded,
+  run-matched target failure summaries in their isolated per-job files, and
+  competing-task diagnostics identify safe task type, target, and node fields
+  without exposing UPIDs or user data. Verified pending task guards remain
+  recoverable only after task, identity, and guest-state checks. Reported by
+  bwernli in issue #427.
 - Global update aggregation now treats External no-op, filter, and unsupported
   results as neutral only when the current run has a matching, identity-bound
   status result. Neutral targets no longer stop later External updates or hide
