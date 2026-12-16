@@ -15,6 +15,14 @@ awk '/^HOST_UPDATE_START \(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
   "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
 awk '/^UPDATE_HOST \(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
   "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
+awk '/^RESTORE_STOPPED_LXC\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
+awk '/^RESTORE_STOPPED_VM\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
+awk '/^GUEST_LIFECYCLE_TARGET_OPERATION_ID\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
+awk '/^GUEST_LIFECYCLE_BEGIN\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
 
 cat > "$WORK_DIR/harness.sh" <<'HARNESS'
 #!/usr/bin/env bash
@@ -82,17 +90,26 @@ path, kind, target, operation, upid, scenario = sys.argv[1:]
 state = "task-running" if scenario == "unresolved-guard" else "task-completed"
 if scenario == "failed-guard":
     state = "task-failed"
+stopped = scenario == "guest-stopped"
+if stopped:
+    operation = "uu-op-20261215T120000000000000-stopped-01"
+    upid = upid.replace("vzstart", "vzshutdown").replace("qmstart", "qmshutdown")
 record = {
     "schema_version": 1, "target_id": target, "target_type": kind,
     "target_identity": f"{kind}:{target}@node2", "owner_node": "node2",
-    "operation_id": operation, "upid": upid, "task_type": "start",
-    "verb": "start", "original_guest_state": "running",
-    "original_boot_marker": "boot-before", "guest_boot_marker": "boot-after",
+    "operation_id": operation, "upid": upid,
+    "task_type": "shutdown" if stopped else "start",
+    "verb": "shutdown" if stopped else "start",
+    "original_guest_state": "stopped" if stopped else "running",
+    "original_boot_marker": "stopped" if stopped else "boot-before",
+    "guest_boot_marker": "stopped" if stopped else "boot-after",
     "started_at": "2026-12-15T11:00:00Z", "started_epoch": 1765796400,
     "updated_at": "2026-12-15T11:00:02Z",
-    "verification_state": "guest-ready", "state": state,
+    "verification_state": "guest-stopped" if stopped else "guest-ready", "state": state,
     "exitstatus": "OK" if state == "task-completed" else "TASK ERROR" if state == "task-failed" else None,
 }
+if state in {"task-completed", "task-failed"}:
+    record["verified_at"] = "2026-12-15T11:00:03Z"
 with open(path, "w", encoding="utf-8") as output:
     json.dump(record, output)
     output.write("\n")
@@ -116,6 +133,26 @@ timeout() {
     'qm status') printf '%s\n' "${MOCK_PVE_STATE:-status: running}" ;;
     *) command "$@" ;;
   esac
+}
+GUEST_LIFECYCLE_PROBE() {
+  printf 'UU_GUEST_READY|fixture|%s\n' "${MOCK_BOOT_MARKER:-boot-after-start}"
+}
+PROXMOX_GUEST_WAIT_READY() {
+  local probe="$1"
+  shift
+  "$probe" "$@"
+}
+RUN_PROXMOX_COMMAND() {
+  local command_kind="$1" target="$3" verb=shutdown upid
+  case "$command_kind" in
+    pct) upid="UPID:node2:000000c1:000000c2:000000c4:vzshutdown:$target:root@pam:" ;;
+    qm) upid="UPID:node2:000000c1:000000c2:000000c4:qmshutdown:$target:root@pam:" ;;
+    *) return 2 ;;
+  esac
+  PROXMOX_TASK_GUARD_PREPARE "$KIND" "$target" "$verb" || return
+  PROXMOX_TASK_GUARD_WRITE "$KIND" "$target" "$verb" task-running "$upid" || return
+  PROXMOX_TASK_GUARD_WRITE "$KIND" "$target" "$verb" task-completed "$upid" OK || return
+  MOCK_PVE_STATE='status: stopped'
 }
 
 HOSTS=192.0.2.12
@@ -189,7 +226,75 @@ scp() {
 }
 EFFECTIVE_HEADLESS() { return 0; }
 
-if [[ "$SCENARIO" == scheduled-check ]]; then
+if [[ "$SCENARIO" == single-update-global || "$SCENARIO" == selected-update-global ||
+  "$SCENARIO" == scheduled-check-global || "$SCENARIO" == guest-stopped ||
+  "$SCENARIO" == bad-historical-operation || "$SCENARIO" == current-historical-operation ]]; then
+  # Recreate the genuine completed-mutation state using the production status
+  # model: invalidate, finish the operation, then import its remote post-check.
+  STATUS_MODEL_INVALIDATE_PACKAGE_DATA "$TARGET" "$KIND" node2 "$OLD_OPERATION_ID"
+  # A real package mutation/check cycle outlasts the bounded start grace; age
+  # only this disposable fixture's invalidation timestamp instead of sleeping.
+  python3 - "$STATUS_MODEL_FILE" "$TARGET" <<'PY'
+import json, sys
+from datetime import datetime, timedelta, timezone
+path, target = sys.argv[1:]
+payload=json.load(open(path, encoding="utf-8"))
+record=next(item for item in payload["targets"] if item["id"] == target)
+record["package_data_invalidated_at"] = (
+    datetime.now(timezone.utc) - timedelta(minutes=5)
+).isoformat(timespec="microseconds").replace("+00:00", "Z")
+json.dump(payload, open(path, "w", encoding="utf-8"))
+PY
+  STATUS_MODEL_COMPLETE_PACKAGE_MUTATION "$TARGET" "$KIND" node2 "$OLD_OPERATION_ID"
+  STATUS_MODEL_RECORD_FILE="$WORK_DIR/import.records"
+  STATUS_MODEL_GENERATION_FILE="$WORK_DIR/import.generations"
+  STATUS_MODEL_INIT
+  python3 - "$WORK_DIR/historical-remote-status.json" "$TARGET" "$KIND" \
+    "$OLD_OPERATION_ID" <<'PY'
+import json, sys
+from datetime import datetime, timezone
+path, target, kind, operation = sys.argv[1:]
+checked = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+record = {
+    "id": target, "type": kind, "node": "node2", "reachable": True,
+    "os": "Debian", "updater": "apt", "updates": {"available": 0},
+    "normal_updates": 0, "security_updates": 0, "check_status": "ok",
+    "package_checked_at": checked, "package_data_invalidated": False,
+    "package_mutation_generation": 3, "package_mutation_in_progress": False,
+    "package_mutation_operation_id": operation,
+}
+with open(path, "w", encoding="utf-8") as output:
+    json.dump({"schema_version": 1, "targets": [record]}, output)
+    output.write("\n")
+PY
+  STATUS_MODEL_IMPORT_FILE "$WORK_DIR/historical-remote-status.json" \
+    remote-target-check "$TARGET" "$KIND" node2
+  STATUS_MODEL_PARTIAL=true STATUS_MODEL_FINISH
+  python3 - "$STATUS_MODEL_FILE" "$TARGET" "$OLD_OPERATION_ID" <<'PY'
+import json, sys
+path, target, operation = sys.argv[1:]
+record=next(item for item in json.load(open(path, encoding="utf-8"))["targets"]
+            if item["id"] == target)
+assert record["package_mutation_in_progress"] is False, record
+assert record["package_data_invalidated"] is False, record
+assert record["package_mutation_operation_id"] == operation, record
+assert record["package_mutation_generation"] == (8 if target == "191" else 4), record
+assert isinstance(record["package_checked_at"], str), record
+PY
+fi
+
+if [[ "$SCENARIO" == bad-historical-operation ]]; then
+  python3 - "$STATUS_MODEL_FILE" "$TARGET" <<'PY'
+import json, sys
+path, target = sys.argv[1:]
+payload=json.load(open(path, encoding="utf-8"))
+record=next(item for item in payload["targets"] if item["id"] == target)
+record["package_mutation_operation_id"] = "not-a-valid-operation"
+json.dump(payload, open(path, "w", encoding="utf-8"))
+PY
+fi
+
+if [[ "$SCENARIO" == scheduled-check || "$SCENARIO" == scheduled-check-global ]]; then
   UU_REMOTE_WORK_DIR=""
   STATUS_MODEL_FILE="$WORK_DIR/no-check-status.json" \
     PROXMOX_TASK_GUARD_RECONCILE "$KIND" "$TARGET" "" node2 boot-after
@@ -219,6 +324,16 @@ if "operation_id" in payload:
     payload["operation_id"]="uu-op-20261216T120001000000000-other-01"
 else:
     payload["targets"][0]["package_mutation_operation_id"]="uu-op-20261216T120001000000000-other-01"
+json.dump(payload, open(path, "w", encoding="utf-8"))
+PY
+fi
+if [[ "$SCENARIO" == current-historical-operation ]]; then
+  python3 - "$REMOTE_CONTEXT" "$TARGET" <<'PY'
+import json, sys
+path, target = sys.argv[1:]
+payload=json.load(open(path, encoding="utf-8"))
+guest=next(item for item in payload["targets"] if item["id"] == target)
+guest["operation_id"] = payload["operation_id"]
 json.dump(payload, open(path, "w", encoding="utf-8"))
 PY
 fi
@@ -271,7 +386,12 @@ if payload.get("scope") == "remote-node-update":
     if scenario != "active-target":
         assert guest["active_present"] is True and guest["active"] is False
         assert guest["invalidated_present"] is True and guest["invalidated"] is False
-        assert guest["operation_id"] in (None, "")
+        if scenario in {"single-update-global", "selected-update-global", "scheduled-check-global",
+                        "guest-stopped", "bad-historical-operation", "current-historical-operation"}:
+            expected = "not-a-valid-operation" if scenario == "bad-historical-operation" else guest["operation_id"]
+            assert guest["operation_id"] == expected and expected not in (None, ""), guest
+        else:
+            assert guest["operation_id"] in (None, ""), guest
         assert isinstance(guest["package_checked_at"], str)
     else:
         assert guest["active"] is True and guest["invalidated"] is True
@@ -292,15 +412,17 @@ export UU_PACKAGE_MUTATION_OPERATION_ID="$context_operation"
 STATUS_MODEL_NODE=node2
 [[ "$SCENARIO" != unresolved-guard ]] || MOCK_TASK_STATE=running
 [[ "$SCENARIO" != competing-task ]] || MOCK_COMPETING=true
-[[ "$SCENARIO" != guest-not-ready ]] || MOCK_PVE_STATE='status: stopped'
-if PROXMOX_TASK_GUARD_RECONCILE "$KIND" "$TARGET" "$context_operation" node2 boot-after; then
+[[ "$SCENARIO" != guest-not-ready && "$SCENARIO" != guest-stopped ]] || MOCK_PVE_STATE='status: stopped'
+reconcile_marker=boot-after
+[[ "$SCENARIO" != guest-stopped ]] || reconcile_marker=stopped
+if PROXMOX_TASK_GUARD_RECONCILE "$KIND" "$TARGET" "$context_operation" node2 "$reconcile_marker"; then
   reconcile_rc=0
 else
   reconcile_rc=$?
 fi
 
 case "$SCENARIO" in
-  positive|scheduled-check)
+  positive|scheduled-check|single-update-global|selected-update-global|scheduled-check-global)
     [[ "$reconcile_rc" -eq 0 ]] || {
       printf 'verified old task guard did not reconcile: %s\n' "${PROXMOX_TASK_LAST_DIAGNOSTIC:-missing}" >&2
       exit 1
@@ -312,6 +434,55 @@ record=json.load(open(sys.argv[1], encoding="utf-8"))
 assert record["operation_id"] == sys.argv[2], record
 assert record["state"] == "submitting", record
 PY
+    ;;
+  guest-stopped)
+    [[ "$reconcile_rc" -eq 0 ]] || {
+      printf 'verified stopped guest guard did not reconcile: %s\n' "${PROXMOX_TASK_LAST_DIAGNOSTIC:-missing}" >&2
+      exit 1
+    }
+    export UU_PACKAGE_MUTATION_OPERATION_ID="$context_operation"
+    export UU_REMOTE_NODE_HANDOFF=true UU_PROXMOX_TASK_OWNER_NODE=node2
+    run_stopped_guest_cycle() {
+      local operation="$1" start_upid
+      PROXMOX_TASK_GUARD_PREPARE "$KIND" "$TARGET" start
+      start_upid="UPID:node2:000000c1:000000c2:000000c5:vzstart:$TARGET:root@pam:"
+      [[ "$KIND" != vm ]] || start_upid="UPID:node2:000000c1:000000c2:000000c5:qmstart:$TARGET:root@pam:"
+      PROXMOX_TASK_GUARD_WRITE "$KIND" "$TARGET" start task-running "$start_upid" || return
+      PROXMOX_TASK_GUARD_WRITE "$KIND" "$TARGET" start task-completed "$start_upid" OK || return
+      MOCK_PVE_STATE='status: running'
+      MOCK_BOOT_MARKER="boot-after-$operation" \
+        GUEST_LIFECYCLE_BEGIN "$KIND" "$TARGET" stopped true || return
+      [[ "$GUEST_LIFECYCLE_BOOT_MARKER" == "boot-after-$operation" ]] || return 1
+      if [[ "$KIND" == lxc ]]; then
+        RESTORE_STOPPED_LXC "$TARGET"
+      else
+        RESTORE_STOPPED_VM "$TARGET"
+      fi
+      python3 - "$GUARD_DIR/target-$TARGET.json" <<'PY'
+import json, sys
+record=json.load(open(sys.argv[1], encoding="utf-8"))
+assert record["state"] == "task-completed", record
+assert record["verification_state"] == "guest-stopped", record
+assert record["guest_boot_marker"] == "stopped", record
+PY
+    }
+    run_stopped_guest_cycle "$context_operation"
+    STATUS_MODEL_COMPLETE_PACKAGE_MUTATION "host:node2" host node2 "$context_operation"
+    PACKAGE_MUTATION_KEYS=()
+    PACKAGE_MUTATION_OPERATIONS=()
+    PACKAGE_MUTATION_TARGETS=()
+    export UU_PACKAGE_MUTATION_OPERATION_ID=""
+    rm -f -- "$REMOTE_CONTEXT"
+    HOST_UPDATE_START
+    second_operation=$(python3 - "$REMOTE_CONTEXT" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["operation_id"])
+PY
+    )
+    [[ -n "$second_operation" && "$second_operation" != "$context_operation" ]]
+    export UU_REMOTE_WORK_DIR="$REMOTE_CONTEXT_DIR" UU_PACKAGE_MUTATION_OPERATION_ID="$second_operation"
+    PROXMOX_TASK_GUARD_RECONCILE "$KIND" "$TARGET" "$second_operation" node2 stopped
+    run_stopped_guest_cycle "$second_operation"
     ;;
   *)
     [[ "$reconcile_rc" -ne 0 ]] || {
@@ -349,6 +520,11 @@ run_case vm 210 positive internal
 # A scheduled check may reconcile the old task first; the subsequent global
 # update still supplies fresh controller context for the next operation.
 run_case lxc 191 scheduled-check legacy
+run_case lxc 191 single-update-global legacy
+run_case vm 210 selected-update-global legacy
+run_case lxc 191 scheduled-check-global legacy
+run_case lxc 191 guest-stopped legacy
+run_case vm 210 guest-stopped legacy
 
 # Missing or mismatched context, active target mutation, and an unresolved
 # prior task all remain fail-closed.
@@ -363,5 +539,7 @@ run_case vm 210 unresolved-guard legacy
 run_case lxc 191 failed-guard legacy
 run_case vm 210 competing-task legacy
 run_case lxc 191 guest-not-ready legacy
+run_case lxc 191 bad-historical-operation legacy
+run_case vm 210 current-historical-operation legacy
 
 printf 'remote global task-guard context dispatch tests: PASS\n'

@@ -277,7 +277,7 @@ PROXMOX_TASK_GUARD_RECONCILE() {
   local owner="${4:-${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}}" marker="${5:-}"
   local path="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}/target-$target.json"
   local record state upid verb start_epoch exitstatus persisted_exitstatus guard_kind guard_target guard_owner guard_operation
-  local guard_verification=""
+  local guard_verification="" guard_boot_marker=""
   local node operation_mismatch=false requested_operation=""
   local status_file="${UU_STATUS_MODEL_FILE:-${STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}}"
   local status_context_file="" status_validation_file="$status_file" validation_error=""
@@ -307,7 +307,7 @@ try:
     if not isinstance(record, dict) or any(key not in record for key in fields):
         raise ValueError("incomplete guard")
     values = [record[key] for key in fields]
-    values.append(record.get("verification_state", ""))
+    values.extend((record.get("verification_state", ""), record.get("guest_boot_marker", "")))
     for value in values:
         if value is None: value = ""
         if not isinstance(value, (str, int)) or any(char in str(value) for char in ("\t", "\n", "\x1f")):
@@ -321,7 +321,7 @@ PY
     return 1
   }
   IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus guard_original_state \
-    guard_verification <<< "$record"
+    guard_verification guard_boot_marker <<< "$record"
   persisted_exitstatus="$exitstatus"
   [[ "$guard_kind" == "$kind" && "$guard_target" == "$target" &&
     "$guard_owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
@@ -364,11 +364,11 @@ PY
   if [[ -e "$status_validation_file" ]]; then
     validation_error=$(python3 - "$status_validation_file" "$target" "$kind" "$owner" \
       "$guard_operation" "$requested_operation" "$operation_mismatch" \
-      "$state" "$persisted_exitstatus" "$guard_verification" 2>&1 <<'PY'
+      "$state" "$persisted_exitstatus" "$guard_verification" "$guard_boot_marker" 2>&1 <<'PY'
 import json, os, re, stat, sys
 from datetime import datetime
 path, target, kind, owner, guard_operation, requested_operation, operation_mismatch, \
-    guard_state, guard_exitstatus, guard_verification = sys.argv[1:]
+    guard_state, guard_exitstatus, guard_verification, guard_boot_marker = sys.argv[1:]
 
 def valid_timestamp(value):
     if not isinstance(value, str) or not value:
@@ -388,8 +388,13 @@ try:
         payload=json.load(source)
     if (isinstance(payload, dict) and payload.get("schema_version") == 1 and
             payload.get("scope") == "remote-node-update"):
+        verified_guest_ready = guard_verification == "guest-ready"
+        verified_guest_stopped = (
+            guard_verification == "guest-stopped" and
+            guard_boot_marker == "stopped"
+        )
         if (guard_state != "task-completed" or guard_exitstatus != "OK" or
-                guard_verification != "guest-ready"):
+                not (verified_guest_ready or verified_guest_stopped)):
             raise ValueError("task_guard_not_fully_verified")
         if (payload.get("node") != owner or
                 payload.get("operation_id") != requested_operation):
@@ -415,10 +420,14 @@ try:
         if (record.get("generation_present") is not True or
                 type(record.get("generation")) is not int or record.get("generation") < 0):
             raise ValueError("controller_snapshot_generation_invalid")
+        historical_operation = record.get("operation_id")
         if (record.get("active_present") is not True or record.get("active") is not False or
                 record.get("invalidated_present") is not True or
                 record.get("invalidated") is not False or
-                record.get("operation_id") not in (None, "")):
+                (historical_operation not in (None, "") and
+                 (not isinstance(historical_operation, str) or
+                  not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", historical_operation) or
+                  historical_operation == requested_operation))):
             raise ValueError("controller_snapshot_target_not_quiescent")
         if not valid_timestamp(record.get("package_checked_at")):
             raise ValueError("controller_snapshot_package_state_missing")
