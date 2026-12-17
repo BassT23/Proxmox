@@ -13,6 +13,14 @@ Changed:
   anonymous volumes through this option; named-volume cleanup is not added.
 
 Fixed:
+- Host internet checks now honor the configured probe executable and address.
+  Guest connectivity failures distinguish a missing probe, bounded timeout,
+  SSH/QGA transport or guest-exec failure, and an executed probe that returned
+  failure where the adapters provide that evidence. DNS, ICMP filtering, and
+  other nonzero probe causes remain unclassified rather than being guessed.
+  Status diagnostics and the Web UI expose safe, structured explanations;
+  QGA preflight failures now contribute to the update failure result. No new
+  probe destination, network repair, or lifecycle bypass was introduced.
 - Failed transient systemd job units are now cleared individually only after
   their exact updater unit is confirmed terminal, the persisted job result
   matches systemd's exit or signal status, and journal output is available.

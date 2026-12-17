@@ -20,6 +20,8 @@ EOF
 # internal SSH file, even when its QGA flag is absent.
 awk '/^VM_CHECK_START \(\) \{/{copy=1} /^# VM Check$/{if(copy) exit} copy' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/vm-start.sh"
+awk '/^CHECK_REMOTE_TARGET_PHASE\(\)/,/^}/' \
+  "$ROOT_DIR/check-updates.sh" >> "$WORK_DIR/vm-start.sh"
 awk '/^QGA_CONFIG_ENABLED\(\) \{/{copy=1} copy; copy && /^\}/{exit}' \
   "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/qga-functions.sh"
 cat > "$WORK_DIR/selector-harness.sh" <<'HARNESS'
@@ -44,6 +46,7 @@ STATUS_MODEL_RECORD() { :; }
 source "$PWD/internal-ssh.sh"
 source "$PWD/qga-functions.sh"
 source "$PWD/vm-start.sh"
+CHECK_RECONCILE_EXISTING_TASK() { CHECK_RECOVERED_TASK_ORIGINAL_STATE=running; CHECK_RECOVERED_TASK_BOOT_MARKER=''; return 0; }
 VM_CHECK_START
 grep -Fxq 'check-vm:100' "$PWD/selector-result"
 HARNESS
@@ -57,8 +60,12 @@ awk '/^CHECK_VM \(\) \{/{copy=1} /^CHECK_VM_QEMU \(\) \{/{if(copy) exit} copy' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/check-vm.sh"
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
-awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+awk '/^UU_SHELL_QUOTE_POSIX\(\)/,/^}/' \
   "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
+awk '/^UU_CONNECTIVITY_PROBE_COMMAND\(\)/,/^}/; /^UU_CONNECTIVITY_CLASSIFY_FAILURE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
 cat > "$WORK_DIR/ssh-harness.sh" <<'HARNESS'
 #!/bin/bash
 set -euo pipefail
@@ -71,6 +78,7 @@ GN='' BL='' CL=''
 LOG="$PWD/ssh-result"
 source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
+CHECK_RECONCILE_EXISTING_TASK() { CHECK_RECOVERED_TASK_ORIGINAL_STATE=running; CHECK_RECOVERED_TASK_BOOT_MARKER=''; return 0; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 PRINT_UPDATE_SPLIT() { :; }
 PRINT_UPDATE_TOTAL() { :; }
@@ -101,6 +109,7 @@ qm() {
 }
 source "$PWD/internal-ssh.sh"
 source "$PWD/check-vm.sh"
+CHECK_RECONCILE_EXISTING_TASK() { CHECK_RECOVERED_TASK_ORIGINAL_STATE=running; CHECK_RECOVERED_TASK_BOOT_MARKER=''; return 0; }
 CHECK_VM 100
 grep -Fq 'ssh:192.0.2.100 22 root true' "$LOG"
 grep -Fq 'record:100 vm ssh true pfSense pkg 1 false updates_available' "$LOG"
@@ -135,6 +144,7 @@ STATUS_MODEL_NODE=test-node STATUS_MODEL_GUEST_NAME=""
 LOG="$PWD/disabled-result"
 source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
+CHECK_RECONCILE_EXISTING_TASK() { CHECK_RECOVERED_TASK_ORIGINAL_STATE=running; CHECK_RECOVERED_TASK_BOOT_MARKER=''; return 0; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 INTERNAL_SSH_USE_IDENTITY() { :; }
 INTERNAL_SSH_RESOLVE_VM() { source "$PWD/internal-ssh.sh"; INTERNAL_SSH_RESOLVE vm "$1" "$2" "$3" "$4"; }
@@ -181,6 +191,7 @@ STATUS_MODEL_NODE=test-node STATUS_MODEL_GUEST_NAME=""
 LOG="$PWD/fallback-result"
 source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
+CHECK_RECONCILE_EXISTING_TASK() { CHECK_RECOVERED_TASK_ORIGINAL_STATE=running; CHECK_RECOVERED_TASK_BOOT_MARKER=''; return 0; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 INTERNAL_SSH_USE_IDENTITY() { :; }
 INTERNAL_SSH_RESOLVE_VM() { source "$PWD/internal-ssh.sh"; INTERNAL_SSH_RESOLVE vm "$1" "$2" "$3" "$4"; }
@@ -212,6 +223,7 @@ STATUS_MODEL_NODE=test-node STATUS_MODEL_GUEST_NAME=""
 LOG="$PWD/windows-ssh-result"
 source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
+CHECK_RECONCILE_EXISTING_TASK() { CHECK_RECOVERED_TASK_ORIGINAL_STATE=running; CHECK_RECOVERED_TASK_BOOT_MARKER=''; return 0; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 INTERNAL_SSH_USE_IDENTITY() { :; }
 INTERNAL_SSH_RESOLVE_VM() { source "$PWD/internal-ssh.sh"; INTERNAL_SSH_RESOLVE vm "$1" "$2" "$3" "$4"; }
@@ -220,7 +232,11 @@ RUN_SSH_COMMAND() {
   [[ "${4:-}" == powershell.exe ]] && printf 'UU_WINDOWS|ok|0|false\n'
   return 0
 }
-timeout() { shift; "$@"; }
+timeout() {
+  while [[ "${1:-}" == --kill-after=* ]]; do shift; done
+  [[ "${1:-}" =~ ^[0-9]+$ ]] && shift
+  "$@"
+}
 CHECK_VM_QEMU() { printf 'qga-called\n' >> "$LOG"; return 0; }
 WINDOWS_POWERSHELL_ENCODE() { printf encoded; }
 PRINT_UPDATE_SPLIT() { :; }
@@ -262,6 +278,7 @@ STATUS_MODEL_NODE=test-node STATUS_MODEL_GUEST_NAME=
 LOG="$PWD/windows-qga-fallback-result"
 source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
+CHECK_RECONCILE_EXISTING_TASK() { CHECK_RECOVERED_TASK_ORIGINAL_STATE=running; CHECK_RECOVERED_TASK_BOOT_MARKER=''; return 0; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 INTERNAL_SSH_USE_IDENTITY() { :; }
 INTERNAL_SSH_RESOLVE_VM() { source "$PWD/internal-ssh.sh"; INTERNAL_SSH_RESOLVE vm "$1" "$2" "$3" "$4"; }
@@ -293,6 +310,8 @@ rm -f "$WORK_DIR/windows-qga-fallback-result"
 # check and must not run the Linux /bin/true probe.
 awk '/^CHECK_VM_QEMU \(\) \{/{copy=1} /^CHECK_VM_QEMU_WINDOWS \(\) \{/{if(copy) exit} copy' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/check-qemu.sh"
+awk '/^CHECK_REMOTE_TARGET_PHASE\(\)/,/^}/' \
+  "$ROOT_DIR/check-updates.sh" >> "$WORK_DIR/check-qemu.sh"
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
 cat > "$WORK_DIR/qga-harness.sh" <<'HARNESS'
@@ -308,11 +327,15 @@ PRINT_UPDATE_TOTAL() { :; }
 PACKAGE_COUNT_REMOTE_COMMAND() { printf ':'; }
 PARSE_PACKAGE_UPDATE_COUNTS() { IFS='|' read -r _ _ _ PACKAGE_COUNTS_TOTAL _ _ _ _ <<<"$1"; }
 GN='' BL='' CL=''
-timeout() { shift; "$@"; }
+timeout() {
+  while [[ "${1:-}" == --kill-after=* ]]; do shift; done
+  [[ "${1:-}" =~ ^[0-9]+$ ]] && shift
+  "$@"
+}
 qm() {
   case "$1" in
     agent) [[ "${QGA_FAIL:-false}" != true ]] ;;
-    guest) printf 'name: FreeBSD\nkernel-version: FreeBSD pfSense\n' ;;
+    guest) printf '{"name":"FreeBSD","pretty-name":"pfSense","kernel-version":"FreeBSD pfSense"}\n' ;;
   esac
 }
 QEMU_GUEST_EXEC() {
@@ -333,8 +356,8 @@ STATUS_MODEL_RECORD() { printf 'record:%s\n' "$*" >> "$LOG"; }
 source "$PWD/check-qemu.sh"
 QEMU_GUEST_EXEC_READONLY() { QEMU_GUEST_EXEC "$@"; }
 CHECK_VM_QEMU
-grep -Fq 'qga-exec:100 --timeout 120 -- sh -c :' "$LOG"
-grep -Fq 'record:100 vm qga true pfSense pkg 1 false updates_available' "$LOG"
+grep -Fq 'qga-exec:100 --timeout 120 -- sh -c :' "$LOG" || { cat "$LOG" >&2; exit 1; }
+grep -Fq 'record:100 vm qga true pfSense pkg 1 false updates_available' "$LOG" || { cat "$LOG" >&2; exit 1; }
 if grep -Fq '/bin/true' "$LOG"; then
   echo 'FreeBSD QGA path executed Linux guest probe' >&2
   exit 1
@@ -345,8 +368,8 @@ if CHECK_VM_QEMU; then
   echo 'unreachable QGA was not reported as an error' >&2
   exit 1
 fi
-grep -Fq 'record:100 vm qga false' "$LOG"
-grep -Fq 'QGA_TRANSPORT' "$LOG"
+grep -Fq 'record:100 vm qga false' "$LOG" || { cat "$LOG" >&2; exit 1; }
+grep -Fq 'QGA_TRANSPORT' "$LOG" || { cat "$LOG" >&2; exit 1; }
 
 # A pkg guest-exec failure is reported precisely.
 : > "$LOG"
@@ -361,7 +384,7 @@ if CHECK_VM_QEMU; then
   echo 'pkg guest-exec failure was not reported' >&2
   exit 1
 fi
-grep -Fq 'QGA_GUEST_EXEC' "$LOG"
+grep -Fq 'QGA_GUEST_EXEC' "$LOG" || { cat "$LOG" >&2; exit 1; }
 
 HARNESS
 chmod 750 "$WORK_DIR/qga-harness.sh"

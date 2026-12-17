@@ -19,8 +19,14 @@ awk '/^APT_CLEANING_FAILED\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
   "$ROOT_DIR/update.sh" >> "$WORK_DIR/apt-mutation-functions.sh"
 awk '/^RUN_APT_CLEANING_STEP\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
   "$ROOT_DIR/update.sh" >> "$WORK_DIR/apt-mutation-functions.sh"
-awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+awk '/^UU_SHELL_QUOTE_POSIX\(\)/,/^}/' \
   "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
+awk '/^UU_CONNECTIVITY_PROBE_COMMAND\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
+awk '/^UU_CONNECTIVITY_CLASSIFY_FAILURE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
 awk '/^UPDATE_GUEST_INTERNET_COMMAND\(\) \{/{copy=1} /^ARGUMENTS \(\) \{/{if(copy) exit} copy' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/guest-internet-functions.sh"
 

@@ -1308,6 +1308,88 @@ PY
   done
 }
 
+# Build a portable guest-side connectivity probe. The marker output lets the
+# caller distinguish a missing configured executable from a probe that ran and
+# failed, without forwarding arbitrary command output into status or logs.
+UU_CONNECTIVITY_PROBE_COMMAND() {
+  local executable="${1:-ping}" url="${2:-}" trap_hup="${3:-false}"
+  local executable_q url_q prefix=""
+  [[ -n "$executable" && -n "$url" ]] || return 2
+  declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || return 78
+  executable_q=$(UU_SHELL_QUOTE_POSIX "$executable") || return 78
+  url_q=$(UU_SHELL_QUOTE_POSIX "$url") || return 78
+  [[ "$trap_hup" == true ]] && prefix='trap "" HUP; '
+  printf -v UU_CONNECTIVITY_COMMAND \
+    '%sif ! command -v %s >/dev/null 2>&1; then printf "%%s\\n" "UU_CONNECTIVITY_PROBE|missing_program"; exit 127; fi; printf "%%s\\n" "UU_CONNECTIVITY_PROBE|started"; %s -q -c1 %s >/dev/null 2>&1; uu_probe_rc=$?; printf "UU_CONNECTIVITY_PROBE|finished|%%s\\n" "$uu_probe_rc"; exit "$uu_probe_rc"' \
+    "$prefix" "$executable_q" "$executable_q" "$url_q"
+  printf '%s\n' "$UU_CONNECTIVITY_COMMAND"
+}
+
+# Classify only facts established by the adapter result. A failed ping by
+# itself cannot distinguish DNS, ICMP filtering, routing, or another probe
+# failure, so those cases deliberately remain CONNECTIVITY_FAILED.
+UU_CONNECTIVITY_CLASSIFY_FAILURE() {
+  local transport="${1:-unknown}" command_rc="${2:-1}" output="${3:-}" qga_class="${4:-}"
+  local probe_finished=false probe_missing=false probe_started=false
+  UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_UNCLASSIFIED
+  UU_CONNECTIVITY_ERROR_MESSAGE='The connectivity probe failed for an undetermined reason.'
+  UU_CONNECTIVITY_REACHABLE=null
+  # shellcheck disable=SC2034 # consumed by check/update diagnostic callers
+  UU_CONNECTIVITY_ERROR_RC="$command_rc"
+  printf '%s\n' "$output" | grep -Eq '^UU_CONNECTIVITY_PROBE\|finished\|[0-9]+$' && probe_finished=true
+  printf '%s\n' "$output" | grep -Fqx 'UU_CONNECTIVITY_PROBE|missing_program' && probe_missing=true
+  printf '%s\n' "$output" | grep -Fqx 'UU_CONNECTIVITY_PROBE|started' && probe_started=true
+  if [[ "$probe_finished" == true ]]; then
+    # The marker proves the remote process ran, even if its chosen probe
+    # itself returned SSH's reserved-looking status 255.
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_FAILED
+    UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity probe returned failure; this alone does not establish that DNS or general Internet access is unavailable.'
+    # shellcheck disable=SC2034 # consumed by check-updates.sh to persist target reachability
+    UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$probe_missing" == true ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_PROBE_UNAVAILABLE
+    UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity probe program is not available in the target.'
+    # shellcheck disable=SC2034 # consumed by check-updates.sh to persist target reachability
+    UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == ssh && "$command_rc" == 255 ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=SSH_TRANSPORT
+    UU_CONNECTIVITY_ERROR_MESSAGE='SSH transport failed while running the connectivity probe.'
+    UU_CONNECTIVITY_REACHABLE=false
+  elif [[ "$transport" == ssh && "$command_rc" == 124 ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    UU_CONNECTIVITY_ERROR_MESSAGE='The SSH connectivity probe timed out; its result is unknown.'
+    [[ "$probe_started" == true ]] && UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == pct && "$command_rc" == 124 ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    UU_CONNECTIVITY_ERROR_MESSAGE='The LXC connectivity probe timed out; its result is unknown.'
+    [[ "$probe_started" == true ]] && UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == qga && "$qga_class" == QGA_START_TIMEOUT ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    UU_CONNECTIVITY_ERROR_MESSAGE='The QEMU Guest Agent connectivity probe request timed out; its result is unknown.'
+  elif [[ "$transport" == qga && "$qga_class" == QGA_TIMEOUT ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    UU_CONNECTIVITY_ERROR_MESSAGE='The QEMU Guest Agent connectivity probe timed out; its result is unknown.'
+    # shellcheck disable=SC2034 # consumed by check-updates.sh to persist target reachability
+    UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == qga && ( "$qga_class" == QGA_GUEST_EXEC_STATUS || "$qga_class" == QGA_TRANSIENT ) ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=QGA_TRANSPORT
+    UU_CONNECTIVITY_ERROR_MESSAGE='QEMU Guest Agent transport failed while retrieving the connectivity probe result.'
+  elif [[ "$transport" == qga && ( "$qga_class" == QGA_GUEST_EXEC || "$qga_class" == QGA_INVALID_PID ) ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=QGA_GUEST_EXEC_FAILED
+    UU_CONNECTIVITY_ERROR_MESSAGE='QEMU Guest Agent could not execute the connectivity probe; the available evidence does not establish whether guest-exec is unsupported or another command error occurred.'
+    # shellcheck disable=SC2034 # consumed by check-updates.sh to persist target reachability
+    UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == qga && -n "$qga_class" ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=QGA_TRANSPORT
+    UU_CONNECTIVITY_ERROR_MESSAGE='QEMU Guest Agent transport failed while running the connectivity probe.'
+  elif [[ "$command_rc" == 124 ]]; then
+    # shellcheck disable=SC2034 # consumed by the check/update transport callers
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    # shellcheck disable=SC2034 # consumed by the check/update transport callers
+    UU_CONNECTIVITY_ERROR_MESSAGE='The connectivity probe timed out; its result is unknown.'
+  fi
+}
+
 # Retry one bounded, read-only guest probe once after a transient failure.
 # Callers retain responsibility for validating local probe configuration before
 # invoking this helper.  Keeping the retry here makes check and update paths

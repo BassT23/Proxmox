@@ -113,8 +113,14 @@ awk '
 ' "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/qga-function.sh"
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
-awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+awk '/^UU_SHELL_QUOTE_POSIX\(\)/,/^}/' \
   "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
+awk '/^UU_CONNECTIVITY_PROBE_COMMAND\(\)/,/^}/; /^UU_CONNECTIVITY_CLASSIFY_FAILURE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
+awk '/^GUEST_CONNECTIVITY_FAILURE\(\)/,/^}/' \
+  "$ROOT_DIR/check-updates.sh" >> "$WORK_DIR/preflight-functions.sh"
 
 cat > "$WORK_DIR/qga-harness.sh" <<'HARNESS'
 #!/bin/bash

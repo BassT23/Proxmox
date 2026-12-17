@@ -49,6 +49,10 @@ shell_tests=(
   tests/test-initial-inventory-readonly.sh
   tests/test-initial-inventory-guest-preflight.sh
   tests/test-pct-preflight-shell.sh
+  tests/test-connectivity-diagnostics.sh
+  tests/test-connectivity-retry.sh
+  tests/test-check-internet-scope.sh
+  tests/test-internet-retry.sh
   tests/test-update-guest-internet-retry.sh
   tests/test-update-guest-internet-ssh-quoting.sh
   tests/test-dpkg-repair-ssh-quoting.sh

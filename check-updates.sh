@@ -678,30 +678,29 @@ PUBLISH_CHECK_OUTPUT() {
 # established semantics.
 GUEST_INTERNET_PREFLIGHT_COMMAND() {
   local executable="${EXE_FOR_INTERNET_CHECK:-ping}" url="${CHECK_URL:-}"
-  local executable_q url_q
-  [[ -n "$url" ]] || return 1
-  printf -v executable_q '%q' "$executable"
-  printf -v url_q '%q' "$url"
-  # Keep the guest probe alive while pct tears down its PTY.  BusyBox ash may
-  # otherwise inherit a SIGHUP and report 129 even when connectivity is fine.
-  # shellcheck disable=SC2016
-  printf 'trap "" HUP; %s -q -c1 %s >/dev/null 2>&1; rc=$?; exit "$rc"' "$executable_q" "$url_q"
+  UU_CONNECTIVITY_PROBE_COMMAND "$executable" "$url" true
 }
 
 # shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
 GUEST_INTERNET_PREFLIGHT_PCT() {
-  local command
+  local command output command_rc=0
   command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
-  UU_CHECK_PCT_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
-    RUN_PCT_COMMAND "$1" sh -c "$command"
+  output=$(UU_CHECK_PCT_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
+    RUN_PCT_COMMAND "$1" sh -c "$command" 2>&1) || command_rc=$?
+  if [[ "$command_rc" -eq 0 ]]; then return 0; fi
+  UU_CONNECTIVITY_CLASSIFY_FAILURE pct "$command_rc" "$output"
+  return "$command_rc"
 }
 
 # shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
 GUEST_INTERNET_PREFLIGHT_SSH() {
-  local command
+  local command output command_rc=0
   command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
-  UU_CHECK_SSH_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
-    RUN_SSH_COMMAND "$1" "$2" "$3" "$command"
+  output=$(UU_CHECK_SSH_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
+    RUN_SSH_COMMAND "$1" "$2" "$3" "$command" 2>&1) || command_rc=$?
+  if [[ "$command_rc" -eq 0 ]]; then return 0; fi
+  UU_CONNECTIVITY_CLASSIFY_FAILURE ssh "$command_rc" "$output"
+  return "$command_rc"
 }
 
 # shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
@@ -709,7 +708,14 @@ GUEST_INTERNET_PREFLIGHT_QGA() {
   local command
   command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
   QEMU_GUEST_EXEC_READONLY "$1" --timeout "${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" -- bash -c "$command"
-  [[ "$QEMU_EXEC_TRANSPORT_RC" -eq 0 && "$QEMU_EXEC_EXITCODE" -eq 0 ]]
+  if [[ "$QEMU_EXEC_TRANSPORT_RC" -eq 0 && "$QEMU_EXEC_EXITCODE" -eq 0 ]]; then
+    return 0
+  fi
+  local command_rc="${QEMU_EXEC_TRANSPORT_RC:-1}"
+  [[ "$QEMU_EXEC_TRANSPORT_RC" -eq 0 ]] && command_rc="${QEMU_EXEC_EXITCODE:-1}"
+  UU_CONNECTIVITY_CLASSIFY_FAILURE qga "$command_rc" \
+    "${QEMU_EXEC_STDOUT:-}${QEMU_EXEC_STDERR:-}${QEMU_EXEC_OUTPUT:-}" "${QEMU_EXEC_ERROR_CLASS:-}"
+  return "$command_rc"
 }
 
 # A guest can be reachable while its network namespace, DNS, or route is still
@@ -717,14 +723,27 @@ GUEST_INTERNET_PREFLIGHT_QGA() {
 # lifecycle or package-count command.  The attempt count and delay are shared
 # with update.sh through target-runtime.sh.
 GUEST_INTERNET_PREFLIGHT_RETRY() {
-  local probe="${1:-}"
+  local probe="${1:-}" command_rc=0
   shift || true
   [[ -n "$probe" ]] || return 1
   declare -F "$probe" >/dev/null 2>&1 || return 1
   declare -F GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null 2>&1 || return 1
   # Missing/invalid local connectivity configuration is not transient and
   # must not cause a second guest contact attempt.
-  GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null || return 1
+  GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null || command_rc=$?
+  if [[ "$command_rc" -ne 0 ]]; then
+    if [[ "$command_rc" -eq 2 ]]; then
+      UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CONFIGURATION_INVALID
+      UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity-check address is empty or invalid.'
+    else
+      UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_UNCLASSIFIED
+      UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity probe could not be prepared.'
+    fi
+    # shellcheck disable=SC2034 # consumed by GUEST_CONNECTIVITY_FAILURE
+    UU_CONNECTIVITY_ERROR_RC="$command_rc"
+    UU_CONNECTIVITY_REACHABLE=null
+    return 1
+  fi
   UU_RETRY_READONLY_PROBE "$probe" "$@"
 }
 
@@ -740,9 +759,41 @@ CHECK_GLOBAL_INTERNET_REQUIRED() {
 
 CHECK_GLOBAL_INTERNET() {
   local timeout_seconds="${UU_GLOBAL_INTERNET_TIMEOUT:-10}"
+  local executable="${EXE_FOR_INTERNET_CHECK:-ping}" command_rc=0
   [[ "$timeout_seconds" =~ ^[0-9]+$ && "$timeout_seconds" -gt 0 ]] || timeout_seconds=10
-  timeout --kill-after=2s "$timeout_seconds" \
-    wget -q --spider "${CHECK_URL:-}" >/dev/null 2>&1
+  CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_FAILED
+  CHECK_GLOBAL_INTERNET_ERROR_RC=unknown
+  CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The configured connectivity probe returned failure; this alone does not establish that DNS or general Internet access is unavailable.'
+  if [[ -z "${CHECK_URL:-}" ]]; then
+    CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_CONFIGURATION_INVALID
+    CHECK_GLOBAL_INTERNET_ERROR_RC=2
+    CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The configured connectivity-check address is empty.'
+    return 2
+  fi
+  if ! command -v "$executable" >/dev/null 2>&1; then
+    CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_PROBE_UNAVAILABLE
+    CHECK_GLOBAL_INTERNET_ERROR_RC=127
+    CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The configured connectivity probe program is not available on the host.'
+    return 127
+  fi
+  if ! command -v timeout >/dev/null 2>&1; then
+    CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_CHECK_UNCLASSIFIED
+    CHECK_GLOBAL_INTERNET_ERROR_RC=127
+    CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The timeout utility required to bound the host connectivity probe is unavailable.'
+    return 127
+  fi
+  if timeout --kill-after=2s "$timeout_seconds" "$executable" -q -c1 \
+    "$CHECK_URL" >/dev/null 2>&1; then
+    return 0
+  else
+    command_rc=$?
+  fi
+  CHECK_GLOBAL_INTERNET_ERROR_RC="$command_rc"
+  if [[ "$command_rc" -eq 124 ]]; then
+    CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The configured host connectivity probe timed out; its result is unknown.'
+  fi
+  return "$command_rc"
 }
 
 # Wait for bootup / reboot
@@ -1652,17 +1703,25 @@ CHECK_CONTAINER_FAILURE() {
 
 GUEST_CONNECTIVITY_FAILURE() {
   local kind="$1" target="$2"
-  local message="${3:-Internet connectivity check failed for $kind $target}"
   local transport="${4:-pct}"
+  local error_code="${UU_CONNECTIVITY_ERROR_CODE:-CONNECTIVITY_FAILED}"
+  local detail="${UU_CONNECTIVITY_ERROR_MESSAGE:-The configured connectivity probe failed; DNS versus packet/connectivity failure could not be determined.}"
+  local message="${kind} $target connectivity check failed: $detail"
+  local reachable="${UU_CONNECTIVITY_REACHABLE:-null}"
+  if declare -F STATUS_MODEL_DIAGNOSTIC >/dev/null 2>&1; then
+    STATUS_MODEL_DIAGNOSTIC "CONNECTIVITY_CHECK_FAILURE target=${kind,,}:$target transport=$transport code=$error_code exit_code=${UU_CONNECTIVITY_ERROR_RC:-unknown} reachable=$reachable"
+  fi
   if [[ "${INITIAL_INVENTORY:-false}" == true ]]; then
-    STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" false "${OS:-unknown}" "" "null" "null" \
-      not_checked NETWORK_UNAVAILABLE "$message; package check skipped" \
+    STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" "$reachable" "${OS:-unknown}" "" "null" "null" \
+      not_checked "$error_code" "$message; package check skipped" \
       "${STATUS_MODEL_NODE:-$HOSTNAME}" "${STATUS_MODEL_GUEST_NAME:-}"
+    printf '⚠ %s; package check skipped.\n' "$message" >&2
     return 0
   fi
-  STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" false "${OS:-unknown}" "" "null" "null" \
-    error CONNECTIVITY_FAILED "$message; package check skipped" \
+  STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" "$reachable" "${OS:-unknown}" "" "null" "null" \
+    error "$error_code" "$message; package check skipped" \
     "${STATUS_MODEL_NODE:-$HOSTNAME}" "${STATUS_MODEL_GUEST_NAME:-}"
+  printf '⚠ %s; package check skipped.\n' "$message" >&2
   CHECK_FAILURE=1
   return 1
 }
@@ -3509,7 +3568,16 @@ if [[ -n "${UU_JOB_SOURCE:-}" ]]; then
 fi
 if CHECK_GLOBAL_INTERNET_REQUIRED "${1:-}"; then
   if ! CHECK_GLOBAL_INTERNET; then
-    echo -e "${OR} Host internet precheck failed or timed out${CL}"
+    host_connectivity_node="${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}"
+    host_connectivity_code="${CHECK_GLOBAL_INTERNET_ERROR_CODE:-CONNECTIVITY_CHECK_UNCLASSIFIED}"
+    host_connectivity_message="${CHECK_GLOBAL_INTERNET_ERROR_MESSAGE:-The host connectivity probe result could not be classified.}"
+    host_connectivity_rc="${CHECK_GLOBAL_INTERNET_ERROR_RC:-unknown}"
+    STATUS_MODEL_RECORD "host:$host_connectivity_node" host local true "${HOST_OS:-unknown}" "" "null" "null" \
+      error "$host_connectivity_code" "$host_connectivity_message" \
+      "$host_connectivity_node" "$host_connectivity_node"
+    STATUS_MODEL_DIAGNOSTIC "HOST_CONNECTIVITY_CHECK_FAILURE node=$host_connectivity_node code=$host_connectivity_code rc=$host_connectivity_rc"
+    printf '⚠ Host check failed [%s, exit %s]: %s\n' \
+      "$host_connectivity_code" "$host_connectivity_rc" "$host_connectivity_message" >&2
     mark_check_hard_failure
     exit 2
   fi

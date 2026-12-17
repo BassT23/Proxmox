@@ -9,8 +9,12 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 # rejects bash as a guest interpreter, modelling a minimal Alpine LXC.
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
-awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+awk '/^UU_SHELL_QUOTE_POSIX\(\)/,/^}/' \
   "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
+awk '/^UU_CONNECTIVITY_PROBE_COMMAND\(\)/,/^}/; /^UU_CONNECTIVITY_CLASSIFY_FAILURE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
 sed -n '/^WAIT_FOR_BOOTUP_LXC () {/,/^}$/p' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/lifecycle-functions.sh"
 
@@ -24,7 +28,10 @@ source "$1/lifecycle-functions.sh"
 
 RUN_PCT_COMMAND() {
   local target="$1" shell="$2" flag="$3" command="$4"
-  PCT_CALLS=$((PCT_CALLS + 1))
+  local call_count
+  call_count=$(<"$PCT_COUNT_FILE")
+  call_count=$((call_count + 1))
+  printf '%s\n' "$call_count" > "$PCT_COUNT_FILE"
   [[ "$target" == 914 ]] || return 97
   [[ "$shell" == sh ]] || {
     echo "unexpected guest shell: $shell" >&2
@@ -55,7 +62,8 @@ cat > "$1/bin/ping-fail" <<'PING'
 exit 1
 PING
 chmod 750 "$1/bin"/ping-*
-PCT_CALLS=0
+PCT_COUNT_FILE="$1/pct-calls"
+printf '0\n' > "$PCT_COUNT_FILE"
 
 # Before the fix, a last-command shell optimization could replace the guest
 # shell with ping.  A PTY cleanup SIGHUP then produced 129 despite ping's
@@ -101,8 +109,8 @@ CHECK_URL= GUEST_INTERNET_PREFLIGHT_PCT 914
 invalid_url_rc=$?
 set -e
 [[ "$invalid_url_rc" -eq 1 ]] || exit 1
-[[ "$PCT_CALLS" -eq 3 ]] || {
-  echo "invalid URL contacted the guest: $PCT_CALLS calls" >&2
+[[ "$(<"$PCT_COUNT_FILE")" -eq 3 ]] || {
+  echo "invalid URL contacted the guest: $(<"$PCT_COUNT_FILE") calls" >&2
   exit 1
 }
 

@@ -2085,19 +2085,54 @@ START_INITIAL_INVENTORY () {
 
 # Check internet status
 CHECK_INTERNET () {
-  local attempt delay
+  local attempt delay command_rc=0 timeout_seconds="${UU_GLOBAL_INTERNET_TIMEOUT:-10}"
+  local executable="${CHECK_URL_EXE:-ping}"
+  local error_code=CONNECTIVITY_FAILED error_message
+  [[ "$timeout_seconds" =~ ^[0-9]+$ && "$timeout_seconds" -gt 0 ]] || timeout_seconds=10
+  if [[ -z "${CHECK_URL:-}" ]]; then
+    error_code=CONNECTIVITY_CONFIGURATION_INVALID
+    command_rc=2
+    error_message='The configured connectivity-check address is empty.'
+  elif ! command -v "$executable" >/dev/null 2>&1; then
+    error_code=CONNECTIVITY_PROBE_UNAVAILABLE
+    command_rc=127
+    error_message='The configured connectivity probe program is not available on the host.'
+  elif ! command -v timeout >/dev/null 2>&1; then
+    error_code=CONNECTIVITY_CHECK_UNCLASSIFIED
+    command_rc=127
+    error_message='The timeout utility required to bound the host connectivity probe is unavailable.'
+  else
+    error_message='The configured connectivity probe returned failure; this alone does not establish that DNS or general Internet access is unavailable.'
+  fi
+  if [[ "$error_code" == CONNECTIVITY_CONFIGURATION_INVALID ||
+    "$error_code" == CONNECTIVITY_PROBE_UNAVAILABLE ||
+    "$error_code" == CONNECTIVITY_CHECK_UNCLASSIFIED ]]; then
+    printf 'HOST_CONNECTIVITY_CHECK_FAILED code=%s; %s\n' "$error_code" "$error_message" >&2
+    echo -e "\n${OR:-} ❌ Host update blocked: $error_message${CL:-}\n" >&2
+    exit 2
+  fi
   for attempt in 1 2 3; do
-    if "$CHECK_URL_EXE" -q -c1 "$CHECK_URL" &>/dev/null; then
+    if timeout --kill-after=2s "$timeout_seconds" "$executable" -q -c1 "$CHECK_URL" &>/dev/null; then
       [[ "$attempt" -gt 1 ]] && echo -e "${GN:-}✅ Internet connection available${CL:-}"
       return 0
+    else
+      command_rc=$?
     fi
     if [[ "$attempt" -lt 3 ]]; then
       delay=$((attempt + 1))
-      echo "Internet check failed (attempt $attempt/3), retrying..." >&2
+      echo "Configured connectivity probe failed (attempt $attempt/3, exit $command_rc), retrying..." >&2
       sleep "$delay"
     fi
   done
-  echo -e "\n${OR:-} ❌ Internet check fail - Can't update without internet${CL:-}\n"
+  if [[ "$command_rc" -eq 124 ]]; then
+    error_code=CONNECTIVITY_CHECK_TIMEOUT
+    error_message='The configured host connectivity probe timed out; its result is unknown.'
+  else
+    error_code=CONNECTIVITY_FAILED
+    error_message='The configured connectivity probe returned failure; this alone does not establish that DNS or general Internet access is unavailable.'
+  fi
+  printf 'HOST_CONNECTIVITY_CHECK_FAILED code=%s exit_code=%s\n' "$error_code" "$command_rc" >&2
+  echo -e "\n${OR:-} ❌ Host update blocked [$error_code, exit $command_rc]: $error_message${CL:-}\n" >&2
   exit 2
 }
 
@@ -2106,34 +2141,60 @@ CHECK_INTERNET () {
 # lifecycle commands remain single-shot and fail closed.
 UPDATE_GUEST_INTERNET_COMMAND() {
   local executable="${CHECK_URL_EXE:-ping}" url="${CHECK_URL:-}"
-  local executable_q url_q
-  [[ -n "$url" ]] || return 1
-  printf -v executable_q '%q' "$executable"
-  printf -v url_q '%q' "$url"
-  printf '%s -q -c1 %s >/dev/null 2>&1' "$executable_q" "$url_q"
+  UU_CONNECTIVITY_PROBE_COMMAND "$executable" "$url" false
 }
 
 UPDATE_GUEST_INTERNET_PCT() {
-  local command
+  local command output command_rc=0
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_PCT_COMMAND "$1" bash -c "$command"
+  output=$(RUN_PCT_COMMAND "$1" bash -c "$command" 2>&1) || command_rc=$?
+  if [[ "$command_rc" -eq 0 ]]; then return 0; fi
+  UU_CONNECTIVITY_CLASSIFY_FAILURE pct "$command_rc" "$output"
+  return "$command_rc"
 }
 
 UPDATE_GUEST_INTERNET_SSH() {
-  local command
+  local command output command_rc=0
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_SSH_COMMAND "$1" "$2" "$3" "$command"
+  output=$(RUN_SSH_COMMAND "$1" "$2" "$3" "$command" 2>&1) || command_rc=$?
+  if [[ "$command_rc" -eq 0 ]]; then return 0; fi
+  UU_CONNECTIVITY_CLASSIFY_FAILURE ssh "$command_rc" "$output"
+  return "$command_rc"
 }
 
 UPDATE_GUEST_INTERNET_QGA() {
-  local command
+  local command command_rc=0
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_QEMU_COMMAND "$1" -- bash -c "$command"
+  QEMU_EXEC_ERROR_CLASS=""
+  QEMU_EXEC_STDOUT=""
+  QEMU_EXEC_STDERR=""
+  QEMU_EXEC_OUTPUT=""
+  RUN_QEMU_COMMAND "$1" -- bash -c "$command" >/dev/null || command_rc=$?
+  [[ "$command_rc" -eq 0 ]] && return 0
+  UU_CONNECTIVITY_CLASSIFY_FAILURE qga "$command_rc" \
+    "${QEMU_EXEC_STDOUT:-}${QEMU_EXEC_STDERR:-}${QEMU_EXEC_OUTPUT:-}" "${QEMU_EXEC_ERROR_CLASS:-}"
+  return "$command_rc"
 }
 
 UPDATE_GUEST_INTERNET_RETRY() {
-  UPDATE_GUEST_INTERNET_COMMAND >/dev/null || return 1
+  local command_rc=0
+  UPDATE_GUEST_INTERNET_COMMAND >/dev/null || command_rc=$?
+  if [[ "$command_rc" -ne 0 ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CONFIGURATION_INVALID
+    UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity-check address is empty or invalid.'
+    # shellcheck disable=SC2034 # consumed by UPDATE_GUEST_INTERNET_REPORT_FAILURE
+    UU_CONNECTIVITY_ERROR_RC="$command_rc"
+    return 1
+  fi
   UU_RETRY_READONLY_PROBE "$@"
+}
+
+UPDATE_GUEST_INTERNET_REPORT_FAILURE() {
+  local kind="${1:-guest}" target="${2:-unknown}"
+  printf '❌ Update blocked by connectivity preflight for %s %s [%s, exit %s]: %s\n' \
+    "$kind" "$target" "${UU_CONNECTIVITY_ERROR_CODE:-CONNECTIVITY_CHECK_UNCLASSIFIED}" \
+    "${UU_CONNECTIVITY_ERROR_RC:-unknown}" \
+    "${UU_CONNECTIVITY_ERROR_MESSAGE:-The probe result could not be classified.}" >&2
 }
 
 ARGUMENTS () {
@@ -4824,7 +4885,7 @@ UPDATE_CONTAINER () {
   # Check Internet connection
   if [[ "$OS" != alpine ]]; then
     if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_PCT "$CONTAINER"; then
-      echo -e "${OR:-} ❌ Internet check fail - skip this container${CL:-}\n"
+      UPDATE_GUEST_INTERNET_REPORT_FAILURE LXC "$CONTAINER"
       UPDATE_FAILURE=true
       return
     fi
@@ -5445,7 +5506,7 @@ UPDATE_VM () {
       elif [[ "${OS,,}" =~ debian|ubuntu|mint|kali|neon|devuan ]]; then
         # Check Internet connection
         if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_SSH "$IP" "$SSH_VM_PORT" "$USER"; then
-          echo -e "${OR:-} ❌ Internet check fail - skip this VM${CL:-}\n"
+          UPDATE_GUEST_INTERNET_REPORT_FAILURE VM "$VM"
           UPDATE_FAILURE=true
           return
         fi
@@ -5624,7 +5685,8 @@ UPDATE_VM_QEMU () {
     elif [[ ${OS,,} =~ ubuntu|mint|kali|debian|devuan ]]; then
       # Check Internet connection
       if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_QGA "$VM"; then
-        echo -e "${OR:-} ❌ Internet is not reachable - skip the update${CL:-}\n"
+        UPDATE_GUEST_INTERNET_REPORT_FAILURE VM "$VM"
+        UPDATE_FAILURE=true
         return
       fi
       if ! DPKG_REPAIR_PREPARE "vm:$VM" "VM $VM via QEMU Guest Agent" DPKG_REPAIR_RUN_QGA "$VM"; then

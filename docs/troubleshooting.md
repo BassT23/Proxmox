@@ -42,6 +42,33 @@ Both are needed for QGA-based package operations. If the guest is stopped or
 paused, review the lifecycle settings and wait for the configured readiness
 delay.
 
+## Connectivity check failed
+
+The host and guest checks use the configured `EXE_FOR_INTERNET_CHECK` and
+`URL_FOR_INTERNET_CHECK` values. A missing probe executable is reported
+separately from a probe that ran and returned a non-zero status. A timeout is
+reported as an unknown probe result. A failed ping or other configured probe
+does not, by itself, prove that DNS or general Internet access is unavailable;
+the result may also reflect ICMP filtering, routing, or the probe's own
+limitations.
+
+For SSH-based checks, `SSH_TRANSPORT` means the SSH operation did not complete
+successfully; it does not identify whether the cause was name resolution,
+authentication, host policy, or another transport problem. For QGA checks,
+`QGA_TRANSPORT` indicates an agent transport/status failure, while
+`QGA_GUEST_EXEC_FAILED` means the agent could not execute the probe. A
+successful `qm agent <VMID> ping` alone does not prove that guest execution
+works. External targets use their configured SSH/package-check path and do not
+run a separate ping probe.
+
+Inspect the target's structured status error, job log, and (when enabled)
+debug diagnostics. The Web UI deliberately presents a bounded explanation and
+does not expose raw SSH output, command text, or credentials. After correcting
+the underlying issue, run a new check; a successful later observation can
+replace the current connectivity error without changing historical job
+results. Do not change DNS, firewall, or network settings automatically to
+clear a failed check.
+
 ## Unsupported OS or package failure
 
 Read the target error and job log first. Do not force a Linux package path on
