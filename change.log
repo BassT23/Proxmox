@@ -13,6 +13,15 @@ Changed:
   anonymous volumes through this option; named-volume cleanup is not added.
 
 Fixed:
+- Verified transient-unit cleanup remains eligible for normal job retention
+  after repeated cached polling and systemd has unloaded the unit. Job records
+  with pending or malformed remote handoffs remain protected independently of
+  `MAX_COMPLETED_JOBS` until the handoff is conclusively terminal.
+- Guest lifecycle failure codes now survive the final update error handler,
+  preserving unsafe-state, unverified-state, transport-unavailable, and
+  task-guard-blocked classifications in persisted status. Existing API
+  projections keep their bounded public explanations, and notifications retain
+  the lifecycle diagnostic.
 - Host internet checks now honor the configured probe executable and address.
   Guest connectivity failures distinguish a missing probe, bounded timeout,
   SSH/QGA transport or guest-exec failure, and an executed probe that returned

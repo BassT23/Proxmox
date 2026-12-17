@@ -122,6 +122,8 @@ foreign_unit=foreign-maintenance-failed.service
 write_state "$failed_update" 110 failed 7 update
 write_systemd "$failed_update" failed exit-code exited 7 'Ultimate Updater update for 110'
 write_state "$failed_check" 111 failed 4 check 'Check failed'
+sed -i 's/^started_at=.*/started_at=2026-12-17T09:00:00Z/; s/^finished_at=.*/finished_at=2026-12-17T09:00:02Z/' \
+  "$WORK_DIR/jobs/$failed_check.state"
 write_systemd "$failed_check" failed exit-code exited 4 'Ultimate Updater check for 111'
 write_state "$signal_job" 113 interrupted 143 update 'systemd unit terminated by signal'
 write_systemd "$signal_job" failed signal killed 15 'Ultimate Updater update for 113'
@@ -185,10 +187,23 @@ done
 "$ROOT_DIR/job-runner.sh" show "$failed_update" > "$WORK_DIR/show"
 grep -Fq "$failed_update"$'\t110\tfailed' "$WORK_DIR/show"
 grep -Fq 'exit_code=7' "$WORK_DIR/jobs/$failed_update.state"
+grep -Fxq 'unit_cleanup_verified=true' "$WORK_DIR/jobs/$failed_update.state"
+grep -Fxq 'unit_cleanup_verified=true' "$WORK_DIR/jobs/$failed_check.state"
 journalctl --unit="$failed_update.service" --no-pager --quiet -o cat > "$WORK_DIR/log"
 grep -Fq "fixture terminal output for $failed_update" "$WORK_DIR/log"
 grep -Fxq 'status_refresh=pending' \
   "$WORK_DIR/jobs/remote/$failed_update.ref"
+
+# A later cached WebUI poll must still count a previously verified cleanup
+# toward MAX_COMPLETED_JOBS even though systemd has unloaded the exact unit.
+# An unresolved remote handoff remains protected outside that retention cap.
+UU_MAX_COMPLETED_JOBS=1 "$ROOT_DIR/job-runner.sh" list > "$WORK_DIR/list.retention"
+[[ ! -e "$WORK_DIR/jobs/$failed_check.state" ]]
+[[ -f "$WORK_DIR/jobs/$failed_update.state" ]]
+grep -Fxq 'status_refresh=pending' "$WORK_DIR/jobs/remote/$failed_update.ref"
+grep -Fq "fixture terminal output for $failed_check" \
+  "$FIXTURE_LOG_DIR/$failed_check.log"
+[[ $(wc -l < "$FIXTURE_RESET_LOG") -eq 4 ]]
 
 # A reset failure leaves the exact unit and persisted result available; it is
 # not retried as a success or otherwise rewritten by this code path.
@@ -200,6 +215,11 @@ export FIXTURE_RESET_FAILURE="$WORK_DIR/reset-failure"
 [[ $(wc -l < "$FIXTURE_RESET_LOG") -eq 5 ]]
 grep -Fxq 'LoadState=loaded' "$FIXTURE_SYSTEMD_DIR/$reset_failure.properties"
 grep -Fxq 'state=failed' "$WORK_DIR/jobs/$reset_failure.state"
+grep -Fxq 'state=failed' "$WORK_DIR/jobs/$missing_unit.state"
+if grep -Fq 'unit_cleanup_verified=true' "$WORK_DIR/jobs/$missing_unit.state"; then
+  printf 'missing unit was incorrectly treated as a verified cleanup: %s\n' "$missing_unit" >&2
+  exit 1
+fi
 
 # The cleanup contract is unit-scoped: never reset all failures, and never
 # touch an unrelated failed service just because it is present in systemd.

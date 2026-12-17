@@ -6060,13 +6060,21 @@ CLEAN_LOGFILE () {
 
 # Error handling
 ERROR () {
+  local lifecycle_error_code
   UPDATE_FAILURE=true
   if [[ "${WINDOWS_UPDATE_UNRESOLVED:-false}" != true &&
     "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" == "${ID:-}" &&
     "${GUEST_LIFECYCLE_ERROR:-}" != "" ]] &&
     declare -F STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
+    case "${GUEST_LIFECYCLE_FAILURE_CODE:-}" in
+      LIFECYCLE_UNSAFE_STATE|LIFECYCLE_STATE_UNVERIFIED|\
+      LIFECYCLE_TRANSPORT_UNAVAILABLE|LIFECYCLE_TASK_GUARD_BLOCKED)
+        lifecycle_error_code="$GUEST_LIFECYCLE_FAILURE_CODE"
+        ;;
+      *) lifecycle_error_code=LIFECYCLE_STATE_UNVERIFIED ;;
+    esac
     STATUS_MODEL_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" "" "" "" "" \
-      LIFECYCLE_UNSAFE_STATE "$ERROR_MSG" || true
+      "$lifecycle_error_code" "$ERROR_MSG" || true
   elif [[ "${WINDOWS_UPDATE_UNRESOLVED:-false}" != true &&
     "${CCONTAINER:-}" == true && "${ID:-}" =~ ^[0-9]+$ ]] &&
     declare -F STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then

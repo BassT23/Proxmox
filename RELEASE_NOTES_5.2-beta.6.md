@@ -6,11 +6,11 @@ stable line remains 5.1.3 on `master`.
 ## Overview
 
 This release candidate includes the reviewed changes after the published
-`v5.2-beta.5` tag through `bf0ad17bc2ee01197ba394b8af949aff36c332d0`, plus
-documentation-only release preparation. It preserves valid partial results,
-recovers remote job references safely, clarifies VM lifecycle and connectivity
-failures, and makes package cleanup behavior more predictable. The product
-version remains 5.2; the Beta identity is 6.
+`v5.2-beta.5` tag, documentation-only release preparation, and follow-up fixes
+for job retention and lifecycle error classification. It preserves valid
+partial results, recovers remote job references safely, clarifies VM lifecycle
+and connectivity failures, and makes package cleanup behavior more
+predictable. The product version remains 5.2; the Beta identity is 6.
 
 ## Improvements
 
@@ -46,6 +46,12 @@ version remains 5.2; the Beta identity is 6.
 
 ## Bug Fixes
 
+- Preserved verified failed-job unit cleanup eligibility across repeated Web UI
+  polling and unloaded systemd units, so `MAX_COMPLETED_JOBS` can apply normal
+  retention. Pending or malformed remote status handoffs continue to protect
+  their associated job records.
+- Preserved all structured VM/LXC lifecycle failure classes through final
+  status recording, API projection, and update notifications.
 - Fixed remote task-guard context propagation and reconciliation cases found
   while addressing [issue #427](https://github.com/BassT23/Proxmox/issues/427),
   including selected-guest references and verified historical guest guards.
@@ -108,8 +114,8 @@ version remains 5.2; the Beta identity is 6.
 
 ## Testing and Validation
 
-- `bash scripts/verify.sh`: passed on the release candidate (51 Python tests
-  and 117 shell fixtures).
+- `bash scripts/verify.sh`: passed on this release candidate (51 Python tests
+  and 118 shell fixtures).
 - ShellCheck 0.11.0 with CI severity `warning`: passed.
 - Bash syntax, Python syntax (58 tracked Python files), `git diff --check`,
   and repository bytecode-artifact checks: passed.

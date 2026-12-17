@@ -69,6 +69,7 @@ shell_tests=(
   tests/test-check-warning-status.sh
   tests/test-guest-lifecycle-probe.sh
   tests/test-vm-lifecycle-transport-classification.sh
+  tests/test-lifecycle-error-classification.sh
   tests/test-vm-lifecycle-probe-quoting.sh
   tests/test-guest-startup-readiness.sh
   tests/test-check-reconcile-guest-task.sh

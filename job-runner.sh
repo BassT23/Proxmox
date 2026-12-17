@@ -1909,6 +1909,88 @@ job_unit_active() {
 # manager's ExecMain* fields to distinguish an actual interruption from an
 # unknown result. Instead, clear only a failed updater unit after its matching
 # persistent result and journal are both verifiable.
+job_unit_cleanup_evidence() {
+  local action="$1" file="$2" unit="$3" target="$4" state="$5" type="$6"
+  local started="$7" finished="$8" exit_code="$9" message="${10}"
+  python3 - "$action" "$file" "$unit" "$target" "$state" "$type" \
+    "$started" "$finished" "$exit_code" "$message" <<'PY'
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+(action, filename, unit, target, state, job_type, started, finished,
+ exit_code, message) = sys.argv[1:]
+path = Path(filename)
+required = {
+    "schema_version": "1",
+    "unit": unit,
+    "target": target,
+    "state": state,
+    "type": job_type,
+    "started_at": started,
+    "finished_at": finished,
+    "exit_code": exit_code,
+    "message": message,
+}
+marker = "unit_cleanup_verified"
+try:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("state is not a regular file")
+    original = path.read_bytes()
+    text = original.decode("utf-8")
+    values = {}
+    marker_values = []
+    for line in text.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        if key in required:
+            if key in values:
+                raise ValueError("duplicate state field")
+            values[key] = value
+        elif key == marker:
+            marker_values.append(value)
+    if values != required or len(marker_values) > 1:
+        raise ValueError("state changed during unit cleanup")
+    if marker_values:
+        if marker_values[0] != "true":
+            raise ValueError("invalid unit cleanup marker")
+        raise SystemExit(0)
+    if action == "verify":
+        raise SystemExit(1)
+    if action != "record":
+        raise ValueError("invalid evidence operation")
+    updated = original
+    if updated and not updated.endswith(b"\n"):
+        updated += b"\n"
+    updated += b"unit_cleanup_verified=true\n"
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.cleanup.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(updated)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary, stat.S_IMODE(info.st_mode))
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+except (OSError, UnicodeError, ValueError):
+    raise SystemExit(1)
+PY
+}
+
 cleanup_failed_job_unit() {
   local file="$1" unit target state type started finished exit_code message line expected_description
   local details load_state="" active_state="" sub_state="" main_pid=""
@@ -1964,11 +2046,16 @@ cleanup_failed_job_unit() {
     esac
   done <<< "$details"
 
-  # A unit already unloaded (normal success or an earlier safe cleanup) has
-  # no manager result left to prove. Keep a failed persisted record and its
-  # normal retention untouched rather than treating missing manager evidence
-  # as proof that this cleanup completed safely.
-  [[ "$load_state" == not-found ]] && return 2
+  # A unit already unloaded (or left loaded but inactive by systemd's
+  # reset-failed implementation) is eligible only when this exact job record
+  # carries evidence written after a verified cleanup. Missing evidence is
+  # not inferred from absence in systemd.
+  if [[ "$load_state" == not-found ||
+    ( "$load_state" == loaded && "$active_state" == inactive && "$main_pid" == 0 ) ]]; then
+    job_unit_cleanup_evidence verify "$file" "$unit" "$target" "$state" "$type" \
+      "$started" "$finished" "$exit_code" "$message" || return 2
+    return 0
+  fi
   [[ "$load_state" == loaded && "$active_state" == failed && "$sub_state" == failed &&
     "$main_pid" == 0 && -n "$result" && "$exec_main_status" =~ ^[0-9]{1,3}$ &&
     ( "$exec_main_code" == exited || "$exec_main_code" == killed || "$exec_main_code" == dumped ) ]] || return 1
@@ -2066,7 +2153,9 @@ PY
     esac
   done <<< "$verify_output"
   [[ "$main_pid" == 0 && ( "$load_state" == not-found ||
-    ( "$load_state" == loaded && "$active_state" == inactive ) ) ]]
+    ( "$load_state" == loaded && "$active_state" == inactive ) ) ]] || return 1
+  job_unit_cleanup_evidence record "$file" "$unit" "$target" "$state" "$type" \
+    "$started" "$finished" "$exit_code" "$message"
 }
 
 cleanup_local_failed_job_units() {
@@ -2260,6 +2349,51 @@ validate_status_target() {
 
 # Keep only terminal job history.  This function is deliberately best-effort:
 # retention must never change the result of the job that just completed.
+job_remote_handoff_pending() {
+  local unit="$1" reference lock result=0
+  reference=$(remote_ref_file "$unit")
+  [[ -e "$reference" || -L "$reference" ]] || return 1
+  lock="${reference}.refresh.lock"
+  [[ ! -e "$lock" && ! -L "$lock" ]] || return 0
+  if python3 - "$reference" "$unit" <<'PY'
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected_unit = sys.argv[2]
+try:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("reference is not a regular file")
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in {"unit", "status_refresh"}:
+            if key in values:
+                raise ValueError("duplicate reference field")
+            values[key] = value
+    if values.get("unit") != expected_unit:
+        raise ValueError("reference identity is invalid")
+    # Only an unambiguous terminal handoff is eligible for ordinary job
+    # retention. Unknown/malformed status remains protected for reconciliation.
+    if values.get("status_refresh") not in {"done", "retired"}:
+        raise ValueError("handoff is not terminal")
+except (OSError, UnicodeError, ValueError):
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+  then
+    result=0
+  else
+    result=$?
+  fi
+  # Python exit 1 is the one affirmative response that this reference is
+  # terminal. Interpreter/runtime errors must not make an unknown handoff
+  # eligible for deletion.
+  [[ "$result" -ne 1 ]]
+}
+
 cleanup_completed_jobs() {
   local retention="${MAX_COMPLETED_JOBS:-50}" file unit state started epoch index_file total remove_count
   [[ "$retention" =~ ^[0-9]+$ ]] || retention=50
@@ -2279,6 +2413,10 @@ cleanup_completed_jobs() {
     # retain its state file for later reconciliation and diagnostics.
     cleanup_failed_job_unit "$file" || continue
     cleanup_interactive_runtime "$unit" || true
+    # Preserve the job and its reference until a remote status handoff is
+    # conclusively terminal. MAX_COMPLETED_JOBS applies only to reclaimable
+    # history; pending or malformed handoffs remain available for recovery.
+    job_remote_handoff_pending "$unit" && continue
     started=$(state_value "$file" started_at)
     epoch=$(date -u -d "$started" +%s 2>/dev/null || true)
     [[ "$epoch" =~ ^[0-9]+$ ]] || epoch=$(stat -c '%Y' "$file" 2>/dev/null || printf '0')
@@ -2291,7 +2429,10 @@ cleanup_completed_jobs() {
       while IFS=$'\t' read -r _ file; do
         [[ -n "$file" && -f "$file" ]] || continue
         unit=${file##*/}; unit=${unit%.state}
-        rm -f -- "$file" "$(remote_ref_file "$unit")" 2>/dev/null || true
+        # Remote references have their own age-based retention and may still
+        # contain independently useful handoff metadata. Do not delete one as
+        # a side effect of pruning the local job record.
+        rm -f -- "$file" 2>/dev/null || true
       done
   fi
   rm -f -- "$index_file" 2>/dev/null || true
