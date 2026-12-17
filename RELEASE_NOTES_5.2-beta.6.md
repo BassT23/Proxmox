@@ -6,12 +6,15 @@ stable line remains 5.1.3 on `master`.
 
 ## Overview
 
-This draft summarizes the 14 commits on `develop` after the published
-`v5.2-beta.5` tag, through `bf0ad17bc2ee01197ba394b8af949aff36c332d0`.
-The changes focus on preserving valid partial results, recovering remote job
-references safely, clarifying VM lifecycle and connectivity failures, and
-making package cleanup behavior more predictable. They do not change the 5.2
-product version or Beta number.
+This draft summarizes the 14 commits on `develop` at the start of this review,
+after the published `v5.2-beta.5` tag and through
+`bf0ad17bc2ee01197ba394b8af949aff36c332d0`. The later release-preparation
+commit contains documentation only and adds no product-code changes; it is not
+included in this 14-commit content summary. The reviewed changes focus on
+preserving valid partial results, recovering remote job references safely,
+clarifying VM lifecycle and connectivity failures, and making package cleanup
+behavior more predictable. They do not change the 5.2 product version or Beta
+number.
 
 ## Improvements
 
