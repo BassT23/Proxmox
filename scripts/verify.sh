@@ -97,6 +97,7 @@ shell_tests=(
   tests/test-job-runner-log-filter.sh
   tests/test-windows-update-policy.sh
   tests/test-job-list-cache.sh
+  tests/test-job-unit-cleanup.sh
   tests/test-global-remote-vm-ssh-staging.sh
   tests/test-apt-check-refresh.sh
   tests/test-apt-lock-timeouts.sh

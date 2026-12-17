@@ -397,6 +397,34 @@ with tempfile.TemporaryDirectory() as temporary:
         assert status == 200 and payload["log"] == "safe fixture log\n"
         assert len(payload["log"]) <= 64 * 1024
 
+        # A failed unit may have been reset after its terminal state and
+        # journal were persisted. The WebUI and API must render those durable
+        # records without querying systemctl for the former unit.
+        failed_unit = "ultimate-updater-update-110-failed-fixture"
+        fixture.httpd.jobs_output = (
+            f"{failed_unit}\t110\tfailed\t{fixture.fixture_stamp}\t"
+            f"{fixture.fixture_end_stamp}\t7\tupdate\t\tfalse\tfalse\n"
+        )
+        fixture.httpd.job_log = "failed update diagnostic\n"
+        status, jobs_payload = fixture.request("/api/v1/jobs", fixture.read_token)
+        assert status == 200 and jobs_payload["jobs"][0]["state"] == "failed"
+        status, job_payload = fixture.request(f"/api/v1/jobs/{failed_unit}", fixture.read_token)
+        assert status == 200
+        assert job_payload["job"]["state"] == "failed"
+        assert job_payload["job"]["exit_code"] == 7
+        assert job_payload["job"]["started_at"] == fixture.fixture_stamp
+        assert job_payload["job"]["finished_at"] == fixture.fixture_end_stamp
+        status, log_payload = fixture.request(f"/api/v1/jobs/{failed_unit}/log", fixture.logs_token)
+        assert status == 200 and log_payload["log"] == "failed update diagnostic\n"
+        status, browser_jobs = fixture.request(
+            "/api/jobs", extra_headers={"Cookie": "UU_SESSION=fixture-session"},
+        )
+        assert status == 200 and browser_jobs["jobs"][0]["state"] == "failed"
+        status, browser_log = fixture.request(
+            f"/api/jobs/{failed_unit}/log", extra_headers={"Cookie": "UU_SESSION=fixture-session"},
+        )
+        assert status == 200 and browser_log["log"] == "failed update diagnostic\n"
+
         calls_before_version = len(fixture.httpd.command_calls)
         status, payload = fixture.request("/api/v1/updater-version", fixture.read_token)
         assert status == 200 and payload["installed"] == "5.2"

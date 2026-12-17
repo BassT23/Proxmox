@@ -4,6 +4,12 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Failed transient systemd job units are now cleared individually only after
+  their exact updater unit is confirmed terminal, the persisted job result
+  matches systemd's exit or signal status, and journal output is available.
+  Job state, exit details, logs, remote references, and retention remain
+  independent of unit existence; incomplete or conflicting evidence keeps the
+  unit untouched for later reconciliation. No global `reset-failed` is used.
 - Check and update VM lifecycle probes now share one transport selector and
   the same guest-exec readiness contract. QGA ping alone is insufficient;
   an alternate configured SSH/QGA path is considered only after a confirmed

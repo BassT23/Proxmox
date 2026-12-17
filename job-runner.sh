@@ -1903,6 +1903,185 @@ job_unit_active() {
   systemctl is-active --quiet "$1" 2>/dev/null
 }
 
+# Failed transient units are retained by systemd by default. Do not use
+# CollectMode=inactive-or-failed for updater jobs: if a worker is killed
+# before it persists a terminal state, refresh_running_jobs() needs the
+# manager's ExecMain* fields to distinguish an actual interruption from an
+# unknown result. Instead, clear only a failed updater unit after its matching
+# persistent result and journal are both verifiable.
+cleanup_failed_job_unit() {
+  local file="$1" unit target state type started finished exit_code message line expected_description
+  local details load_state="" active_state="" sub_state="" main_pid=""
+  local result="" exec_main_code="" exec_main_status="" description="" pending_jobs
+  local verify_output verify_rc=0 journal_tail
+
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  unit=$(state_value "$file" unit 2>/dev/null || true)
+  valid_unit "$unit" && [[ "$file" == "$(state_file "$unit")" ]] || return 1
+  target=$(state_value "$file" target 2>/dev/null || true)
+  valid_target "$target" || return 1
+  state=$(state_value "$file" state 2>/dev/null || true)
+  case "$state" in failed|interrupted|cancelled) ;; *) return 0 ;; esac
+  type=$(state_value "$file" type 2>/dev/null || true)
+  case "$type" in update|check|selfupdate|reboot) ;; *) return 1 ;; esac
+  case "$type:$unit" in
+    update:*)
+      [[ "$unit" == "${JOB_PREFIX}$(safe_unit_target "$target")-"* ]] || return 1
+      expected_description="Ultimate Updater update for $target"
+      [[ "$target" == all-systems ]] && expected_description='Ultimate Updater update for all systems'
+      ;;
+    selfupdate:*)
+      [[ "$target" == selfupdate && "$unit" == "${JOB_PREFIX}selfupdate-"* ]] || return 1
+      expected_description='Ultimate Updater self-update ('
+      ;;
+    check:*)
+      [[ "$unit" == "${CHECK_PREFIX}$(safe_unit_target "$target")-"* ]] || return 1
+      expected_description="Ultimate Updater check for $target"
+      ;;
+    reboot:*)
+      [[ "$unit" == "${REBOOT_PREFIX}$(safe_unit_target "$target")-"* ]] || return 1
+      expected_description="Ultimate Updater reboot for $target"
+      ;;
+  esac
+  started=$(state_value "$file" started_at 2>/dev/null || true)
+  finished=$(state_value "$file" finished_at 2>/dev/null || true)
+  exit_code=$(state_value "$file" exit_code 2>/dev/null || true)
+  message=$(state_value "$file" message 2>/dev/null || true)
+  [[ -n "$started" && -n "$finished" && "$exit_code" =~ ^[0-9]{1,3}$ ]] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  details=$(systemctl show "$unit.service" -p LoadState -p ActiveState -p SubState -p MainPID \
+    -p Result -p ExecMainCode -p ExecMainStatus -p Description 2>/dev/null) || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      LoadState=*) load_state=${line#LoadState=} ;;
+      ActiveState=*) active_state=${line#ActiveState=} ;;
+      SubState=*) sub_state=${line#SubState=} ;;
+      MainPID=*) main_pid=${line#MainPID=} ;;
+      Result=*) result=${line#Result=} ;;
+      ExecMainCode=*) exec_main_code=${line#ExecMainCode=} ;;
+      ExecMainStatus=*) exec_main_status=${line#ExecMainStatus=} ;;
+      Description=*) description=${line#Description=} ;;
+    esac
+  done <<< "$details"
+
+  # A unit already unloaded (normal success or an earlier safe cleanup) has
+  # no manager result left to prove. Keep a failed persisted record and its
+  # normal retention untouched rather than treating missing manager evidence
+  # as proof that this cleanup completed safely.
+  [[ "$load_state" == not-found ]] && return 2
+  [[ "$load_state" == loaded && "$active_state" == failed && "$sub_state" == failed &&
+    "$main_pid" == 0 && -n "$result" && "$exec_main_status" =~ ^[0-9]{1,3}$ &&
+    ( "$exec_main_code" == exited || "$exec_main_code" == killed || "$exec_main_code" == dumped ) ]] || return 1
+  if [[ "$type" == selfupdate ]]; then
+    [[ "$description" == "$expected_description"* ]] || return 1
+  else
+    [[ "$description" == "$expected_description" ]] || return 1
+  fi
+  pending_jobs=$(systemctl list-jobs --no-legend --no-pager "$unit.service" 2>/dev/null) || return 1
+  [[ -z "$pending_jobs" ]] || return 1
+
+  # Match the persisted app result to the manager's actual terminal result.
+  # A disagreement or an unrecognized systemd Result is not safe to clean.
+  python3 - "$file" "$unit" "$target" "$state" "$type" "$started" "$finished" \
+    "$exit_code" "$message" "$result" "$exec_main_code" "$exec_main_status" <<'PY' || return 1
+import sys
+from datetime import datetime
+from pathlib import Path
+
+(path, expected_unit, expected_target, expected_state, expected_type,
+ started, finished, exit_code, message, result, exec_code, exec_status) = sys.argv[1:]
+required = {
+    "schema_version": "1",
+    "unit": expected_unit,
+    "target": expected_target,
+    "state": expected_state,
+    "type": expected_type,
+    "started_at": started,
+    "finished_at": finished,
+    "exit_code": exit_code,
+    "message": message,
+}
+try:
+    values = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in required:
+            if key in values:
+                raise ValueError("duplicate state field")
+            values[key] = value
+    if values != required:
+        raise ValueError("state changed during cleanup validation")
+    for value in (started, finished):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError("timestamp lacks timezone")
+    app_exit = int(exit_code)
+    status = int(exec_status)
+    if app_exit > 255 or status > 255:
+        raise ValueError("exit status outside supported range")
+except (OSError, UnicodeError, ValueError, TypeError):
+    raise SystemExit(1)
+
+if expected_state == "failed":
+    valid = (result == "exit-code" and exec_code == "exited" and
+             app_exit == status and app_exit != 0)
+elif expected_state == "interrupted":
+    if result == "signal":
+        valid = (exec_code in {"killed", "dumped"} and 1 <= status <= 127 and
+                 app_exit == 128 + status)
+    elif result == "exit-code":
+        valid = exec_code == "exited" and status != 0 and app_exit == status
+    else:
+        # refresh_running_jobs records an unclassified terminal systemd error
+        # as exit 1. Keep this list narrow and do not infer success from it.
+        valid = (result in {"timeout", "watchdog", "oom-kill", "resources", "protocol"} and
+                 app_exit == 1 and
+                 ((exec_code in {"killed", "dumped"} and 1 <= status <= 127) or
+                  (exec_code == "exited" and status != 0)))
+elif expected_state == "cancelled":
+    valid = (message == "Job cancelled by user." and app_exit == 130 and
+             ((result == "signal" and exec_code in {"killed", "dumped"} and 1 <= status <= 127) or
+              (result == "exit-code" and exec_code == "exited" and status != 0)))
+else:
+    valid = False
+raise SystemExit(0 if valid else 1)
+PY
+
+  # Unit results live in the manager, but the job log lives in journald and
+  # remains addressable by _SYSTEMD_UNIT after the transient unit is unloaded.
+  command -v journalctl >/dev/null 2>&1 || return 1
+  journal_tail=$(journalctl --unit="$unit.service" --no-pager --quiet -n 1 -o cat 2>/dev/null) || return 1
+  [[ -n "$journal_tail" ]] || return 1
+  if ! systemctl reset-failed "$unit.service" >/dev/null 2>&1; then
+    return 1
+  fi
+  verify_output=$(systemctl show "$unit.service" -p LoadState -p ActiveState -p MainPID 2>/dev/null) || verify_rc=$?
+  (( verify_rc == 0 )) || return 1
+  load_state=""; active_state=""; main_pid=""
+  while IFS= read -r line; do
+    case "$line" in
+      LoadState=*) load_state=${line#LoadState=} ;;
+      ActiveState=*) active_state=${line#ActiveState=} ;;
+      MainPID=*) main_pid=${line#MainPID=} ;;
+    esac
+  done <<< "$verify_output"
+  [[ "$main_pid" == 0 && ( "$load_state" == not-found ||
+    ( "$load_state" == loaded && "$active_state" == inactive ) ) ]]
+}
+
+cleanup_local_failed_job_units() {
+  local file unit state
+  [[ -d "$JOB_STATE_DIR" ]] || return 0
+  shopt -s nullglob
+  for file in "$JOB_STATE_DIR"/*.state; do
+    state=$(state_value "$file" state 2>/dev/null || true)
+    case "$state" in failed|interrupted|cancelled) ;; *) continue ;; esac
+    cleanup_failed_job_unit "$file" || continue
+    unit=$(state_value "$file" unit 2>/dev/null || true)
+    [[ -z "$unit" ]] || cleanup_interactive_runtime "$unit" || true
+  done
+}
+
 send_update_notification() {
   local status_file="${1:-$STATUS_MODEL_FILE}"
   local run_started_at="${2:-}"
@@ -2089,13 +2268,17 @@ cleanup_completed_jobs() {
   for file in "$JOB_STATE_DIR"/*.state; do
     state=$(state_value "$file" state)
     case "$state" in
-      completed|completed_with_warnings|failed|interrupted|cancelled)
-        cleanup_interactive_runtime "$(state_value "$file" unit)" || true
-        ;;
+      completed|completed_with_warnings|failed|interrupted|cancelled) ;;
       *) continue ;;
     esac
     unit=$(state_value "$file" unit)
     job_unit_active "$unit" && continue
+    # A failed systemd unit is eligible for retention only after the terminal
+    # application state, matching exit result, and journal query have been
+    # verified and that exact unit has been reset. If proof is unavailable,
+    # retain its state file for later reconciliation and diagnostics.
+    cleanup_failed_job_unit "$file" || continue
+    cleanup_interactive_runtime "$unit" || true
     started=$(state_value "$file" started_at)
     epoch=$(date -u -d "$started" +%s 2>/dev/null || true)
     [[ "$epoch" =~ ^[0-9]+$ ]] || epoch=$(stat -c '%Y' "$file" 2>/dev/null || printf '0')
@@ -4007,6 +4190,11 @@ list_jobs_cached() {
   # Refresh only local systemd-backed jobs. Unlike list_jobs(), this path must
   # not reconcile remote references or perform SSH calls from WebUI polling.
   refresh_running_jobs
+  # Failed transient units do not get collected automatically. Reconcile only
+  # exact, fully persisted local updater results here; this is deliberately
+  # separate from cleanup_completed_jobs(), which also performs remote-ref
+  # retention and therefore must not run on the cached WebUI path.
+  cleanup_local_failed_job_units
   shopt -s nullglob
   for file in "$JOB_STATE_DIR"/*.state; do
     if ! grep -Fqx 'interactive=true' "$file" 2>/dev/null; then
