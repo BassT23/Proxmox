@@ -579,6 +579,214 @@ mark_remote_status_refresh() {
   mv -f -- "$temp" "$file"
 }
 
+mark_remote_status_refresh_retired() {
+  local unit="$1" reason="$2" file temp retired_at
+  case "$reason" in
+    workspace_missing|superseded_operation) ;;
+    *) return 2 ;;
+  esac
+  file=$(remote_ref_file "$unit")
+  [[ -f "$file" ]] || return 1
+  temp="$file.tmp.$$"
+  retired_at=$(now)
+  awk -F= -v reason="$reason" -v retired_at="$retired_at" \
+    '$1 !~ /^(status_refresh|status_refresh_reason|status_refresh_at)$/ { print }
+     END {
+       print "status_refresh=retired"
+       print "status_refresh_reason=" reason
+       print "status_refresh_at=" retired_at
+     }' "$file" > "$temp" || return 1
+  chmod 0644 "$temp" || return 1
+  mv -f -- "$temp" "$file"
+}
+
+# Probe only after the reference's canonical owner identity has been validated.
+# Return 0 for an existing directory, 1 only for a positively absent path, and
+# 2 for transport, permission, interpreter, or malformed-response failures.
+remote_workspace_probe() {
+  local owner_node="$1" owner_host="$2" port="$3" workspace="$4"
+  local remote_command output
+  [[ "$workspace" =~ ^/tmp/ultimate-updater-update-node-[0-9]+-[0-9]+-[0-9]+$ ]] || return 2
+  remote_command="python3 -c 'import os,stat,sys
+try:
+ st=os.lstat(sys.argv[1])
+except FileNotFoundError:
+ print(\"missing\")
+except OSError:
+ print(\"unknown\")
+else:
+ print(\"present\" if stat.S_ISDIR(st.st_mode) else \"invalid\")' $workspace"
+  output=$(remote_node_ssh "$owner_node" "$owner_host" "$port" "$remote_command" 2>/dev/null) || return 2
+  case "$output" in
+    present) return 0 ;;
+    missing) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+# A pending reference is obsolete only when the controller has a well-formed
+# operation identity for the same canonical target and that operation's
+# generated timestamp is strictly newer than the reference's. Unknown or legacy
+# IDs are not ordered by guesswork and remain fail-closed.
+remote_ref_superseded_by_newer_operation() {
+  local ref_file="$1" target="$2" owner_node="$3" operation_id result
+  local status_scope selected_targets
+  operation_id=$(state_value "$ref_file" operation_id 2>/dev/null || printf '')
+  [[ "$operation_id" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ]] || return 1
+  status_scope=$(state_value "$ref_file" status_scope 2>/dev/null || true)
+  selected_targets=$(state_value "$ref_file" selected_targets 2>/dev/null || true)
+  result=$(python3 - "$STATUS_MODEL_FILE" "$target" "$owner_node" "$operation_id" \
+    "$status_scope" "$selected_targets" <<'PY'
+import json
+import re
+import sys
+
+status_path, target, owner_node, ref_operation, scope, raw_selected = sys.argv[1:]
+if scope == "selected-guests":
+    if not target.startswith("node-") or target[5:] != owner_node:
+        raise SystemExit(1)
+    selected = raw_selected.split(",")
+    if (not selected or len(set(selected)) != len(selected) or
+            any(not re.fullmatch(r"[0-9]+", item) for item in selected)):
+        raise SystemExit(1)
+    target_ids = [(item, {"lxc", "vm"}) for item in selected]
+elif target.startswith("node-"):
+    node = target[5:]
+    target_id, expected_type = f"host:{node}", "host"
+    if node != owner_node:
+        raise SystemExit(1)
+    target_ids = [(target_id, {expected_type})]
+else:
+    target_ids = [(target, {"lxc", "vm"})]
+try:
+    with open(status_path, encoding="utf-8") as source:
+        targets = json.load(source).get("targets")
+except (OSError, UnicodeError, ValueError, TypeError, AttributeError):
+    raise SystemExit(1)
+if not isinstance(targets, list):
+    raise SystemExit(1)
+pattern = re.compile(r"uu-op-([0-9]{8}T[0-9]{15})-[A-Za-z0-9_.:-]+")
+old_match = pattern.fullmatch(ref_operation)
+if not old_match:
+    raise SystemExit(1)
+for target_id, allowed_types in target_ids:
+    matches = [item for item in targets
+               if isinstance(item, dict) and str(item.get("id")) == target_id]
+    if len(matches) != 1:
+        raise SystemExit(1)
+    record = matches[0]
+    if (record.get("type") not in allowed_types or record.get("node") != owner_node or
+            type(record.get("package_mutation_generation")) is not int or
+            record["package_mutation_generation"] < 0 or
+            type(record.get("package_mutation_in_progress")) is not bool or
+            type(record.get("package_data_invalidated")) is not bool):
+        raise SystemExit(1)
+    current_operation = record.get("package_mutation_operation_id")
+    new_match = pattern.fullmatch(current_operation) if isinstance(current_operation, str) else None
+    # A selected-guests reference is superseded only when every selected guest
+    # independently proves a strictly newer operation. A host operation, a
+    # missing guest record, an old/matching operation, or incomplete provenance
+    # cannot retire any still-relevant guest handback.
+    if (not new_match or current_operation == ref_operation or
+            new_match.group(1) <= old_match.group(1)):
+        raise SystemExit(1)
+print("superseded_operation")
+PY
+) || return 1
+  [[ "$result" == superseded_operation ]]
+}
+
+remote_selected_targets_match_owner() {
+  local owner_node="$1" selected_targets="$2" resources inventory_file rc=0
+  declare -F cluster_target_resources_json >/dev/null 2>&1 || return 1
+  resources=$(cluster_target_resources_json) || return 1
+  inventory_file=$(mktemp) || return 1
+  if ! printf '%s\n' "$resources" > "$inventory_file"; then
+    rm -f -- "$inventory_file"
+    return 1
+  fi
+  python3 - "$inventory_file" "$STATUS_MODEL_FILE" "$owner_node" "$selected_targets" <<'PY' || rc=$?
+import json
+import re
+import sys
+
+inventory_path, status_path, owner_node, raw_selected = sys.argv[1:]
+selected = raw_selected.split(",")
+if (not selected or len(set(selected)) != len(selected) or
+        any(not re.fullmatch(r"[0-9]+", item) for item in selected)):
+    raise SystemExit(1)
+try:
+    with open(inventory_path, encoding="utf-8") as source:
+        inventory = json.load(source)
+    with open(status_path, encoding="utf-8") as source:
+        status = json.load(source)
+except (OSError, UnicodeError, ValueError, TypeError):
+    raise SystemExit(1)
+if not isinstance(inventory, list) or not isinstance(status, dict):
+    raise SystemExit(1)
+status_targets = status.get("targets")
+if not isinstance(status_targets, list):
+    raise SystemExit(1)
+
+wanted = set(selected)
+owners = {item: [] for item in selected}
+records = {item: [] for item in selected}
+for item in inventory:
+    if not isinstance(item, dict) or item.get("type") not in {"lxc", "qemu"}:
+        continue
+    raw_id = item.get("vmid", item.get("id"))
+    if isinstance(raw_id, str) and "/" in raw_id:
+        raw_id = raw_id.rsplit("/", 1)[-1]
+    guest_id = str(raw_id or "")
+    if guest_id in wanted:
+        owners[guest_id].append((item.get("node"), item.get("type")))
+for item in status_targets:
+    if isinstance(item, dict) and str(item.get("id")) in wanted:
+        records[str(item.get("id"))].append(item)
+for guest_id in selected:
+    claims = owners[guest_id]
+    status_claims = records[guest_id]
+    if (len(claims) != 1 or claims[0][0] != owner_node or
+            len(status_claims) != 1 or status_claims[0].get("node") != owner_node or
+            status_claims[0].get("type") not in {"lxc", "vm"} or
+            ("lxc" if claims[0][1] == "lxc" else "vm") != status_claims[0].get("type")):
+        raise SystemExit(1)
+PY
+  rm -f -- "$inventory_file"
+  return "$rc"
+}
+
+remote_missing_workspace_fresh_check() {
+  local target="$1" owner_node="$2" status_scope="$3" selected_targets="$4"
+  local guest_id rc result=0
+  [[ -x "$CHECK_CLI" ]] || return 127
+  if [[ "$status_scope" == selected-guests ]]; then
+    # Validate the entire selection before launching any checks. This ensures
+    # a missing, moved, or ambiguous guest cannot cause a partial or broadened
+    # recovery run. Each accepted check names only a selected ID.
+    remote_selected_targets_match_owner "$owner_node" "$selected_targets" || return 46
+    local -a guest_ids=()
+    IFS=',' read -r -a guest_ids <<< "$selected_targets"
+    for guest_id in "${guest_ids[@]}"; do
+      if UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
+        "$CHECK_CLI" check "$guest_id" </dev/null; then
+        rc=0
+      else
+        rc=$?
+      fi
+      (( rc == 0 )) || result="$rc"
+    done
+    return "$result"
+  fi
+  if [[ "$target" == node-* ]]; then
+    UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
+      "$CHECK_CLI" check-node "$owner_node" </dev/null
+  else
+    UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
+      "$CHECK_CLI" check "$target" </dev/null
+  fi
+}
+
 remote_target_package_refresh_needed() {
   local target="$1" target_id target_node="" target_type=""
   if [[ "$target" == node-* ]]; then
@@ -992,7 +1200,7 @@ remote_status_log() {
 
 refresh_remote_target_status() {
   local unit="$1" owner_node="$2" target="$3" remote_state="${4:-}" remote_started="${5:-}"
-  local refresh_state refresh_rc=0 lock refresh_failure_reason=""
+  local refresh_state refresh_rc=0 lock refresh_failure_reason="" workspace_probe_rc=0 fresh_check_rc=127
   local ref_file workspace local_status_file remote_status_file filtered_status_file prune_lock owner_host port
   local expected_status_target="$target" expected_node="" operation_id="" status_summary=""
   local status_scope=host selected_targets="" selected_guest_handoff=false
@@ -1003,21 +1211,12 @@ refresh_remote_target_status() {
     completed|completed_with_warnings|skipped|failed|interrupted) : ;;
     *) return 0 ;;
   esac
-  # A failed refresh is retryable.  It may only mean that the remote host or
-  # its workspace was temporarily unavailable; it must not become a stale
-  # terminal state that hides a later completed remote job.
-  if [[ "$refresh_state" == "done" ]]; then
-    if remote_ref_package_refresh_needed "$unit" "$target"; then
-      : # stale package markers: retry the handback
-    else
-      refresh_rc=$?
-      if [[ "$refresh_rc" -eq 1 ]]; then
-        return 0 # explicit, valid inactive state
-      fi
-      # An unknown/malformed controller record must remain fail-closed and
-      # retryable rather than being treated as an already-finished handback.
-    fi
-  fi
+  # A completed or deliberately retired reference is immutable. In
+  # particular, a later mutation of the same target must not reopen an old
+  # workspace and let its artifact participate in the new operation.
+  case "$refresh_state" in
+    done|retired) return 0 ;;
+  esac
   # Coordinate with cleanup_remote_refs: either reconciliation or pruning owns
   # this lock while it decides what to do with the reference and workspace.
   prune_lock="$ref_file.prune.lock"
@@ -1043,13 +1242,66 @@ refresh_remote_target_status() {
   status_scope="$REMOTE_CONTEXT_STATUS_SCOPE"
   selected_targets="$REMOTE_CONTEXT_SELECTED_TARGETS"
   [[ "$status_scope" == selected-guests ]] && selected_guest_handoff=true
+  if remote_ref_superseded_by_newer_operation "$ref_file" "$target" "$owner_node"; then
+    if mark_remote_status_refresh_retired "$unit" superseded_operation; then
+      remote_status_log "REMOTE_STATUS_REF_RETIRED target=$target unit=$unit reason=superseded_operation"
+      rmdir "$lock" 2>/dev/null || true
+      rmdir "$prune_lock" 2>/dev/null || true
+      return 0
+    fi
+    refresh_rc=1
+    refresh_failure_reason=retirement_record_failed
+  fi
   if [[ "$target" == node-* && "$status_scope" == host && -z "$operation_id" ]]; then
     # Older refs predate operation_id persistence. Recover it only from the
     # controller's exact active canonical host reservation; never infer it
     # from a worker-local label or an unrelated target record.
     operation_id=$(controller_host_reservation_operation "$target") || operation_id=""
   fi
-  if [[ ( "$target" =~ ^[0-9]+$ || "$target" == node-* ) && -n "$workspace" && -x "$CHECK_CLI" ]]; then
+  if [[ "$refresh_rc" -eq 0 && -n "$workspace" ]]; then
+    if remote_workspace_probe "$owner_node" "$owner_host" "$port" "$workspace"; then
+      workspace_probe_rc=0
+    else
+      workspace_probe_rc=$?
+    fi
+    case "$workspace_probe_rc" in
+      1)
+        # This is not a successful status handback and does not complete or
+        # release any package mutation. The exact owner answered the probe,
+        # the worker is already terminal, and the workspace path is positively
+        # absent, so its status artifact can never be recovered. Retire only
+        # this reference, then make one ordinary target check attempt through
+        # the existing provenance/quiescence gates.
+        if mark_remote_status_refresh_retired "$unit" workspace_missing; then
+          if remote_missing_workspace_fresh_check "$target" "$owner_node" \
+            "$status_scope" "$selected_targets"; then
+            fresh_check_rc=0
+          else
+            fresh_check_rc=$?
+          fi
+          if [[ "$status_scope" == selected-guests ]]; then
+            remote_status_log "REMOTE_STATUS_REF_RETIRED target=$target unit=$unit reason=workspace_missing scope=$status_scope selected_targets=$selected_targets fresh_check_rc=$fresh_check_rc"
+          else
+            remote_status_log "REMOTE_STATUS_REF_RETIRED target=$target unit=$unit reason=workspace_missing fresh_check_rc=$fresh_check_rc"
+          fi
+          rmdir "$lock" 2>/dev/null || true
+          rmdir "$prune_lock" 2>/dev/null || true
+          return 0
+        fi
+        refresh_rc=1
+        refresh_failure_reason=workspace_retirement_record_failed
+        ;;
+      2)
+        # SSH failures, permission errors, missing probe tooling, and malformed
+        # responses are not proof of absence. Leave the reference retryable.
+        refresh_rc=1
+        refresh_failure_reason=workspace_probe_unverified
+        ;;
+      0) : ;;
+    esac
+  fi
+  if [[ "$refresh_rc" -eq 0 && ( "$target" =~ ^[0-9]+$ || "$target" == node-* ) &&
+        -n "$workspace" && -x "$CHECK_CLI" ]]; then
     local_status_file=$(mktemp)
     remote_status_file="$workspace/status.json"
     expected_status_target="$target"
@@ -1181,6 +1433,8 @@ PY
     fi
     rm -f -- "$local_status_file"
     [[ -z "$filtered_status_file" ]] || rm -f -- "$filtered_status_file"
+  elif [[ "$refresh_rc" -ne 0 ]]; then
+    : # Keep an unverified workspace probe fail-closed and retryable.
   elif [[ -x "$CHECK_CLI" ]]; then
     if [[ "$target" == node-* ]]; then
       UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true "$CHECK_CLI" check-node "$owner_node" </dev/null || refresh_rc=$?
@@ -1649,6 +1903,274 @@ job_unit_active() {
   systemctl is-active --quiet "$1" 2>/dev/null
 }
 
+# Failed transient units are retained by systemd by default. Do not use
+# CollectMode=inactive-or-failed for updater jobs: if a worker is killed
+# before it persists a terminal state, refresh_running_jobs() needs the
+# manager's ExecMain* fields to distinguish an actual interruption from an
+# unknown result. Instead, clear only a failed updater unit after its matching
+# persistent result and journal are both verifiable.
+job_unit_cleanup_evidence() {
+  local action="$1" file="$2" unit="$3" target="$4" state="$5" type="$6"
+  local started="$7" finished="$8" exit_code="$9" message="${10}"
+  python3 - "$action" "$file" "$unit" "$target" "$state" "$type" \
+    "$started" "$finished" "$exit_code" "$message" <<'PY'
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+(action, filename, unit, target, state, job_type, started, finished,
+ exit_code, message) = sys.argv[1:]
+path = Path(filename)
+required = {
+    "schema_version": "1",
+    "unit": unit,
+    "target": target,
+    "state": state,
+    "type": job_type,
+    "started_at": started,
+    "finished_at": finished,
+    "exit_code": exit_code,
+    "message": message,
+}
+marker = "unit_cleanup_verified"
+try:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("state is not a regular file")
+    original = path.read_bytes()
+    text = original.decode("utf-8")
+    values = {}
+    marker_values = []
+    for line in text.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        if key in required:
+            if key in values:
+                raise ValueError("duplicate state field")
+            values[key] = value
+        elif key == marker:
+            marker_values.append(value)
+    if values != required or len(marker_values) > 1:
+        raise ValueError("state changed during unit cleanup")
+    if marker_values:
+        if marker_values[0] != "true":
+            raise ValueError("invalid unit cleanup marker")
+        raise SystemExit(0)
+    if action == "verify":
+        raise SystemExit(1)
+    if action != "record":
+        raise ValueError("invalid evidence operation")
+    updated = original
+    if updated and not updated.endswith(b"\n"):
+        updated += b"\n"
+    updated += b"unit_cleanup_verified=true\n"
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.cleanup.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(updated)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary, stat.S_IMODE(info.st_mode))
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+except (OSError, UnicodeError, ValueError):
+    raise SystemExit(1)
+PY
+}
+
+cleanup_failed_job_unit() {
+  local file="$1" unit target state type started finished exit_code message line expected_description
+  local details load_state="" active_state="" sub_state="" main_pid=""
+  local result="" exec_main_code="" exec_main_status="" description="" pending_jobs
+  local verify_output verify_rc=0 journal_tail
+
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  unit=$(state_value "$file" unit 2>/dev/null || true)
+  valid_unit "$unit" && [[ "$file" == "$(state_file "$unit")" ]] || return 1
+  target=$(state_value "$file" target 2>/dev/null || true)
+  valid_target "$target" || return 1
+  state=$(state_value "$file" state 2>/dev/null || true)
+  case "$state" in failed|interrupted|cancelled) ;; *) return 0 ;; esac
+  type=$(state_value "$file" type 2>/dev/null || true)
+  case "$type" in update|check|selfupdate|reboot) ;; *) return 1 ;; esac
+  case "$type:$unit" in
+    update:*)
+      [[ "$unit" == "${JOB_PREFIX}$(safe_unit_target "$target")-"* ]] || return 1
+      expected_description="Ultimate Updater update for $target"
+      [[ "$target" == all-systems ]] && expected_description='Ultimate Updater update for all systems'
+      ;;
+    selfupdate:*)
+      [[ "$target" == selfupdate && "$unit" == "${JOB_PREFIX}selfupdate-"* ]] || return 1
+      expected_description='Ultimate Updater self-update ('
+      ;;
+    check:*)
+      [[ "$unit" == "${CHECK_PREFIX}$(safe_unit_target "$target")-"* ]] || return 1
+      expected_description="Ultimate Updater check for $target"
+      ;;
+    reboot:*)
+      [[ "$unit" == "${REBOOT_PREFIX}$(safe_unit_target "$target")-"* ]] || return 1
+      expected_description="Ultimate Updater reboot for $target"
+      ;;
+  esac
+  started=$(state_value "$file" started_at 2>/dev/null || true)
+  finished=$(state_value "$file" finished_at 2>/dev/null || true)
+  exit_code=$(state_value "$file" exit_code 2>/dev/null || true)
+  message=$(state_value "$file" message 2>/dev/null || true)
+  [[ -n "$started" && -n "$finished" && "$exit_code" =~ ^[0-9]{1,3}$ ]] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  details=$(systemctl show "$unit.service" -p LoadState -p ActiveState -p SubState -p MainPID \
+    -p Result -p ExecMainCode -p ExecMainStatus -p Description 2>/dev/null) || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      LoadState=*) load_state=${line#LoadState=} ;;
+      ActiveState=*) active_state=${line#ActiveState=} ;;
+      SubState=*) sub_state=${line#SubState=} ;;
+      MainPID=*) main_pid=${line#MainPID=} ;;
+      Result=*) result=${line#Result=} ;;
+      ExecMainCode=*) exec_main_code=${line#ExecMainCode=} ;;
+      ExecMainStatus=*) exec_main_status=${line#ExecMainStatus=} ;;
+      Description=*) description=${line#Description=} ;;
+    esac
+  done <<< "$details"
+
+  # A unit already unloaded (or left loaded but inactive by systemd's
+  # reset-failed implementation) is eligible only when this exact job record
+  # carries evidence written after a verified cleanup. Missing evidence is
+  # not inferred from absence in systemd.
+  if [[ "$load_state" == not-found ||
+    ( "$load_state" == loaded && "$active_state" == inactive && "$main_pid" == 0 ) ]]; then
+    job_unit_cleanup_evidence verify "$file" "$unit" "$target" "$state" "$type" \
+      "$started" "$finished" "$exit_code" "$message" || return 2
+    return 0
+  fi
+  [[ "$load_state" == loaded && "$active_state" == failed && "$sub_state" == failed &&
+    "$main_pid" == 0 && -n "$result" && "$exec_main_status" =~ ^[0-9]{1,3}$ &&
+    ( "$exec_main_code" == exited || "$exec_main_code" == killed || "$exec_main_code" == dumped ) ]] || return 1
+  if [[ "$type" == selfupdate ]]; then
+    [[ "$description" == "$expected_description"* ]] || return 1
+  else
+    [[ "$description" == "$expected_description" ]] || return 1
+  fi
+  pending_jobs=$(systemctl list-jobs --no-legend --no-pager "$unit.service" 2>/dev/null) || return 1
+  [[ -z "$pending_jobs" ]] || return 1
+
+  # Match the persisted app result to the manager's actual terminal result.
+  # A disagreement or an unrecognized systemd Result is not safe to clean.
+  python3 - "$file" "$unit" "$target" "$state" "$type" "$started" "$finished" \
+    "$exit_code" "$message" "$result" "$exec_main_code" "$exec_main_status" <<'PY' || return 1
+import sys
+from datetime import datetime
+from pathlib import Path
+
+(path, expected_unit, expected_target, expected_state, expected_type,
+ started, finished, exit_code, message, result, exec_code, exec_status) = sys.argv[1:]
+required = {
+    "schema_version": "1",
+    "unit": expected_unit,
+    "target": expected_target,
+    "state": expected_state,
+    "type": expected_type,
+    "started_at": started,
+    "finished_at": finished,
+    "exit_code": exit_code,
+    "message": message,
+}
+try:
+    values = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in required:
+            if key in values:
+                raise ValueError("duplicate state field")
+            values[key] = value
+    if values != required:
+        raise ValueError("state changed during cleanup validation")
+    for value in (started, finished):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError("timestamp lacks timezone")
+    app_exit = int(exit_code)
+    status = int(exec_status)
+    if app_exit > 255 or status > 255:
+        raise ValueError("exit status outside supported range")
+except (OSError, UnicodeError, ValueError, TypeError):
+    raise SystemExit(1)
+
+if expected_state == "failed":
+    valid = (result == "exit-code" and exec_code == "exited" and
+             app_exit == status and app_exit != 0)
+elif expected_state == "interrupted":
+    if result == "signal":
+        valid = (exec_code in {"killed", "dumped"} and 1 <= status <= 127 and
+                 app_exit == 128 + status)
+    elif result == "exit-code":
+        valid = exec_code == "exited" and status != 0 and app_exit == status
+    else:
+        # refresh_running_jobs records an unclassified terminal systemd error
+        # as exit 1. Keep this list narrow and do not infer success from it.
+        valid = (result in {"timeout", "watchdog", "oom-kill", "resources", "protocol"} and
+                 app_exit == 1 and
+                 ((exec_code in {"killed", "dumped"} and 1 <= status <= 127) or
+                  (exec_code == "exited" and status != 0)))
+elif expected_state == "cancelled":
+    valid = (message == "Job cancelled by user." and app_exit == 130 and
+             ((result == "signal" and exec_code in {"killed", "dumped"} and 1 <= status <= 127) or
+              (result == "exit-code" and exec_code == "exited" and status != 0)))
+else:
+    valid = False
+raise SystemExit(0 if valid else 1)
+PY
+
+  # Unit results live in the manager, but the job log lives in journald and
+  # remains addressable by _SYSTEMD_UNIT after the transient unit is unloaded.
+  command -v journalctl >/dev/null 2>&1 || return 1
+  journal_tail=$(journalctl --unit="$unit.service" --no-pager --quiet -n 1 -o cat 2>/dev/null) || return 1
+  [[ -n "$journal_tail" ]] || return 1
+  if ! systemctl reset-failed "$unit.service" >/dev/null 2>&1; then
+    return 1
+  fi
+  verify_output=$(systemctl show "$unit.service" -p LoadState -p ActiveState -p MainPID 2>/dev/null) || verify_rc=$?
+  (( verify_rc == 0 )) || return 1
+  load_state=""; active_state=""; main_pid=""
+  while IFS= read -r line; do
+    case "$line" in
+      LoadState=*) load_state=${line#LoadState=} ;;
+      ActiveState=*) active_state=${line#ActiveState=} ;;
+      MainPID=*) main_pid=${line#MainPID=} ;;
+    esac
+  done <<< "$verify_output"
+  [[ "$main_pid" == 0 && ( "$load_state" == not-found ||
+    ( "$load_state" == loaded && "$active_state" == inactive ) ) ]] || return 1
+  job_unit_cleanup_evidence record "$file" "$unit" "$target" "$state" "$type" \
+    "$started" "$finished" "$exit_code" "$message"
+}
+
+cleanup_local_failed_job_units() {
+  local file unit state
+  [[ -d "$JOB_STATE_DIR" ]] || return 0
+  shopt -s nullglob
+  for file in "$JOB_STATE_DIR"/*.state; do
+    state=$(state_value "$file" state 2>/dev/null || true)
+    case "$state" in failed|interrupted|cancelled) ;; *) continue ;; esac
+    cleanup_failed_job_unit "$file" || continue
+    unit=$(state_value "$file" unit 2>/dev/null || true)
+    [[ -z "$unit" ]] || cleanup_interactive_runtime "$unit" || true
+  done
+}
+
 send_update_notification() {
   local status_file="${1:-$STATUS_MODEL_FILE}"
   local run_started_at="${2:-}"
@@ -1669,12 +2191,123 @@ apply_pre_update_counts() {
 }
 
 preserve_update_results() {
-  local status_file="${1:-$STATUS_MODEL_FILE}" snapshot_file="$2" started_at="$3"
+  local status_file="${1:-$STATUS_MODEL_FILE}" snapshot_file="$2" started_at="$3" run_id="${4:-}"
   [[ -f "$STATUS_MODEL_SCRIPT" && -f "$status_file" && -f "$snapshot_file" ]] || return 1
   LOCAL_FILES=$(dirname -- "$status_file") \
     STATUS_MODEL_FILE="$status_file" \
-    bash -c 'source "$1" && STATUS_MODEL_PRESERVE_UPDATE_RESULTS "$2" "$3"' \
-      _ "$STATUS_MODEL_SCRIPT" "$snapshot_file" "$started_at"
+    bash -c 'source "$1" && STATUS_MODEL_PRESERVE_UPDATE_RESULTS "$2" "$3" "$4"' \
+      _ "$STATUS_MODEL_SCRIPT" "$snapshot_file" "$started_at" "$run_id"
+}
+
+global_post_update_refresh_targets() {
+  local status_file="$1" started_at="$2" run_id="$3"
+  python3 - "$status_file" "$started_at" "$run_id" <<'PY'
+import json
+import re
+import sys
+from datetime import datetime
+
+status_file, started_value, run_id = sys.argv[1:]
+try:
+    started = datetime.fromisoformat(started_value.replace("Z", "+00:00"))
+    with open(status_file, encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+if started.tzinfo is None or not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
+    raise SystemExit(1)
+
+operation_pattern = re.compile(r"uu-op-[A-Za-z0-9T_.:-]{8,160}")
+node_pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+guest_pattern = re.compile(r"[1-9][0-9]{2,8}")
+external_pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+for record in payload["targets"]:
+    if not isinstance(record, dict):
+        continue
+    target_id = record.get("id")
+    target_type = record.get("type")
+    result = record.get("last_update")
+    if not isinstance(target_id, str) or not isinstance(result, dict):
+        continue
+    if result.get("run_id") != run_id or result.get("status") not in {
+        "success", "completed", "completed_with_warnings"
+    }:
+        continue
+    pending = result.get("pending_before")
+    if type(pending) is not int or pending <= 0:
+        continue
+    if (record.get("package_data_invalidated") is not True or
+            record.get("package_mutation_in_progress") is not False):
+        continue
+    operation_id = record.get("package_mutation_operation_id")
+    generation = record.get("package_mutation_generation")
+    if (not isinstance(operation_id, str) or not operation_pattern.fullmatch(operation_id) or
+            type(generation) is not int or generation < 1):
+        continue
+    try:
+        result_time = datetime.fromisoformat(str(result.get("timestamp", "")).replace("Z", "+00:00"))
+        invalidated_time = datetime.fromisoformat(
+            str(record.get("package_data_invalidated_at", "")).replace("Z", "+00:00")
+        )
+    except (TypeError, ValueError):
+        continue
+    if (result_time.tzinfo is None or invalidated_time.tzinfo is None or
+            result_time < started or result_time < invalidated_time):
+        continue
+
+    node = record.get("node")
+    if target_type == "host":
+        if (not isinstance(node, str) or not node_pattern.fullmatch(node) or
+                target_id != f"host:{node}"):
+            continue
+    elif target_type in {"lxc", "vm"}:
+        if not guest_pattern.fullmatch(target_id) or not isinstance(node, str) or not node_pattern.fullmatch(node):
+            continue
+    elif target_type == "external":
+        if not external_pattern.fullmatch(target_id):
+            continue
+        node = ""
+    else:
+        continue
+    print("\t".join((target_type, target_id, node, operation_id, str(generation))))
+PY
+}
+
+refresh_completed_global_mutations() {
+  local status_file="$1" started_at="$2" run_id="$3"
+  local target_type target_id node operation_id generation refresh_rc failed=0 targets
+  local -a check_command=()
+  targets=$(global_post_update_refresh_targets "$status_file" "$started_at" "$run_id") || {
+    printf 'Could not validate run-scoped targets for targeted post-update status refresh.\n' >&2
+    return 1
+  }
+  [[ -n "$targets" ]] || return 0
+  [[ -x "$CHECK_CLI" ]] || {
+    printf 'Targeted post-update status refresh unavailable: check CLI is not executable.\n' >&2
+    return 127
+  }
+  while IFS=$'\t' read -r target_type target_id node operation_id generation; do
+    [[ -n "$target_id" ]] || continue
+    case "$target_type" in
+      host) check_command=("$CHECK_CLI" check-node "$node") ;;
+      lxc|vm|external) check_command=("$CHECK_CLI" check "$target_id") ;;
+      *) continue ;;
+    esac
+    printf 'Refreshing package status for completed mutation %s (operation %s, generation %s).\n' \
+      "$target_id" "$operation_id" "$generation"
+    if UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true "${check_command[@]}" </dev/null; then
+      refresh_rc=0
+    else
+      refresh_rc=$?
+    fi
+    if [[ "$refresh_rc" -ne 0 ]]; then
+      printf 'Targeted post-update status refresh failed for %s (exit code %s); package data remains subject to existing freshness gates.\n' \
+        "$target_id" "$refresh_rc" >&2
+      failed=1
+    fi
+  done <<< "$targets"
+  return "$failed"
 }
 
 trace_external_event() {
@@ -1716,6 +2349,51 @@ validate_status_target() {
 
 # Keep only terminal job history.  This function is deliberately best-effort:
 # retention must never change the result of the job that just completed.
+job_remote_handoff_pending() {
+  local unit="$1" reference lock result=0
+  reference=$(remote_ref_file "$unit")
+  [[ -e "$reference" || -L "$reference" ]] || return 1
+  lock="${reference}.refresh.lock"
+  [[ ! -e "$lock" && ! -L "$lock" ]] || return 0
+  if python3 - "$reference" "$unit" <<'PY'
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected_unit = sys.argv[2]
+try:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("reference is not a regular file")
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in {"unit", "status_refresh"}:
+            if key in values:
+                raise ValueError("duplicate reference field")
+            values[key] = value
+    if values.get("unit") != expected_unit:
+        raise ValueError("reference identity is invalid")
+    # Only an unambiguous terminal handoff is eligible for ordinary job
+    # retention. Unknown/malformed status remains protected for reconciliation.
+    if values.get("status_refresh") not in {"done", "retired"}:
+        raise ValueError("handoff is not terminal")
+except (OSError, UnicodeError, ValueError):
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+  then
+    result=0
+  else
+    result=$?
+  fi
+  # Python exit 1 is the one affirmative response that this reference is
+  # terminal. Interpreter/runtime errors must not make an unknown handoff
+  # eligible for deletion.
+  [[ "$result" -ne 1 ]]
+}
+
 cleanup_completed_jobs() {
   local retention="${MAX_COMPLETED_JOBS:-50}" file unit state started epoch index_file total remove_count
   [[ "$retention" =~ ^[0-9]+$ ]] || retention=50
@@ -1724,13 +2402,21 @@ cleanup_completed_jobs() {
   for file in "$JOB_STATE_DIR"/*.state; do
     state=$(state_value "$file" state)
     case "$state" in
-      completed|completed_with_warnings|failed|interrupted|cancelled)
-        cleanup_interactive_runtime "$(state_value "$file" unit)" || true
-        ;;
+      completed|completed_with_warnings|failed|interrupted|cancelled) ;;
       *) continue ;;
     esac
     unit=$(state_value "$file" unit)
     job_unit_active "$unit" && continue
+    # A failed systemd unit is eligible for retention only after the terminal
+    # application state, matching exit result, and journal query have been
+    # verified and that exact unit has been reset. If proof is unavailable,
+    # retain its state file for later reconciliation and diagnostics.
+    cleanup_failed_job_unit "$file" || continue
+    cleanup_interactive_runtime "$unit" || true
+    # Preserve the job and its reference until a remote status handoff is
+    # conclusively terminal. MAX_COMPLETED_JOBS applies only to reclaimable
+    # history; pending or malformed handoffs remain available for recovery.
+    job_remote_handoff_pending "$unit" && continue
     started=$(state_value "$file" started_at)
     epoch=$(date -u -d "$started" +%s 2>/dev/null || true)
     [[ "$epoch" =~ ^[0-9]+$ ]] || epoch=$(stat -c '%Y' "$file" 2>/dev/null || printf '0')
@@ -1743,7 +2429,10 @@ cleanup_completed_jobs() {
       while IFS=$'\t' read -r _ file; do
         [[ -n "$file" && -f "$file" ]] || continue
         unit=${file##*/}; unit=${unit%.state}
-        rm -f -- "$file" "$(remote_ref_file "$unit")" 2>/dev/null || true
+        # Remote references have their own age-based retention and may still
+        # contain independently useful handoff metadata. Do not delete one as
+        # a side effect of pruning the local job record.
+        rm -f -- "$file" 2>/dev/null || true
       done
   fi
   rm -f -- "$index_file" 2>/dev/null || true
@@ -1770,7 +2459,9 @@ cleanup_remote_ref() {
   (
     trap 'rmdir -- "$prune_lock" 2>/dev/null || true' EXIT
     local done_days="${UU_REMOTE_REF_DONE_DAYS:-7}" pending_days="${UU_REMOTE_REF_PENDING_DAYS:-14}"
-    local unit refresh registered epoch now_epoch owner_node owner_host port workspace
+    local unit refresh registered epoch now_epoch owner_node owner_host port workspace retired_at
+    local remote_state_line_value remote_target remote_status remote_started remote_finished remote_exit
+    local workspace_probe_rc
     [[ "$done_days" =~ ^[0-9]+$ ]] || done_days=7
     [[ "$pending_days" =~ ^[0-9]+$ ]] || pending_days=14
     [[ -f "$file" ]] || exit 0
@@ -1779,16 +2470,54 @@ cleanup_remote_ref() {
     [[ -f "$JOB_STATE_DIR/$unit.state" ]] && exit 0
     # Reconciliation takes the same prune lock before it creates this lock.
     [[ -d "$file.refresh.lock" ]] && exit 0
-    registered=$(state_value "$file" registered_at 2>/dev/null || printf '')
-    epoch=$(date -u -d "$registered" +%s 2>/dev/null || true)
-    [[ "$epoch" =~ ^[0-9]+$ ]] || exit 0
     now_epoch=$(date -u +%s)
     refresh=$(state_value "$file" status_refresh 2>/dev/null || printf '')
     case "$refresh" in
       done)
+        registered=$(state_value "$file" registered_at 2>/dev/null || printf '')
+        epoch=$(date -u -d "$registered" +%s 2>/dev/null || true)
+        [[ "$epoch" =~ ^[0-9]+$ ]] || exit 0
         (( now_epoch - epoch > done_days * 86400 )) || exit 0
         ;;
+      retired)
+        # Retired references have no remaining status work. Start their normal
+        # terminal retention period when retirement was recorded, not when the
+        # old operation was registered.
+        retired_at=$(state_value "$file" status_refresh_at 2>/dev/null || printf '')
+        epoch=$(date -u -d "$retired_at" +%s 2>/dev/null || true)
+        [[ "$epoch" =~ ^[0-9]+$ ]] || exit 0
+        (( now_epoch - epoch > done_days * 86400 )) || exit 0
+        if [[ "$(state_value "$file" status_refresh_reason 2>/dev/null || printf '')" == superseded_operation ]]; then
+          remote_reconciliation_context_valid "$file" || exit 0
+          workspace="$REMOTE_CONTEXT_WORKSPACE"
+          [[ -n "$workspace" ]] || exit 0
+          owner_node="$REMOTE_CONTEXT_OWNER_NODE"
+          owner_host="$REMOTE_CONTEXT_OWNER_HOST"
+          port="$REMOTE_CONTEXT_PORT"
+          remote_state_line_value=$(remote_state_line "$unit" \
+            "$(state_value "$file" target 2>/dev/null || printf '')" \
+            "$owner_node" "$owner_host" "$port") || exit 0
+          IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ \
+            <<< "$remote_state_line_value"
+          case "$remote_status" in
+            completed|completed_with_warnings|skipped|failed|interrupted|cancelled) ;;
+            *) exit 0 ;;
+          esac
+          if remote_workspace_probe "$owner_node" "$owner_host" "$port" "$workspace"; then
+            remote_node_ssh "$owner_node" "$owner_host" "$port" \
+              "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || exit 0
+          else
+            workspace_probe_rc=$?
+            [[ "$workspace_probe_rc" -eq 1 ]] || exit 0
+          fi
+        fi
+        rm -f -- "$file" "$(remote_cache_file "$unit")" 2>/dev/null || true
+        exit 0
+        ;;
       pending)
+        registered=$(state_value "$file" registered_at 2>/dev/null || printf '')
+        epoch=$(date -u -d "$registered" +%s 2>/dev/null || true)
+        [[ "$epoch" =~ ^[0-9]+$ ]] || exit 0
         (( now_epoch - epoch > pending_days * 86400 )) || exit 0
         remote_reconciliation_context_valid "$file" || exit 0
         workspace="$REMOTE_CONTEXT_WORKSPACE"
@@ -1796,6 +2525,33 @@ cleanup_remote_ref() {
         owner_node="$REMOTE_CONTEXT_OWNER_NODE"
         owner_host="$REMOTE_CONTEXT_OWNER_HOST"
         port="$REMOTE_CONTEXT_PORT"
+        # Age alone is not evidence that the worker stopped. Query its
+        # persisted state (and systemd when it still says running) before
+        # deleting any workspace. Transport errors and malformed states keep
+        # both the reference and workspace intact.
+        remote_state_line_value=$(remote_state_line "$unit" \
+          "$(state_value "$file" target 2>/dev/null || printf '')" \
+          "$owner_node" "$owner_host" "$port") || exit 0
+        IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ \
+          <<< "$remote_state_line_value"
+        case "$remote_status" in
+          completed|completed_with_warnings|skipped|failed|interrupted|cancelled) ;;
+          *) exit 0 ;;
+        esac
+        if remote_workspace_probe "$owner_node" "$owner_host" "$port" "$workspace"; then
+          workspace_probe_rc=0
+        else
+          workspace_probe_rc=$?
+        fi
+        case "$workspace_probe_rc" in
+          0) ;;
+          1) workspace="" ;; # Positively absent; there is nothing to remove remotely.
+          *) exit 0 ;;
+        esac
+        [[ -z "$workspace" ]] && {
+          rm -f -- "$file" "$(remote_cache_file "$unit")" 2>/dev/null || true
+          exit 0
+        }
         remote_node_ssh "$owner_node" "$owner_host" "$port" \
           "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || exit 0
         ;;
@@ -1939,7 +2695,8 @@ def stamp(value):
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else None
     except (TypeError, ValueError):
         return None
 
@@ -1996,19 +2753,21 @@ PY
 # fail-closed.  A positive mutation must therefore outrank a neutral no-op,
 # while an incomplete aggregate can never be rendered as skipped.
 classify_current_global_update_result() {
-  local started="$1"
-  python3 - "$STATUS_MODEL_FILE" "$started" <<'PY'
+  local started="$1" run_id="$2"
+  python3 - "$STATUS_MODEL_FILE" "$started" "$run_id" <<'PY'
 import json
+import re
 import sys
 from datetime import datetime
 
-status_file, started_value = sys.argv[1:]
+status_file, started_value, expected_run_id = sys.argv[1:]
 
 def stamp(value):
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else None
     except (TypeError, ValueError):
         return None
 
@@ -2025,33 +2784,66 @@ if started_at is None or not isinstance(payload, dict) or not isinstance(payload
     raise SystemExit(0)
 
 results = []
+intentional_skips = {
+    "EXTERNAL_TARGET_FILTERED", "TEMPLATE_TARGET", "STOPPED_UPDATE_DISABLED",
+    "RUNNING_UPDATE_DISABLED", "WINDOWS_UPDATES_DISABLED", "NO_SUPPORTED_TRANSPORT",
+    "UPDATE_SKIPPED",
+}
 for record in payload["targets"]:
     if not isinstance(record, dict):
         continue
     result = record.get("last_update")
     result_stamp = stamp(result.get("timestamp")) if isinstance(result, dict) else None
-    if result_stamp is None or result_stamp < started_at:
+    if (result_stamp is None or result_stamp < started_at or
+            result.get("run_id") != expected_run_id):
+        continue
+    target_id = record.get("id")
+    target_type = record.get("type")
+    target_node = record.get("node")
+    transport = record.get("transport")
+    exit_code = result.get("exit_code")
+    identity_valid = False
+    if isinstance(target_id, str) and target_type == "host":
+        identity_valid = bool(re.fullmatch(r"host:[A-Za-z0-9_.-]+", target_id) and
+                              target_node == target_id.removeprefix("host:") and
+                              transport in {"local", "ssh"})
+    elif isinstance(target_id, str) and target_type in {"lxc", "vm"}:
+        identity_valid = bool(re.fullmatch(r"[0-9]+", target_id) and
+                              isinstance(target_node, str) and target_node and
+                              transport in {"pct", "qga", "ssh"})
+    elif isinstance(target_id, str) and target_type == "external":
+        identity_valid = bool(re.fullmatch(r"[A-Za-z0-9_.-]+", target_id) and
+                              target_node in (None, "") and transport == "ssh")
+    if (not identity_valid or isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+        results.append("incomplete")
         continue
     status = str(result.get("status") or "").lower()
     pending = result.get("pending_before")
     valid_pending = isinstance(pending, int) and not isinstance(pending, bool)
-    if status == "unsupported":
+    skip = result.get("skip_reason")
+    skip_code = skip.get("code") if isinstance(skip, dict) else None
+    if status == "unsupported" and exit_code == 10 and skip_code == "UNSUPPORTED_GUEST_OS":
         results.append("unsupported")
-    elif status == "skipped" and valid_pending and pending == 0 and \
-            (not isinstance(result.get("skip_reason"), dict) or
-             result["skip_reason"].get("code") in (None, "", "NO_UPDATES_AVAILABLE")):
-        results.append("up_to_date")
-    elif status == "skipped" and isinstance(result.get("skip_reason"), dict) and \
-            isinstance(result["skip_reason"].get("code"), str) and \
-            result["skip_reason"].get("code"):
+    elif status == "skipped" and exit_code == 10 and skip_code == "NO_UPDATES_AVAILABLE" and valid_pending and pending == 0:
+        updates = record.get("updates")
+        available = updates.get("available") if isinstance(updates, dict) else None
+        checked = stamp(record.get("package_checked_at"))
+        if (record.get("reachable") is True and record.get("check_status") in {"ok", "updates_available"} and
+                checked is not None and checked >= started_at and type(available) is int and available == 0 and
+                record.get("package_data_invalidated") is False and
+                record.get("package_mutation_in_progress") is False):
+            results.append("up_to_date")
+        else:
+            results.append("incomplete")
+    elif status == "skipped" and exit_code == 10 and isinstance(skip_code, str) and skip_code in intentional_skips:
         results.append("noop")
-    elif status == "skipped" and valid_pending and pending == 0:
-        results.append("noop")
-    elif status in {"success", "completed", "completed_with_warnings"} and valid_pending and pending > 0:
-        if status == "completed_with_warnings":
-            results.append("positive_unconfirmed")
-        elif record.get("package_data_invalidated") is False and \
-             record.get("package_mutation_in_progress") is False:
+    elif status == "completed_with_warnings" and exit_code == 0 and valid_pending and pending >= 0:
+        results.append("warning")
+    elif status in {"success", "completed"} and exit_code == 0 and valid_pending and pending > 0:
+        if record.get("package_mutation_in_progress") is True:
+            results.append("incomplete")
+        elif (record.get("package_mutation_in_progress") is False and
+              record.get("package_data_invalidated") is False):
             results.append("positive_confirmed")
         else:
             results.append("positive_unconfirmed")
@@ -2060,6 +2852,8 @@ for record in payload["targets"]:
 
 if not results or "incomplete" in results:
     print("incomplete")
+elif "warning" in results:
+    print("warning")
 elif "positive_confirmed" in results:
     print("positive_confirmed")
 elif "positive_unconfirmed" in results:
@@ -2168,24 +2962,28 @@ PY
 }
 
 explicitly_unsupported_global_result() {
-  local started_at="$1"
-  python3 - "${STATUS_MODEL_FILE:-}" "$started_at" <<'PY'
+  local started_at="$1" run_id="$2"
+  python3 - "${STATUS_MODEL_FILE:-}" "$started_at" "$run_id" <<'PY'
 import json
+import re
 import sys
 from datetime import datetime
 
-status_file, started_at = sys.argv[1:]
-if not status_file:
+status_file, started_value, expected_run_id = sys.argv[1:]
+if (not status_file or
+        not re.fullmatch(r"ultimate-updater-update-[A-Za-z0-9_.@:-]{1,180}", expected_run_id)):
     raise SystemExit(1)
 try:
     with open(status_file, encoding="utf-8") as source:
         payload = json.load(source)
-    started = datetime.fromisoformat(started_at.replace("Z", "+00:00")) if started_at else None
+    started = datetime.fromisoformat(started_value.replace("Z", "+00:00"))
 except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+if started.tzinfo is None or not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
     raise SystemExit(1)
 
 results = []
-for item in payload.get("targets", []) if isinstance(payload, dict) else []:
+for item in payload["targets"]:
     if not isinstance(item, dict):
         continue
     result = item.get("last_update")
@@ -2195,9 +2993,31 @@ for item in payload.get("targets", []) if isinstance(payload, dict) else []:
         timestamp = datetime.fromisoformat(str(result["timestamp"]).replace("Z", "+00:00"))
     except (TypeError, ValueError):
         continue
-    if started is not None and timestamp < started:
+    if timestamp.tzinfo is None or timestamp < started or result.get("run_id") != expected_run_id:
         continue
-    results.append(result.get("status"))
+    target_id = item.get("id")
+    target_type = item.get("type")
+    target_node = item.get("node")
+    transport = item.get("transport")
+    identity_valid = False
+    if isinstance(target_id, str) and target_type == "host":
+        identity_valid = bool(re.fullmatch(r"host:[A-Za-z0-9_.-]+", target_id) and
+                              target_node == target_id.removeprefix("host:") and
+                              transport in {"local", "ssh"})
+    elif isinstance(target_id, str) and target_type in {"lxc", "vm"}:
+        identity_valid = bool(re.fullmatch(r"[0-9]+", target_id) and
+                              isinstance(target_node, str) and target_node and
+                              transport in {"pct", "qga", "ssh"})
+    elif isinstance(target_id, str) and target_type == "external":
+        identity_valid = bool(re.fullmatch(r"[A-Za-z0-9_.-]+", target_id) and
+                              target_node in (None, "") and transport == "ssh")
+    skip = result.get("skip_reason")
+    if (identity_valid and result.get("status") == "unsupported" and
+            result.get("exit_code") == 10 and isinstance(skip, dict) and
+            skip.get("code") == "UNSUPPORTED_GUEST_OS"):
+        results.append("unsupported")
+    else:
+        results.append("incomplete")
 raise SystemExit(0 if results and all(status == "unsupported" for status in results) else 1)
 PY
 }
@@ -2383,17 +3203,100 @@ run_job() {
 }
 
 global_selection_noop_marker_valid() {
-  local unit="$1" directory marker
+  local unit="$1" directory marker status_file
   directory=$(job_runtime_dir "$unit") || return 1
   [[ "${UU_JOB_WORK_DIR:-}" == "$directory" && -d "$directory" && ! -L "$directory" ]] || return 1
   marker="$directory/cluster-selection-noop"
   [[ -f "$marker" && ! -L "$marker" ]] || return 1
-  grep -Fqx 'schema_version=1' "$marker" && grep -Fqx 'reason=no-selected-targets' "$marker"
+  grep -Fqx 'schema_version=1' "$marker" && grep -Fqx 'reason=no-selected-targets' "$marker" || return 1
+  # update.sh creates this provisionally for the Proxmox selection. External
+  # targets are dispatched afterwards, so any current External result proves
+  # that the global selection was not empty.
+  python3 - "$STATUS_MODEL_FILE" "$unit" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list):
+    raise SystemExit(1)
+for target in targets:
+    if not isinstance(target, dict) or target.get("type") != "external":
+        continue
+    result = target.get("last_update")
+    if isinstance(result, dict) and result.get("run_id") == sys.argv[2]:
+        raise SystemExit(1)
+raise SystemExit(0)
+PY
+}
+
+append_global_target_failures_to_error_log() {
+  local unit="$1" runtime_dir error_log summary
+  valid_unit "$unit" || return 2
+  runtime_dir=$(job_runtime_dir "$unit") || return 2
+  error_log="$runtime_dir/error.log"
+  [[ "$runtime_dir" == "$JOB_STATE_DIR/runtime/$unit" && -d "$runtime_dir" &&
+    ! -L "$runtime_dir" && ! -L "$JOB_STATE_DIR/runtime" &&
+    ( ! -e "$error_log" || ( -f "$error_log" && ! -L "$error_log" ) ) ]] || return 1
+  summary=$(python3 - "$STATUS_MODEL_FILE" "$unit" <<'PY'
+import json
+import re
+import sys
+
+path, run_id = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(0)
+if not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
+    raise SystemExit(0)
+lines = []
+for target in payload["targets"]:
+    if not isinstance(target, dict):
+        continue
+    result = target.get("last_update")
+    if not isinstance(result, dict) or result.get("run_id") != run_id or result.get("status") != "failed":
+        continue
+    ident, kind, node = target.get("id"), target.get("type"), target.get("node")
+    if kind == "host":
+        valid = isinstance(ident, str) and re.fullmatch(r"host:[A-Za-z0-9_.-]+", ident) and node == ident[5:]
+    elif kind in {"lxc", "vm"}:
+        valid = isinstance(ident, str) and re.fullmatch(r"[0-9]{1,9}", ident) and isinstance(node, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", node)
+    elif kind == "external":
+        valid = isinstance(ident, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", ident) and node in (None, "")
+    else:
+        valid = False
+    code = "UPDATE_FAILED"
+    detail = result.get("error") or result.get("lifecycle_error")
+    if valid and isinstance(detail, dict) and isinstance(detail.get("code"), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", detail["code"]):
+        code = detail["code"]
+    exit_code = result.get("exit_code")
+    if not valid or isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        continue
+    safe_node = node if isinstance(node, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,63}", node) else "unknown"
+    lines.append(f"Target update failed: id={ident} type={kind} node={safe_node} code={code} exit_code={exit_code}")
+    if len(lines) >= 100:
+        break
+if lines:
+    print(f"Global update target failures (run={run_id}):")
+    print("\n".join(lines))
+PY
+) || return 1
+  [[ -n "$summary" ]] || return 0
+  {
+    [[ ! -s "$error_log" ]] || printf '\n'
+    printf '%s\n' "$summary"
+  } >> "$error_log" || return 1
 }
 
 run_global_job() {
   local unit="$1" update_script="$2" target=all-systems file started exit_code lock_file
-  local post_check_rc=0 preserve_rc=0 post_check_message="" update_result_snapshot="" pre_update_snapshot="" terminal_state job_exit_code local_result_class
+  local post_check_rc=0 preserve_rc=0 targeted_refresh_rc=0 post_check_message="" update_result_snapshot="" pre_update_snapshot="" terminal_state job_exit_code local_result_class global_result_class
   valid_unit "$unit" || return 2
   valid_global_target "$target" || return 2
   file=$(state_file "$unit")
@@ -2420,7 +3323,7 @@ run_global_job() {
       }
     fi
   fi
-  UU_DEFER_UPDATE_MAIL=true UU_UPDATE_RUN_ID="$unit" "$update_script"
+  UU_DEFER_UPDATE_MAIL=true UU_UPDATE_RUN_ID="$unit" UU_UPDATE_RUN_STARTED_AT="$started" "$update_script"
   exit_code=$?
   job_exit_code="$exit_code"
   trace_external_event after_global_dispatch "$exit_code"
@@ -2450,6 +3353,27 @@ run_global_job() {
   list_jobs >/dev/null 2>&1 || true
   trace_external_event after_remote_sync
   [[ -z "$pre_update_snapshot" ]] || apply_pre_update_counts "$STATUS_MODEL_FILE" "$pre_update_snapshot" "$started" "$unit" || true
+  global_result_class=$(classify_current_global_update_result "$started" "$unit" 2>/dev/null || printf 'incomplete')
+  if [[ "$exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
+    if [[ "$global_result_class" == positive_confirmed ]]; then
+      # Exit 10 can be the aggregate of neutral targets plus a real, fully
+      # reconciled mutation. Run the normal successful refresh/preservation
+      # path instead of reporting an error or a warning for a clean success.
+      exit_code=0
+      job_exit_code=0
+    fi
+  elif [[ "$exit_code" -eq 0 && "$global_result_class" == incomplete ]]; then
+    # A zero process status is not enough if this run has no complete,
+    # identity-bound terminal result for its selected work.
+    printf 'Global update returned success without a complete current result; refusing to finalize it as successful.\n' >&2
+    exit_code=1
+    job_exit_code=1
+  fi
+  if [[ "$exit_code" -ne 0 ]]; then
+    trace_external_event before_targeted_post_check
+    refresh_completed_global_mutations "$STATUS_MODEL_FILE" "$started" "$unit" || targeted_refresh_rc=$?
+    trace_external_event after_targeted_post_check "$targeted_refresh_rc"
+  fi
   terminal_state="failed"
   if [[ "$exit_code" -eq 0 ]]; then
     # The following full check is the inventory authority and must be allowed
@@ -2476,11 +3400,16 @@ run_global_job() {
       terminal_state="completed"
       printf 'Post-update status refresh completed successfully.\n'
     fi
+    if [[ "$global_result_class" == warning ]]; then
+      terminal_state="completed_with_warnings"
+      post_check_message="one or more selected targets completed with warnings; $post_check_message"
+      printf 'One or more selected targets completed with warnings.\n' >&2
+    fi
     trace_external_event after_post_check "$post_check_rc"
     preserve_rc=0
     trace_external_event before_preserve
     if [[ -n "$update_result_snapshot" ]]; then
-      preserve_update_results "$STATUS_MODEL_FILE" "$update_result_snapshot" "$started" || preserve_rc=$?
+      preserve_update_results "$STATUS_MODEL_FILE" "$update_result_snapshot" "$started" "$unit" || preserve_rc=$?
     else
       preserve_rc=1
     fi
@@ -2494,7 +3423,7 @@ run_global_job() {
     trace_external_event before_update_notification
     send_update_notification "$STATUS_MODEL_FILE" "$started"
   elif [[ "$exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
-    local_result_class=$(classify_current_global_update_result "$started" 2>/dev/null || printf 'incomplete')
+    local_result_class="$global_result_class"
     case "$local_result_class" in
       positive_confirmed|positive_unconfirmed)
         # The aggregate returned the neutral code even though at least one
@@ -2505,6 +3434,14 @@ run_global_job() {
         terminal_state="completed_with_warnings"
         post_check_message="positive package mutation recorded; aggregate result requires post-update verification"
         printf 'Update completed with warnings; positive package mutation was recorded.\n' >&2
+        trace_external_event before_update_notification
+        send_update_notification "$STATUS_MODEL_FILE" "$started"
+        ;;
+      warning)
+        job_exit_code=0
+        terminal_state="completed_with_warnings"
+        post_check_message="one or more selected targets completed with warnings"
+        printf 'Update completed with warnings; inspect target results for details.\n' >&2
         trace_external_event before_update_notification
         send_update_notification "$STATUS_MODEL_FILE" "$started"
         ;;
@@ -2532,7 +3469,7 @@ run_global_job() {
         ;;
     esac
   elif [[ "$exit_code" -eq "$UPDATE_UNSUPPORTED_RC" ]] &&
-    explicitly_unsupported_global_result "$started"; then
+    explicitly_unsupported_global_result "$started" "$unit"; then
     terminal_state="skipped"
     job_exit_code="$UPDATE_WARNING_RC"
     post_check_message="update skipped; all current target results are unsupported"
@@ -2543,6 +3480,15 @@ run_global_job() {
     trace_external_event before_update_notification
     send_update_notification "$STATUS_MODEL_FILE" "$started"
   fi
+  if [[ "$targeted_refresh_rc" -ne 0 ]]; then
+    if [[ -n "$post_check_message" ]]; then
+      post_check_message+="; targeted post-update status refresh failed (exit code $targeted_refresh_rc)"
+    else
+      post_check_message="targeted post-update status refresh failed (exit code $targeted_refresh_rc)"
+    fi
+  fi
+  append_global_target_failures_to_error_log "$unit" ||
+    printf 'Could not append the current run target-failure summary to its isolated error log.\n' >&2
   [[ -z "$pre_update_snapshot" ]] || rm -f -- "$pre_update_snapshot"
   cleanup_interactive_runtime "$unit" || true
   if [[ "$job_exit_code" -eq 0 || "$job_exit_code" -eq "$UPDATE_WARNING_RC" ]]; then
@@ -2685,8 +3631,8 @@ REBOOT_PVE_OUTPUT=""
 REBOOT_GUEST_PROBE_OUTPUT=""
 
 reboot_shell_quote() {
-  local value="$1"
-  printf "'%s'" "${value//\'/\'\\\'\'}"
+  declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || return 78
+  UU_SHELL_QUOTE_POSIX "$1"
 }
 
 reboot_run_pve_command() {
@@ -2733,7 +3679,7 @@ reboot_probe_vm_ssh() {
   if [[ "$windows" == true ]]; then
     command_text="powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $script"
   else
-    quoted=$(reboot_shell_quote "$script")
+    quoted=$(reboot_shell_quote "$script") || return $?
     command_text="sh -c $quoted"
   fi
   local -a ssh_command=(timeout "${UU_REBOOT_PROBE_TIMEOUT:-30}" ssh -q -o BatchMode=yes -o ConnectTimeout=5)
@@ -2751,7 +3697,7 @@ reboot_guest_probe() {
   if [[ "$kind" == lxc ]]; then
     reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "pct status $target" || return 44
     [[ "$REBOOT_PVE_OUTPUT" == 'status: running' ]] || return 41
-    quoted=$(reboot_shell_quote "$script")
+    quoted=$(reboot_shell_quote "$script") || return $?
     command_text="pct exec $target -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c $quoted"
     reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "$command_text" || return 44
     output="$REBOOT_PVE_OUTPUT"
@@ -2771,7 +3717,7 @@ reboot_guest_probe() {
         encoded=$(reboot_windows_probe_encoded) || return 44
         command_text="qm guest exec $target --synchronous 1 -- powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
       else
-        quoted=$(reboot_shell_quote "$script")
+        quoted=$(reboot_shell_quote "$script") || return $?
         command_text="qm guest exec $target --synchronous 1 -- sh -c $quoted"
       fi
       reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "$command_text" || return 44
@@ -3328,7 +4274,7 @@ list_jobs() {
       # single-flight operation; leave older references untouched.
       continue
     fi
-    if [[ "$refresh_state" == "done" ]]; then
+    if [[ "$refresh_state" == "done" || "$refresh_state" == "retired" ]]; then
       # Use the controller reference's logical target, not the worker-local
       # label. A temporary host worker records target=host while the
       # controller reference is node-nodeX.
@@ -3385,6 +4331,11 @@ list_jobs_cached() {
   # Refresh only local systemd-backed jobs. Unlike list_jobs(), this path must
   # not reconcile remote references or perform SSH calls from WebUI polling.
   refresh_running_jobs
+  # Failed transient units do not get collected automatically. Reconcile only
+  # exact, fully persisted local updater results here; this is deliberately
+  # separate from cleanup_completed_jobs(), which also performs remote-ref
+  # retention and therefore must not run on the cached WebUI path.
+  cleanup_local_failed_job_units
   shopt -s nullglob
   for file in "$JOB_STATE_DIR"/*.state; do
     if ! grep -Fqx 'interactive=true' "$file" 2>/dev/null; then
@@ -3443,7 +4394,7 @@ reconcile_remote_job() {
   ref_line=$(remote_ref_line "$unit") || return 1
   IFS=$'\t' read -r unit target owner_node owner_host port <<< "$ref_line"
   refresh_state=$(state_value "$(remote_ref_file "$unit")" status_refresh 2>/dev/null || printf '')
-  [[ "$refresh_state" == "done" ]] && return 0
+  [[ "$refresh_state" == "done" || "$refresh_state" == "retired" ]] && return 0
   remote_state=$(remote_state_line "$unit" "$target" "$owner_node" "$owner_host" "$port") || return 1
   printf '%s\n' "$remote_state"
   local remote_target remote_status remote_started remote_finished remote_exit

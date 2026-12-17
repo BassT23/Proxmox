@@ -85,10 +85,10 @@ UPDATE
 chmod 750 "$WORK_DIR/update-skipped.sh"
 cat > "$WORK_DIR/status-skipped.json" <<'JSON'
 {"schema_version":1,"targets":[
-  {"id":"115","type":"lxc","check_status":"ok","reachable":true,
+  {"id":"115","type":"lxc","node":"node1","transport":"pct","check_status":"ok","reachable":true,
    "updates":{"available":0},"package_data_invalidated":false,
-   "package_mutation_in_progress":false,
-   "last_update":{"status":"skipped","timestamp":"2026-10-18T00:00:01Z","exit_code":0,"pending_before":0}}
+   "package_mutation_in_progress":false,"package_checked_at":"2026-10-18T00:00:01Z",
+   "last_update":{"status":"skipped","timestamp":"2026-10-18T00:00:01Z","exit_code":10,"pending_before":0,"run_id":"ultimate-updater-update-all-systems-skipped","skip_reason":{"code":"NO_UPDATES_AVAILABLE","message":"No package updates were available in the fresh check."}}}
 ]}
 JSON
 cat > "$WORK_DIR/jobs/ultimate-updater-update-115-skipped.state" <<'STATE'
@@ -282,7 +282,7 @@ grep -Fq 'Up to date; no package mutation was required' <<<"$global_output"
 # An explicit unsupported target is also a neutral job result, even when the
 # child updater returns its target-level code instead of normalizing it first.
 cat > "$WORK_DIR/status-unsupported.json" <<'JSON'
-{"schema_version":1,"targets":[{"id":"108","type":"vm","check_status":"unsupported","last_update":{"status":"unsupported","timestamp":"2026-10-25T12:00:00Z","exit_code":21}}]}
+{"schema_version":1,"targets":[{"id":"108","type":"vm","node":"node1","transport":"qga","check_status":"unsupported","last_update":{"status":"unsupported","timestamp":"2026-10-25T12:00:00Z","exit_code":10,"run_id":"ultimate-updater-update-all-unsupported","skip_reason":{"code":"UNSUPPORTED_GUEST_OS","message":"Guest operating system is not supported."}}}]}
 JSON
 cat > "$WORK_DIR/update-unsupported.sh" <<'UPDATE'
 #!/usr/bin/env bash

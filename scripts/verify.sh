@@ -49,6 +49,10 @@ shell_tests=(
   tests/test-initial-inventory-readonly.sh
   tests/test-initial-inventory-guest-preflight.sh
   tests/test-pct-preflight-shell.sh
+  tests/test-connectivity-diagnostics.sh
+  tests/test-connectivity-retry.sh
+  tests/test-check-internet-scope.sh
+  tests/test-internet-retry.sh
   tests/test-update-guest-internet-retry.sh
   tests/test-update-guest-internet-ssh-quoting.sh
   tests/test-dpkg-repair-ssh-quoting.sh
@@ -64,6 +68,9 @@ shell_tests=(
   tests/test-check-only-finalization.sh
   tests/test-check-warning-status.sh
   tests/test-guest-lifecycle-probe.sh
+  tests/test-vm-lifecycle-transport-classification.sh
+  tests/test-lifecycle-error-classification.sh
+  tests/test-vm-lifecycle-probe-quoting.sh
   tests/test-guest-startup-readiness.sh
   tests/test-check-reconcile-guest-task.sh
   tests/test-qga-osinfo-timeout.sh
@@ -72,9 +79,11 @@ shell_tests=(
   tests/test-remote-target-check-diagnostics.sh
   tests/test-paused-vm-check-lifecycle.sh
   tests/test-guest-check-after-mutation.sh
+  tests/test-status-model-lifecycle-error-recovery.sh
   tests/test-post-update-refresh.sh
   tests/test-target-scoped-status-refresh.sh
   tests/test-remote-status-reconciliation.sh
+  tests/test-remote-orphaned-refs.sh
   tests/test-remote-status-aggregation.sh
   tests/test-remote-status-finish-process-boundary.sh
   tests/test-individual-remote-node-check-reconciliation.sh
@@ -82,16 +91,23 @@ shell_tests=(
   tests/test-remote-update-start-diagnostics.sh
   tests/test-job-conflict-reconcile.sh
   tests/test-job-runtime-isolation.sh
+  tests/test-global-target-error-summary.sh
+  tests/test-external-invalidation-diagnostics.sh
   tests/test-snapshot-backup-semantics.sh
   tests/test-proxmox-task-sync.sh
+  tests/test-remote-global-task-guard-context.sh
   tests/test-webui-reboot-lifecycle.sh
   tests/test-proxmox-output-debug.sh
   tests/test-vm-shared-os-detection.sh
   tests/test-job-runner-log-filter.sh
   tests/test-windows-update-policy.sh
   tests/test-job-list-cache.sh
+  tests/test-job-unit-cleanup.sh
   tests/test-global-remote-vm-ssh-staging.sh
   tests/test-apt-check-refresh.sh
+  tests/test-apt-lock-timeouts.sh
+  tests/test-external-helper.sh
+  tests/test-external-apt-readonly.sh
   tests/test-output-ux.sh
   tests/test-node-identity-routing.sh
   tests/test-apt-count-structured.sh
@@ -110,6 +126,9 @@ shell_tests=(
   tests/test-cluster-selected-guest-dispatch.sh
   tests/test-cluster-selected-guest-worker-scope.sh
   tests/test-cluster-empty-selection-job.sh
+  tests/test-global-update-partial-results.sh
+  tests/test-global-external-result-semantics.sh
+  tests/test-external-status-retention.sh
   tests/test-package-mutation-quiescence.sh
   tests/test-cli-post-update-capture-default.sh
   tests/test-welcome-age-from-status.sh

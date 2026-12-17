@@ -8,32 +8,42 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 mkdir -p "$WORK_DIR/local" "$WORK_DIR/jobs/remote" "$WORK_DIR/bin"
 cp "$ROOT_DIR/job-runner.sh" "$WORK_DIR/local/job-runner.sh"
 cp "$ROOT_DIR/status-model.sh" "$WORK_DIR/local/status-model.sh"
+cp "$ROOT_DIR/cluster-target.sh" "$WORK_DIR/local/cluster-target.sh"
 cp "$ROOT_DIR/ultimate-updater" "$WORK_DIR/local/ultimate-updater"
 chmod 755 "$WORK_DIR/local/job-runner.sh" "$WORK_DIR/local/ultimate-updater"
+cat > "$WORK_DIR/corosync.conf" <<'CONF'
+nodelist {
+  node {
+    name: node2
+    ring0_addr: remote-node
+  }
+}
+CONF
 
 cat > "$WORK_DIR/local/status.json" <<'JSON'
 {"schema_version":1,"targets":[
   {"id":"host:node1","type":"host","node":"node1","name":"node1","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-09-22T10:00:01Z","exit_code":0,"pending_before":0}},
+  {"id":"host:node2","type":"host","node":"node2","name":"node2","check_status":"ok","reachable":true,"updates":{"available":4},"package_checked_at":"2026-09-22T09:00:00Z","package_data_invalidated":true,"package_data_invalidated_at":"2026-09-22T09:59:59Z","package_mutation_in_progress":true,"package_mutation_generation":1,"package_mutation_operation_id":"uu-op-20260922T100000000000000-1-1"},
   {"id":"101","type":"vm","node":"node1","name":"vm-101","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-09-22T10:00:02Z","exit_code":0,"pending_before":0}},
   {"id":"external-linux","type":"external","name":"external-linux","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-09-22T10:00:03Z","exit_code":0,"pending_before":0}}
 ]}
 JSON
 cat > "$WORK_DIR/remote-status.json" <<'JSON'
 {"schema_version":1,"targets":[
-  {"id":"host:node2","type":"host","node":"node2","name":"node2","os":"Proxmox","check_status":"ok","reachable":true,"updates":{"available":0},"reboot_required":false,"package_checked_at":"2026-09-22T10:00:05Z","package_data_invalidated":false,"package_mutation_generation":0,"package_mutation_in_progress":false,"last_update":{"status":"success","timestamp":"2026-09-22T10:00:05Z","exit_code":0,"pending_before":0}},
-  {"id":"200","type":"vm","node":"node2","name":"vm-200","check_status":"ok","reachable":true,"updates":{"available":0},"package_checked_at":"2026-09-22T10:00:06Z","package_data_invalidated":false,"package_mutation_generation":0,"package_mutation_in_progress":false,"last_update":{"status":"success","timestamp":"2026-09-22T10:00:06Z","exit_code":0,"pending_before":0}},
-  {"id":"201","type":"lxc","node":"node2","name":"ct-201","check_status":"error","reachable":true,"updates":{"available":null},"last_update":{"status":"failed","timestamp":"2026-09-22T10:00:07Z","exit_code":42}}
+  {"id":"host:node2","type":"host","node":"node2","name":"node2","os":"Proxmox","check_status":"ok","reachable":true,"updates":{"available":0},"reboot_required":false,"package_checked_at":"2026-09-22T10:00:05Z","package_data_invalidated":false,"package_data_invalidated_at":"2026-09-22T09:59:59Z","package_mutation_generation":1,"package_mutation_operation_id":"uu-op-20260922T100000000000000-1-1","package_mutation_in_progress":false,"last_update":{"status":"success","timestamp":"2026-09-22T10:00:05Z","exit_code":0,"pending_before":1,"run_id":"ultimate-updater-update-all-failure"}},
+  {"id":"200","type":"vm","node":"node2","name":"vm-200","check_status":"ok","reachable":true,"updates":{"available":0},"package_checked_at":"2026-09-22T10:00:06Z","package_data_invalidated":false,"package_mutation_generation":0,"package_mutation_in_progress":false,"last_update":{"status":"success","timestamp":"2026-09-22T10:00:06Z","exit_code":0,"pending_before":1,"run_id":"ultimate-updater-update-all-failure"}},
+  {"id":"201","type":"lxc","node":"node2","name":"ct-201","check_status":"error","reachable":true,"updates":{"available":null},"last_update":{"status":"failed","timestamp":"2026-09-22T10:00:07Z","exit_code":42,"run_id":"ultimate-updater-update-all-failure"}}
 ]}
 JSON
 cat > "$WORK_DIR/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
 set -euo pipefail
-command=$(printf '%s\n' "$@" | tail -n 1)
+command="${@: -1}"
 if [[ "$command" == *".state"* ]]; then
   if [[ "${REMOTE_STATE_MODE:-completed}" == running ]]; then
-    printf 'schema_version=1\nunit=ultimate-updater-update-node-node2-failure\ntarget=node-node2\nstate=running\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=\nexit_code=\ntype=update\nsource=remote\ninteractive=false\n'
+    printf 'schema_version=1\nunit=ultimate-updater-update-node-node2-failure\ntarget=node-node2\nstate=running\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=\nexit_code=\ntype=update\nsource=remote\ninteractive=false\n\n__UU_SYSTEMD_STATUS__\nquery=failed\n'
   else
-    printf 'schema_version=1\nunit=ultimate-updater-update-node-node2-failure\ntarget=node-node2\nstate=completed\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=2026-09-22T10:00:09Z\nexit_code=0\ntype=update\nsource=remote\ninteractive=false\n'
+    printf 'schema_version=1\nunit=ultimate-updater-update-node-node2-failure\ntarget=node-node2\nstate=completed\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=2026-09-22T10:00:09Z\nexit_code=0\ntype=update\nsource=remote\ninteractive=false\n\n__UU_SYSTEMD_STATUS__\nquery=not-needed\n'
   fi
 elif [[ "$command" == *"status.json" ]]; then
   cat "$REMOTE_STATUS"
@@ -82,6 +92,7 @@ run_failure() {
     UU_STATUS_MODEL_FILE="$WORK_DIR/local/status.json" \
     UU_STATUS_MODEL_SCRIPT="$WORK_DIR/local/status-model.sh" \
     UU_CHECK_CLI="$WORK_DIR/local/ultimate-updater" \
+  UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf" \
     UU_REMOTE_JOB_STATE_DIR="$jobs/remote" PATH="$WORK_DIR/bin:$PATH" \
     "$WORK_DIR/local/job-runner.sh" run-global "$unit" "$WORK_DIR/update-fails.sh"
   local rc=$?
@@ -112,7 +123,7 @@ targets = {item["id"]: item for item in payload["targets"]}
 assert {"host:node1", "101", "host:node2", "200", "201", "external-linux"} <= set(targets)
 assert targets["host:node2"]["last_update"]["status"] == "success"
 assert targets["200"]["last_update"]["status"] == "success"
-assert targets["201"]["last_update"] == {"status": "failed", "timestamp": "2026-09-22T10:00:07Z", "exit_code": 42}
+assert targets["201"]["last_update"] == {"status": "failed", "timestamp": "2026-09-22T10:00:07Z", "exit_code": 42, "run_id": "ultimate-updater-update-all-failure"}
 PY
 notification=$(STATUS_MODEL_FILE="$WORK_DIR/local/status.json" \
   bash -c 'source "$1"; STATUS_MODEL_RENDER_NOTIFICATION "$2" update' _ \

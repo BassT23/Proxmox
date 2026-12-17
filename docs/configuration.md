@@ -120,12 +120,45 @@ only the guest's scripts instead of the built-in package-manager update.
 trimming on supported ext4 nodes. Exit tracking can run configured commands
 from `/etc/ultimate-updater/exit` after success or failure.
 
+`EXTRA_GLOBAL` is the master switch for the optional service-specific update
+integrations. `DOCKER_COMPOSE` enables the Docker Compose updater, and
+`COMPOSE_PATH` selects its search root (default `/home`). It recognizes
+`compose.yaml`, `compose.yml`, `docker-compose.yaml`, and
+`docker-compose.yml`; each containing directory is processed once, including
+paths with spaces. A working Compose v2 plugin is preferred. A validated
+Compose v1 executable is used only when v2 is unavailable or fails its
+capability check; a deployment failure does not trigger a second v1 attempt.
+For each project the updater checks command results and stops at the failed
+step. A deployment failure skips cleaning to retain possible recovery
+resources. Compose is not installed, repaired, or migrated automatically.
+
+`DOCKER_CLEANUP` defaults to `true` and independently controls cleanup after
+all discovered Compose projects update successfully. Cleanup uses one
+`docker system prune -a` operation across the entire Docker target: it can
+remove stopped containers, unused networks and images, and unused build cache,
+including resources unrelated to the projects just updated. Setting it to
+`false` leaves Compose project updates enabled but runs no prune command.
+
+`DOCKER_CLEANUP_VOLUMES` defaults to `false` and only takes effect when both
+`DOCKER_COMPOSE` and `DOCKER_CLEANUP` are `true`. Enabling it adds Docker's
+`--volumes` option, which prunes unused anonymous volumes; it does not select
+named volumes. Data in an unused anonymous volume may be permanently removed.
+Existing installations receive the same missing-value defaults (`true` and
+`false`) during configuration merge, while any explicitly stored values are
+preserved. The Web UI disables dependent controls without clearing their saved
+values. Review the global cleanup scope before enabling it. See the [Docker
+system prune reference](https://docs.docker.com/reference/cli/docker/system/prune/)
+for the engine's documented behavior.
+
 ## Web UI settings
 
 The Web UI port and HTTPS settings live in the root-owned
 `/etc/ultimate-updater/web-ui.conf`. The default port is `8765`. Use the
 provided CLI setter to change it, then restart
-`ultimate-updater-web.service`. `WEB_UI_ENABLED=false` in the same file keeps
-the installer from enabling or starting the service. See [Web UI](web-ui.md).
+`ultimate-updater-web.service`. `WEB_UI_ENABLED` defaults to `true`; setting
+it to `false` makes the installer skip port validation and service
+enable/start/restart. It does not stop an already running service and does not
+disable the CLI or job runner. See [Installation](installation.md) and
+[Web UI](web-ui.md).
 
 Related: [Checks and updates](checks-and-updates.md), [Advanced operation](advanced.md).

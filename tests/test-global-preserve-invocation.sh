@@ -35,7 +35,8 @@ target = payload["targets"][0]
 target["updates"]["available"] = 0
 target["last_update"] = {
     "status": "success", "timestamp": "2026-09-25T10:00:01Z",
-    "exit_code": 0, "pending_before": 1
+    "exit_code": 0, "pending_before": 1,
+    "run_id": os.environ.get("UU_UPDATE_RUN_ID")
 }
 with open(path, "w", encoding="utf-8") as output:
     json.dump(payload, output)

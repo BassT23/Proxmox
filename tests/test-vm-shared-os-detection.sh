@@ -23,7 +23,7 @@ timeout() { shift; "$@"; }
 qm() {
   case "${1:-}" in
     status) printf 'status: running\n' ;;
-    config) printf 'ostype: win11\n' ;;
+    config) printf 'ostype: win11\nagent: enabled=1\n' ;;
     agent) [[ "${2:-}" == 950 && "${3:-}" == ping ]] ;;
     *) return 2 ;;
   esac

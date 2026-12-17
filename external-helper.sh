@@ -10,6 +10,27 @@ HELPER_VERSION=1
 CONFIG_PATH=/etc/ultimate-updater/external.conf
 APT_COUNT_SCRIPT=${UU_APT_COUNT_SCRIPT:-/usr/local/lib/ultimate-updater/apt-count.py}
 APT_COUNT_SHELL_SCRIPT=${UU_APT_COUNT_SHELL_SCRIPT:-/usr/local/lib/ultimate-updater/apt-count.sh}
+APT_DPKG_LOCK_TIMEOUT=60
+APT_INDEX_REFRESH_TIMEOUT=120
+
+apt_run() {
+  UU_APT_RUN_PHASE=$1
+  shift
+  if [ "${1:-}" = update ]; then
+    if timeout "$APT_INDEX_REFRESH_TIMEOUT" /usr/bin/apt-get \
+      -o "DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT" "$@"; then
+      return 0
+    else
+      UU_APT_RUN_RC=$?
+    fi
+  elif /usr/bin/apt-get -o "DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT" "$@"; then
+    return 0
+  else
+    UU_APT_RUN_RC=$?
+  fi
+  printf 'UU_APT_FAILURE phase=%s exit_code=%s\n' "$UU_APT_RUN_PHASE" "$UU_APT_RUN_RC" >&2
+  return "$UU_APT_RUN_RC"
+}
 
 usage() {
   printf 'Usage: %s version | status | apt-refresh | config-read | config-write | update\n' "$0" >&2
@@ -74,7 +95,14 @@ detect_os() {
 }
 
 apt_status() {
-  DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1 || return $?
+  refresh_output=
+  if refresh_output=$(DEBIAN_FRONTEND=noninteractive apt_run apt-index-refresh update -y 2>&1); then
+    :
+  else
+    UU_APT_STATUS_RC=$?
+    [ -z "$refresh_output" ] || printf '%s\n' "$refresh_output" >&2
+    return "$UU_APT_STATUS_RC"
+  fi
   if [ -r "$APT_COUNT_SHELL_SCRIPT" ]; then
     APT_COUNT_PYTHON_SCRIPT="$APT_COUNT_SCRIPT" sh "$APT_COUNT_SHELL_SCRIPT"
   elif [ -r "$APT_COUNT_SCRIPT" ]; then
@@ -90,7 +118,14 @@ apt_refresh() {
     printf 'external-helper: apt refresh requires root\n' >&2
     return 70
   }
-  DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1
+  refresh_output=
+  if refresh_output=$(DEBIAN_FRONTEND=noninteractive apt_run apt-index-refresh update -y 2>&1); then
+    return 0
+  else
+    UU_APT_STATUS_RC=$?
+    [ -z "$refresh_output" ] || printf '%s\n' "$refresh_output" >&2
+    return "$UU_APT_STATUS_RC"
+  fi
 }
 
 dnf_status() {
@@ -103,21 +138,21 @@ dnf_status() {
 
 update_apt() {
   if [ "${UU_EFFECTIVE_HEADLESS:-false}" = true ]; then
-    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update
-    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get \
+    DEBIAN_FRONTEND=noninteractive apt_run apt-index-refresh update
+    DEBIAN_FRONTEND=noninteractive apt_run apt-upgrade \
       -o Dpkg::Options::=--force-confdef \
       -o Dpkg::Options::=--force-confold \
       dist-upgrade -y
-    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get --purge autoremove -y
-    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get autoclean -y
+    DEBIAN_FRONTEND=noninteractive apt_run autoremove --purge autoremove -y
+    DEBIAN_FRONTEND=noninteractive apt_run autoclean autoclean -y
   else
-    /usr/bin/apt-get update
-    /usr/bin/apt-get \
+    apt_run apt-index-refresh update
+    apt_run apt-upgrade \
       -o Dpkg::Options::=--force-confdef \
       -o Dpkg::Options::=--force-confold \
       dist-upgrade -y
-    /usr/bin/apt-get --purge autoremove -y
-    /usr/bin/apt-get autoclean -y
+    apt_run autoremove --purge autoremove -y
+    apt_run autoclean autoclean -y
   fi
 }
 

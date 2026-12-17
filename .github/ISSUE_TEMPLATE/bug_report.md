@@ -18,8 +18,11 @@ Steps to reproduce the behavior:
 4. See error
 
 **Debug output**
-- set DEBUG in config file to `true` and run the updater again
-- post output here
+- Enable `DEBUG=true` only when it is safe to reproduce the issue; do not
+  rerun a mutating operation on a production system solely to collect debug
+  output.
+- Attach only relevant, redacted lines. Remove passwords, tokens, private
+  keys, cookies, mail credentials, and unrelated host details.
 
 **Expected behavior**
 A clear and concise description of what you expected to happen.
@@ -27,12 +30,14 @@ A clear and concise description of what you expected to happen.
 **Screenshots**
 If applicable, add screenshots to help explain your problem.
 
-**VM/LXC (please complete the following information):**
- - OS: [e.g. iOS]
- - Version [e.g. 22]
+**Target (please complete the following information):**
+ - Type: [e.g. Proxmox node, LXC, VM, External]
+ - Guest OS and version: [e.g. Debian 13, Ubuntu 24.04, Windows Server 2025]
+ - Package manager/transport, if known: [e.g. APT, APK, SSH, QEMU Guest Agent]
 
-**Used Version
-output of ```update status```
+**Ultimate Updater version**
+- Product version, branch, and short commit/build identity:
+- Relevant output of `update status`:
 
 **Additional context**
 Add any other context about the problem here.

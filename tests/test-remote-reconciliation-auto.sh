@@ -52,6 +52,14 @@ printf '%s\n' "${!#}" >> "$SSH_LOG"
 bash -c "${!#}"
 EOF
 chmod 750 "$WORK_DIR/bin/ssh"
+cat > "$WORK_DIR/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${1:-}" == show ]] || exit 2
+printf '%s\n' 'ActiveState=active' 'LoadState=loaded' 'SubState=running' \
+  'MainPID=1234' 'Result=success' 'ExecMainCode=unknown' 'ExecMainStatus=0'
+EOF
+chmod 750 "$WORK_DIR/bin/systemctl"
 export PATH="$WORK_DIR/bin:$PATH"
 export SSH_LOG="$WORK_DIR/ssh.log"
 
@@ -131,7 +139,13 @@ UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_REMOTE_JOB_STATE_DIR="$WORK_DIR/jobs/remote
 # A running remote job remains pending and does not trigger a capture import.
 make_remote_job ultimate-updater-update-986-running running ''
 run_status
-grep -Fxq 'status_refresh=pending' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-running.ref"
+if ! grep -Fxq 'status_refresh=pending' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-running.ref"; then
+  printf 'running remote job unexpectedly became terminal:\n' >&2
+  cat "$WORK_DIR/jobs/remote/ultimate-updater-update-986-running.ref" >&2
+  cat "$WORK_DIR/jobs/remote/ultimate-updater-update-986-running.state" >&2
+  cat "$WORK_DIR/ssh.log" >&2
+  exit 1
+fi
 test -e "$REMOTE_DIR"
 [[ $(wc -l < "$WORK_DIR/import.log") -eq 1 ]]
 

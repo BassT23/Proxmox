@@ -5,14 +5,18 @@
 ## Check
 
 A check discovers update state and is read-only as far as technically
-possible. It must never reboot a VM. Depending on the lifecycle settings, a
-stopped or paused guest may be started or resumed temporarily; the original
-state is restored after success or failure.
+possible. Package-index metadata may be refreshed where the package manager
+requires it; package installation and reboot are not part of a check. It must
+never reboot a VM. Depending on the selected check lifecycle mode and
+configuration, a stopped or paused guest may be started or resumed
+temporarily; the original state is restored only after the updater verifies
+that it owns the lifecycle transition and can restore it safely.
 
 Checks report reachability, operating system, updater, update counts,
 reboot-required state, and errors. A failed target remains visible as a
 target error; other targets continue according to the configured error
-policy.
+policy. A full check with partial failures is reported as completed with
+warnings, not as a clean all-target success.
 
 In the Web UI, a running Check uses **Live output**. The view is read-only and
 does not provide an input channel. The complete output remains available in
@@ -51,12 +55,34 @@ success: the job ends non-zero and is shown as failed, with the specific
 cause retained in the terminal and full log. `Continue after errors` permits
 later targets to run but does not hide a failure from the final result.
 
+Snapshot and backup are optional protection, not prerequisites for every
+update. Only `BACKUP=true` authorizes a Proxmox backup; `BACKUP=false` is an
+absolute prohibition. Unsupported snapshots are informational. A real
+snapshot or configured-backup error follows the configured continue policy
+only if the guest is subsequently verified operational. An unsafe or
+unverified guest lifecycle always blocks package mutation, regardless of
+`Continue after errors`.
+
 ## Output semantics
 
 APT-like paths can report separate security and normal counts. A total-only
 updater reports `Updates: X`; it does not pretend that the total is normal
 updates or display an unsupported security split. `Unknown` means a supported
-classification could not be determined for that run.
+classification could not be determined for that run. Invalidated, stale,
+offline, unchecked, and incomplete package observations are not presented as
+current counts or included as known values in partial overview totals.
+
+| Outcome | Meaning |
+| --- | --- |
+| **Up to date** | The Web UI labels a completed single-target Update with the compatible no-op exit code 10 as **Up to date**. The exit code is unchanged; checks continue to report their validated counts. |
+| **Skipped** | Policy, selection, lifecycle, or another neutral rule intentionally did not perform the requested work. |
+| **Unsupported** | The target or operation has no supported capability; this is not a successful package mutation. |
+| **Failed** | A required operation failed or a safety condition could not be verified. |
+| **Completed with warnings** | Work completed with a reportable partial failure, such as a full check with target errors or an optional snapshot, backup, or extra-update error that the configured policy allowed the run to continue past. An unsafe or unverified guest lifecycle remains a failure, not a warning-only result. |
+
+After a guest or node is rebooted, run a new check to refresh the
+`reboot_required` observation. The reboot action does not invent a fresh
+package observation or silently clear that status.
 
 ## CLI examples
 

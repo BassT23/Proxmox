@@ -9,6 +9,13 @@ The Web UI is served by `ultimate-updater-web.service` and listens on port
 https://<proxmox-node>:8765/
 ```
 
+The Web UI service is optional. `WEB_UI_ENABLED` in
+`/etc/ultimate-updater/web-ui.conf` defaults to `true`. When set to `false`,
+the installer does not validate the UI port or enable, start, or restart the
+service; it also does not stop a service that is already running. The CLI,
+scheduler, and updater job runner do not require the Web UI service. See
+[Installation](installation.md) for the headless setup behavior.
+
 It uses the Proxmox-managed certificate when available, accepts TLS 1.2 or
 newer, and can use an explicitly configured certificate pair. If automatic
 HTTPS has no usable certificate, the documented transition fallback is HTTP;
@@ -216,6 +223,12 @@ restricted targets block the action.
 This manual action is separate from `REBOOT_IF_NEEDED`: that setting controls
 reboot handling in the Update path, while **Reboot now** is an explicit action
 started from target details.
+
+The reboot job reports success only after the Proxmox task is terminal, the
+guest boot identity has changed, and the supported readiness probe succeeds.
+The reboot-required badge reflects the last successful package check; after
+the reboot completes, run a new check to refresh that status. The Web UI does
+not treat the reboot request alone as a fresh package observation.
 
 ## Authentication and service control
 

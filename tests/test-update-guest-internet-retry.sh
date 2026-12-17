@@ -14,7 +14,10 @@ extract_function() {
   ' "$source_file"
 }
 
-extract_function "$ROOT_DIR/target-runtime.sh" UU_RETRY_READONLY_PROBE > "$WORK_DIR/functions.sh"
+extract_function "$ROOT_DIR/target-runtime.sh" UU_SHELL_QUOTE_POSIX > "$WORK_DIR/functions.sh"
+extract_function "$ROOT_DIR/target-runtime.sh" UU_CONNECTIVITY_PROBE_COMMAND >> "$WORK_DIR/functions.sh"
+extract_function "$ROOT_DIR/target-runtime.sh" UU_CONNECTIVITY_CLASSIFY_FAILURE >> "$WORK_DIR/functions.sh"
+extract_function "$ROOT_DIR/target-runtime.sh" UU_RETRY_READONLY_PROBE >> "$WORK_DIR/functions.sh"
 for function_name in \
   UPDATE_GUEST_INTERNET_COMMAND \
   UPDATE_GUEST_INTERNET_PCT \

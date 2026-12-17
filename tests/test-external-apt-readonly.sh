@@ -51,11 +51,13 @@ FAKE_APT
 
 cat > "$WORK_DIR/fake-bin/apt-get" <<'FAKE_APT_GET'
 #!/bin/bash
-if [[ "${1:-}" == update ]]; then
-  printf 'refresh\n' >> "${APT_REFRESH_LOG:?}"
-  [[ "${APT_REFRESH_FAIL:-false}" == true ]] && exit 99
-  exit 0
-fi
+for argument in "$@"; do
+  if [[ "$argument" == update ]]; then
+    printf 'refresh\n' >> "${APT_REFRESH_LOG:?}"
+    [[ "${APT_REFRESH_FAIL:-false}" == true ]] && exit 99
+    exit 0
+  fi
+done
 if [[ "${APT_MODE:-updates}" == error ]]; then exit 7; fi
 if [[ "${APT_MODE:-updates}" == updates ]]; then
   printf 'Inst fixture (1.0) [1.0]\n'
@@ -102,8 +104,9 @@ chmod 755 "$WORK_DIR/fake-bin/dnf"
 touch "$WORK_DIR/identity"
 
 grep -Fq 'UU_APT_COUNT_COMMAND' "$ROOT_DIR/external-apt.sh"
-grep -Fq 'apt-get update -y >/dev/null 2>&1' "$ROOT_DIR/target-runtime.sh"
-awk '/update_apt\(\)/{update=1} update && /apt-get update/{found=1} END{exit(found ? 0 : 1)}' \
+grep -Fq 'apt-get -o DPkg::Lock::Timeout=60 update -y' "$ROOT_DIR/target-runtime.sh"
+grep -Fq 'timeout 120' "$ROOT_DIR/target-runtime.sh"
+awk '/apt_run apt-index-refresh update/{found=1} END{exit(found ? 0 : 1)}' \
   "$ROOT_DIR/external-helper.sh"
 
 cat > "$WORK_DIR/targets.conf" <<CONFIG
@@ -234,7 +237,8 @@ import sys
 
 target = json.load(open(sys.argv[1], encoding="utf-8"))["targets"][0]
 assert target["updates"]["available"] is None
-assert target["error"]["code"] == "APT_CHECK_FAILED"
+assert target["error"]["code"] == "REMOTE_COMMAND_FAILED", target
+assert "phase=apt-index-refresh rc=99" in target["error"]["message"], target
 PY
 run_check timeout updates 1 offline
 [[ ! -e "$WORK_DIR/mutation" ]]

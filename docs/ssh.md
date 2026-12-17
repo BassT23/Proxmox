@@ -31,6 +31,13 @@ Without an override, nodes use their cluster address and global SSH defaults.
 VMs use a matching legacy profile when present or fall back to QGA/default
 resolution.
 
+For cluster nodes, the canonical Proxmox node name determines local/remote
+identity and guest ownership. The resolved SSH host, address, port, and
+identity file are transport details only. An override may change where SSH
+connects, but cannot change the canonical node assigned to a target. The
+updater does not infer node identity from `hostname -i`, interface ordering,
+or an address match; an ambiguous mapping is rejected.
+
 Older installations may have `/etc/ultimate-updater/VMs/<VMID>` files with
 `IP`, `USER`, `SSH_VM_PORT`, and `SSH_START_DELAY_TIME`. These are internal VM
 profiles, not External targets, and are not copied into `targets.conf`.

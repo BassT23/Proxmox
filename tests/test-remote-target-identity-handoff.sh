@@ -67,6 +67,7 @@ set -euo pipefail
 command=${!#}
 case "$command" in
   *'.state'*) UU_FAKE_REMOTE=true bash -c "$command" ;;
+  *'os.lstat'*) printf 'present\n' ;;
   *'status.json'*) cat "$REMOTE_STATUS" ;;
   *'post-update-status.rc'*) printf '0\n' ;;
   *'rm -rf'*) : ;;

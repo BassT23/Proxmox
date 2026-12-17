@@ -147,6 +147,15 @@ operation=uu-op-20261211T120001000000000-112-12; run_lxc 112 unchanged ok "$oper
 [[ "$(<"$WORK_DIR/112.rc")" == 124 ]]
 guard="$WORK_DIR/ultimate-updater-reboot-112-fixture/jobs/proxmox-task-guards/target-112.json"
 [[ "$(read_guard "$guard" state)" == task-completed && "$(read_guard "$guard" verification_state)" == pending ]]
+# A later normal status reconciliation can recover the same terminal task once
+# a fresh lifecycle probe observes a new guest boot marker.
+UU_JOB_STATE_DIR="$WORK_DIR/ultimate-updater-reboot-112-fixture/jobs" \
+  UU_PROXMOX_TASK_GUARD_DIR="$WORK_DIR/ultimate-updater-reboot-112-fixture/jobs/proxmox-task-guards" \
+  UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
+  bash -c '. "$1/target-runtime.sh"; PROXMOX_TASK_GUARD_RECONCILE lxc 112 "" node1 lxc-b' \
+  _ "$ROOT_DIR"
+[[ "$(read_guard "$guard" verification_state)" == guest-ready ]]
+[[ "$(read_guard "$guard" guest_boot_marker)" == lxc-b ]]
 operation=uu-op-20261211T120002000000000-113-13; run_lxc 113 unsafe ok "$operation"
 [[ "$(<"$WORK_DIR/113.rc")" == 44 ]]
 if grep -Fq 'pct reboot 113' "$FIXTURE_COMMANDS"; then exit 1; fi

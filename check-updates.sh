@@ -42,11 +42,12 @@ else
   REFRESH_APT_PACKAGE_LISTS() {
     local refresh_output refresh_rc
     refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
-      env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1)
+      env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y 2>&1)
     refresh_rc=$?
     if [[ "$refresh_rc" -ne 0 ]]; then
       SECURITY_APT_UPDATES=null; NORMAL_APT_UPDATES=null; APT_COUNTS_TOTAL=null
-      [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
+      printf 'UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh exit_code=%s\n' "$refresh_rc" >&2
+      [[ -z "$refresh_output" ]] || printf '%s\n' "$refresh_output" >&2
       return "$refresh_rc"
     fi
     [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] && printf '%s\n' "$refresh_output"
@@ -123,7 +124,7 @@ except Exception:
       # non-root SSH users fail-closed unless their existing non-interactive
       # sudo policy explicitly permits apt-get update.
       # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-      refresh_command='if [ "$(id -u)" -eq 0 ]; then if refresh_output=$(DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; elif command -v sudo >/dev/null 2>&1; then if refresh_output=$(sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; else refresh_rc=126; refresh_output="non-root check requires non-interactive sudo for apt-get update"; fi; if [ "$refresh_rc" -ne 0 ]; then printf "UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh rc=%s\\n%s\\n" "$refresh_rc" "$refresh_output" >&2; exit "$refresh_rc"; fi'
+      refresh_command='if [ "$(id -u)" -eq 0 ]; then if refresh_output=$(timeout 120 env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; elif command -v sudo >/dev/null 2>&1; then if refresh_output=$(timeout 120 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; else refresh_rc=126; refresh_output="non-root check requires non-interactive sudo for apt-get update"; fi; if [ "$refresh_rc" -ne 0 ]; then printf "UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh rc=%s\\n%s\\n" "$refresh_rc" "$refresh_output" >&2; exit "$refresh_rc"; fi'
     fi
     if [[ ! -f "$shell_script" ]]; then
       python_encoded=$(base64 -w0 "$python_script") || return 1
@@ -677,30 +678,29 @@ PUBLISH_CHECK_OUTPUT() {
 # established semantics.
 GUEST_INTERNET_PREFLIGHT_COMMAND() {
   local executable="${EXE_FOR_INTERNET_CHECK:-ping}" url="${CHECK_URL:-}"
-  local executable_q url_q
-  [[ -n "$url" ]] || return 1
-  printf -v executable_q '%q' "$executable"
-  printf -v url_q '%q' "$url"
-  # Keep the guest probe alive while pct tears down its PTY.  BusyBox ash may
-  # otherwise inherit a SIGHUP and report 129 even when connectivity is fine.
-  # shellcheck disable=SC2016
-  printf 'trap "" HUP; %s -q -c1 %s >/dev/null 2>&1; rc=$?; exit "$rc"' "$executable_q" "$url_q"
+  UU_CONNECTIVITY_PROBE_COMMAND "$executable" "$url" true
 }
 
 # shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
 GUEST_INTERNET_PREFLIGHT_PCT() {
-  local command
+  local command output command_rc=0
   command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
-  UU_CHECK_PCT_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
-    RUN_PCT_COMMAND "$1" sh -c "$command"
+  output=$(UU_CHECK_PCT_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
+    RUN_PCT_COMMAND "$1" sh -c "$command" 2>&1) || command_rc=$?
+  if [[ "$command_rc" -eq 0 ]]; then return 0; fi
+  UU_CONNECTIVITY_CLASSIFY_FAILURE pct "$command_rc" "$output"
+  return "$command_rc"
 }
 
 # shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
 GUEST_INTERNET_PREFLIGHT_SSH() {
-  local command
+  local command output command_rc=0
   command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
-  UU_CHECK_SSH_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
-    RUN_SSH_COMMAND "$1" "$2" "$3" "$command"
+  output=$(UU_CHECK_SSH_COMMAND_TIMEOUT="${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" \
+    RUN_SSH_COMMAND "$1" "$2" "$3" "$command" 2>&1) || command_rc=$?
+  if [[ "$command_rc" -eq 0 ]]; then return 0; fi
+  UU_CONNECTIVITY_CLASSIFY_FAILURE ssh "$command_rc" "$output"
+  return "$command_rc"
 }
 
 # shellcheck disable=SC2329  # invoked by GUEST_INTERNET_PREFLIGHT_RETRY
@@ -708,7 +708,14 @@ GUEST_INTERNET_PREFLIGHT_QGA() {
   local command
   command=$(GUEST_INTERNET_PREFLIGHT_COMMAND) || return 1
   QEMU_GUEST_EXEC_READONLY "$1" --timeout "${UU_GUEST_PREFLIGHT_TIMEOUT:-5}" -- bash -c "$command"
-  [[ "$QEMU_EXEC_TRANSPORT_RC" -eq 0 && "$QEMU_EXEC_EXITCODE" -eq 0 ]]
+  if [[ "$QEMU_EXEC_TRANSPORT_RC" -eq 0 && "$QEMU_EXEC_EXITCODE" -eq 0 ]]; then
+    return 0
+  fi
+  local command_rc="${QEMU_EXEC_TRANSPORT_RC:-1}"
+  [[ "$QEMU_EXEC_TRANSPORT_RC" -eq 0 ]] && command_rc="${QEMU_EXEC_EXITCODE:-1}"
+  UU_CONNECTIVITY_CLASSIFY_FAILURE qga "$command_rc" \
+    "${QEMU_EXEC_STDOUT:-}${QEMU_EXEC_STDERR:-}${QEMU_EXEC_OUTPUT:-}" "${QEMU_EXEC_ERROR_CLASS:-}"
+  return "$command_rc"
 }
 
 # A guest can be reachable while its network namespace, DNS, or route is still
@@ -716,14 +723,27 @@ GUEST_INTERNET_PREFLIGHT_QGA() {
 # lifecycle or package-count command.  The attempt count and delay are shared
 # with update.sh through target-runtime.sh.
 GUEST_INTERNET_PREFLIGHT_RETRY() {
-  local probe="${1:-}"
+  local probe="${1:-}" command_rc=0
   shift || true
   [[ -n "$probe" ]] || return 1
   declare -F "$probe" >/dev/null 2>&1 || return 1
   declare -F GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null 2>&1 || return 1
   # Missing/invalid local connectivity configuration is not transient and
   # must not cause a second guest contact attempt.
-  GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null || return 1
+  GUEST_INTERNET_PREFLIGHT_COMMAND >/dev/null || command_rc=$?
+  if [[ "$command_rc" -ne 0 ]]; then
+    if [[ "$command_rc" -eq 2 ]]; then
+      UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CONFIGURATION_INVALID
+      UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity-check address is empty or invalid.'
+    else
+      UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_UNCLASSIFIED
+      UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity probe could not be prepared.'
+    fi
+    # shellcheck disable=SC2034 # consumed by GUEST_CONNECTIVITY_FAILURE
+    UU_CONNECTIVITY_ERROR_RC="$command_rc"
+    UU_CONNECTIVITY_REACHABLE=null
+    return 1
+  fi
   UU_RETRY_READONLY_PROBE "$probe" "$@"
 }
 
@@ -739,9 +759,41 @@ CHECK_GLOBAL_INTERNET_REQUIRED() {
 
 CHECK_GLOBAL_INTERNET() {
   local timeout_seconds="${UU_GLOBAL_INTERNET_TIMEOUT:-10}"
+  local executable="${EXE_FOR_INTERNET_CHECK:-ping}" command_rc=0
   [[ "$timeout_seconds" =~ ^[0-9]+$ && "$timeout_seconds" -gt 0 ]] || timeout_seconds=10
-  timeout --kill-after=2s "$timeout_seconds" \
-    wget -q --spider "${CHECK_URL:-}" >/dev/null 2>&1
+  CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_FAILED
+  CHECK_GLOBAL_INTERNET_ERROR_RC=unknown
+  CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The configured connectivity probe returned failure; this alone does not establish that DNS or general Internet access is unavailable.'
+  if [[ -z "${CHECK_URL:-}" ]]; then
+    CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_CONFIGURATION_INVALID
+    CHECK_GLOBAL_INTERNET_ERROR_RC=2
+    CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The configured connectivity-check address is empty.'
+    return 2
+  fi
+  if ! command -v "$executable" >/dev/null 2>&1; then
+    CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_PROBE_UNAVAILABLE
+    CHECK_GLOBAL_INTERNET_ERROR_RC=127
+    CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The configured connectivity probe program is not available on the host.'
+    return 127
+  fi
+  if ! command -v timeout >/dev/null 2>&1; then
+    CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_CHECK_UNCLASSIFIED
+    CHECK_GLOBAL_INTERNET_ERROR_RC=127
+    CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The timeout utility required to bound the host connectivity probe is unavailable.'
+    return 127
+  fi
+  if timeout --kill-after=2s "$timeout_seconds" "$executable" -q -c1 \
+    "$CHECK_URL" >/dev/null 2>&1; then
+    return 0
+  else
+    command_rc=$?
+  fi
+  CHECK_GLOBAL_INTERNET_ERROR_RC="$command_rc"
+  if [[ "$command_rc" -eq 124 ]]; then
+    CHECK_GLOBAL_INTERNET_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    CHECK_GLOBAL_INTERNET_ERROR_MESSAGE='The configured host connectivity probe timed out; its result is unknown.'
+  fi
+  return "$command_rc"
 }
 
 # Wait for bootup / reboot
@@ -1651,17 +1703,25 @@ CHECK_CONTAINER_FAILURE() {
 
 GUEST_CONNECTIVITY_FAILURE() {
   local kind="$1" target="$2"
-  local message="${3:-Internet connectivity check failed for $kind $target}"
   local transport="${4:-pct}"
+  local error_code="${UU_CONNECTIVITY_ERROR_CODE:-CONNECTIVITY_FAILED}"
+  local detail="${UU_CONNECTIVITY_ERROR_MESSAGE:-The configured connectivity probe failed; DNS versus packet/connectivity failure could not be determined.}"
+  local message="${kind} $target connectivity check failed: $detail"
+  local reachable="${UU_CONNECTIVITY_REACHABLE:-null}"
+  if declare -F STATUS_MODEL_DIAGNOSTIC >/dev/null 2>&1; then
+    STATUS_MODEL_DIAGNOSTIC "CONNECTIVITY_CHECK_FAILURE target=${kind,,}:$target transport=$transport code=$error_code exit_code=${UU_CONNECTIVITY_ERROR_RC:-unknown} reachable=$reachable"
+  fi
   if [[ "${INITIAL_INVENTORY:-false}" == true ]]; then
-    STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" false "${OS:-unknown}" "" "null" "null" \
-      not_checked NETWORK_UNAVAILABLE "$message; package check skipped" \
+    STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" "$reachable" "${OS:-unknown}" "" "null" "null" \
+      not_checked "$error_code" "$message; package check skipped" \
       "${STATUS_MODEL_NODE:-$HOSTNAME}" "${STATUS_MODEL_GUEST_NAME:-}"
+    printf '⚠ %s; package check skipped.\n' "$message" >&2
     return 0
   fi
-  STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" false "${OS:-unknown}" "" "null" "null" \
-    error CONNECTIVITY_FAILED "$message; package check skipped" \
+  STATUS_MODEL_RECORD "$target" "${kind,,}" "$transport" "$reachable" "${OS:-unknown}" "" "null" "null" \
+    error "$error_code" "$message; package check skipped" \
     "${STATUS_MODEL_NODE:-$HOSTNAME}" "${STATUS_MODEL_GUEST_NAME:-}"
+  printf '⚠ %s; package check skipped.\n' "$message" >&2
   CHECK_FAILURE=1
   return 1
 }
@@ -1902,72 +1962,30 @@ CHECK_GUEST_LIFECYCLE_SSH_PROBE() {
     ip="${INTERNAL_SSH_HOST:-$ip}"; user="${INTERNAL_SSH_USER:-$user}"; port="${INTERNAL_SSH_PORT:-$port}"
     INTERNAL_SSH_USE_IDENTITY
   fi
-  printf -v quoted "'${script//\'/\'\\\'\'}'"
+  declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || return 78
+  quoted=$(UU_SHELL_QUOTE_POSIX "$script") || return 78
   RUN_SSH_COMMAND "$ip" "$port" "$user" "sh -c $quoted"
 }
 
 CHECK_GUEST_LIFECYCLE_PROBE() {
-  local kind="$1" target="$2" status="" output="" rc=0 script powershell_probe encoded qga_rc=1
-  local is_windows=false ssh_configured=false ssh_state=1
-  script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || return 44
-  if [[ "$kind" == lxc ]]; then
-    status=$(timeout 10 pct status "$target" 2>/dev/null) || return 44
-    [[ "$status" == 'status: running' ]] || return 41
-    output=$(timeout 15 pct exec "$target" -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c "$script" 2>&1) || rc=$?
-  elif [[ "$kind" == vm ]]; then
-    status=$(timeout 10 qm status "$target" 2>/dev/null) || return 44
-    [[ "$status" == 'status: running' ]] || return 41
-    if VM_IS_WINDOWS "$target"; then
-      is_windows=true
-      powershell_probe='$ErrorActionPreference="Stop"; $os=Get-CimInstance Win32_OperatingSystem; if (-not $os) { exit 44 }; $boot=$os.LastBootUpTime.ToUniversalTime().Ticks; try { $event=Get-WinEvent -FilterHashtable @{LogName="System"; Id=1074; StartTime=$os.LastBootUpTime} -MaxEvents 1 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound") { $event=$null } else { exit 44 } }; if ($event) { Write-Output "UU_GUEST_UNSAFE|windows|shutdown-requested"; exit 41 }; Write-Output "UU_GUEST_READY|windows|$boot"'
-      encoded=$(printf '%s' "$powershell_probe" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())') || return 44
-    fi
-    [[ -f "$LOCAL_FILES/VMs/$target" ]] && ssh_configured=true
-    if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
-      if INTERNAL_SSH_TARGET_STATE vm "$target"; then
-        ssh_state=0
-        ssh_configured=true
-      else
-        ssh_state=$?
-        case "$ssh_state" in
-          1) ssh_configured=false ;;
-          3) ;;
-          *) return 44 ;;
-        esac
-      fi
-    fi
-    if [[ "$ssh_configured" == true ]]; then
-      if [[ "${is_windows:-false}" == true ]]; then
-        output=$(CHECK_GUEST_LIFECYCLE_SSH_PROBE "$target" "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded") || rc=$?
-      else
-        output=$(CHECK_GUEST_LIFECYCLE_SSH_PROBE "$target" "$script") || rc=$?
-      fi
-    else
-      timeout 5 qm agent "$target" ping >/dev/null 2>&1 && qga_rc=0
-      [[ "$qga_rc" -eq 0 ]] || return 44
-      if [[ "${is_windows:-false}" == true ]]; then
-        QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- powershell.exe -NoLogo -NoProfile \
-          -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded"
-      else
-        QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- sh -c "$script"
-      fi
-      if [[ "$QEMU_EXEC_TRANSPORT_RC" == 0 ]]; then
-        output="$QEMU_EXEC_STDOUT${QEMU_EXEC_STDERR:+$'\n'$QEMU_EXEC_STDERR}"
-        rc="${QEMU_EXEC_EXITCODE:-1}"
-      else
-        output="$QEMU_EXEC_OUTPUT"; rc="$QEMU_EXEC_TRANSPORT_RC"
-      fi
-    fi
+  local kind="$1" target="$2" required_transport="${3:-auto}" output rc=44 marker transport
+  if output=$(PROXMOX_GUEST_LIFECYCLE_PROBE "$kind" "$target" "$required_transport"); then
+    rc=0
   else
-    return 2
+    rc=$?
   fi
-  [[ -n "$output" ]] && printf '%s\n' "$output"
-  [[ "$rc" -eq 0 ]] || { [[ "$rc" == 41 ]] && return 41; return 44; }
-  grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
+  [[ "$rc" == 0 ]] || { printf '%s\n' "$output"; return "$rc"; }
+  marker=$(awk -F'|' '/^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|/ {value=$3} END {print value}' <<< "$output")
+  transport=$(awk -F'|' '/^UU_GUEST_TRANSPORT\|/ {print $2; exit}' <<< "$output")
+  [[ -n "$marker" ]] || { printf '%s\n' "$output"; return 44; }
   if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1 &&
     [[ "${CHECK_SKIP_TASK_GUARD_RECONCILE:-false}" != true ]]; then
-    CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD "$kind" "$target" "${output##*|}" || return 44
+    if ! CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD "$kind" "$target" "$marker"; then
+      printf 'UU_GUEST_PROBE_CLASS|task_guard\nUU_GUEST_TRANSPORT|%s\n%s\n' "$transport" "$output"
+      return 44
+    fi
   fi
+  printf '%s\n' "$output"
   return 0
 }
 
@@ -3550,7 +3568,16 @@ if [[ -n "${UU_JOB_SOURCE:-}" ]]; then
 fi
 if CHECK_GLOBAL_INTERNET_REQUIRED "${1:-}"; then
   if ! CHECK_GLOBAL_INTERNET; then
-    echo -e "${OR} Host internet precheck failed or timed out${CL}"
+    host_connectivity_node="${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}"
+    host_connectivity_code="${CHECK_GLOBAL_INTERNET_ERROR_CODE:-CONNECTIVITY_CHECK_UNCLASSIFIED}"
+    host_connectivity_message="${CHECK_GLOBAL_INTERNET_ERROR_MESSAGE:-The host connectivity probe result could not be classified.}"
+    host_connectivity_rc="${CHECK_GLOBAL_INTERNET_ERROR_RC:-unknown}"
+    STATUS_MODEL_RECORD "host:$host_connectivity_node" host local true "${HOST_OS:-unknown}" "" "null" "null" \
+      error "$host_connectivity_code" "$host_connectivity_message" \
+      "$host_connectivity_node" "$host_connectivity_node"
+    STATUS_MODEL_DIAGNOSTIC "HOST_CONNECTIVITY_CHECK_FAILURE node=$host_connectivity_node code=$host_connectivity_code rc=$host_connectivity_rc"
+    printf '⚠ Host check failed [%s, exit %s]: %s\n' \
+      "$host_connectivity_code" "$host_connectivity_rc" "$host_connectivity_message" >&2
     mark_check_hard_failure
     exit 2
   fi

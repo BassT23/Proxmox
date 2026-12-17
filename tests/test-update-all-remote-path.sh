@@ -52,9 +52,9 @@ PY
 
 cat > "$WORK_DIR/remote-status.json" <<'JSON'
 {"schema_version":1,"targets":[
-  {"id":"host:node2","type":"host","node":"node2","name":"node2","os":"Proxmox","check_status":"ok","reachable":true,"updates":{"available":0},"reboot_required":false,"package_checked_at":"2026-09-22T10:00:05Z","package_data_invalidated":false,"package_mutation_generation":0,"package_mutation_in_progress":false,"last_update":{"status":"success","timestamp":"2026-09-22T10:00:05Z","exit_code":0,"pending_before":0}},
-  {"id":"200","type":"vm","node":"node2","name":"vm-200","check_status":"ok","reachable":true,"updates":{"available":0},"package_checked_at":"2026-09-22T10:00:06Z","package_data_invalidated":false,"package_mutation_generation":0,"package_mutation_in_progress":false,"last_update":{"status":"success","timestamp":"2026-09-22T10:00:06Z","exit_code":0,"pending_before":0}},
-  {"id":"201","type":"lxc","node":"node2","name":"ct-201","check_status":"error","reachable":true,"updates":{"available":null},"last_update":{"status":"failed","timestamp":"2026-09-22T10:00:07Z","exit_code":42}},
+  {"id":"host:node2","type":"host","node":"node2","name":"node2","os":"Proxmox","check_status":"ok","reachable":true,"updates":{"available":0},"reboot_required":false,"package_checked_at":"2026-09-22T10:00:05Z","package_data_invalidated":false,"package_mutation_generation":0,"package_mutation_in_progress":false,"last_update":{"status":"success","timestamp":"2026-09-22T10:00:05Z","exit_code":0,"pending_before":1,"run_id":"ultimate-updater-update-all-systems-fixture"}},
+  {"id":"200","type":"vm","node":"node2","name":"vm-200","check_status":"ok","reachable":true,"updates":{"available":0},"package_checked_at":"2026-09-22T10:00:06Z","package_data_invalidated":false,"package_mutation_generation":0,"package_mutation_in_progress":false,"last_update":{"status":"success","timestamp":"2026-09-22T10:00:06Z","exit_code":0,"pending_before":1,"run_id":"ultimate-updater-update-all-systems-fixture"}},
+  {"id":"201","type":"lxc","node":"node2","name":"ct-201","check_status":"error","reachable":true,"updates":{"available":null},"last_update":{"status":"failed","timestamp":"2026-09-22T10:00:07Z","exit_code":42,"run_id":"ultimate-updater-update-all-systems-fixture"}},
   {"id":"250","type":"vm","node":"node2","name":"stale-vm-250","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-09-21T10:00:08Z","exit_code":0}},
   {"id":"251","type":"vm","node":"node2","name":"noninventory-vm-251","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-09-22T10:00:08Z","exit_code":0}},
   {"id":"999","type":"vm","node":"node3","name":"foreign","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-09-22T10:00:08Z","exit_code":0}}
@@ -87,10 +87,8 @@ scp() {
   printf '%s\n' "$(basename -- "$source")" >> "$WORK_DIR/scp.log"
 }
 ssh() {
-  local command
-  command=$(printf '%s\n' "$@" | tail -n 1)
-  printf '%s\n' "$command" >> "$WORK_DIR/ssh.log"
-  [[ "$command" == *"bash -s"* ]] && cat >/dev/null
+  printf '%s\n' "$@" >> "$WORK_DIR/ssh.log"
+  [[ "${!#}" == *"bash -s"* ]] && cat >/dev/null
   return 0
 }
 
@@ -111,6 +109,7 @@ WELCOME_SCREEN=false
 HOST_NODE=node2
 UPDATE_FAILURE=false
 USE_INTERNAL_TARGET_SELECTION=false
+UU_UPDATE_RUN_ID=ultimate-updater-update-all-systems-fixture
 EFFECTIVE_HEADLESS() { return 0; }
 source "$WORK_DIR/update-host-function.sh"
 source "$WORK_DIR/mark-package-function.sh"
@@ -123,24 +122,22 @@ UPDATE_HOST 10.0.0.2
 grep -Fq 'umask 077; mkdir -- /tmp/ultimate-updater-update-node-' "$WORK_DIR/ssh.log"
 grep -Fq 'chmod 0700 -- /tmp/ultimate-updater-update-node-' "$WORK_DIR/ssh.log"
 grep -Fq 'rm -rf -- /tmp/ultimate-updater-update-node-' "$WORK_DIR/ssh.log"
+grep -Fq 'UU_UPDATE_RUN_ID=ultimate-updater-update-all-systems-fixture' "$WORK_DIR/ssh.log"
 
 # The remote completion guard requires the exact controller operation ID in
 # every successful imported package result.  Read the ID reserved by the
 # exercised UPDATE_HOST path instead of weakening that guard with a fixture
 # constant.
-python3 - "$WORK_DIR/remote-status.json" "$WORK_DIR/local/status.json" <<'PY'
+python3 - "$WORK_DIR/remote-status.json" "$WORK_DIR/ssh.log" <<'PY'
 import json
+import re
 import sys
 
-remote_path, controller_path = sys.argv[1:]
-with open(controller_path, encoding="utf-8") as handle:
-    controller = json.load(handle)
-operation_id = next(
-    target.get("package_mutation_operation_id")
-    for target in controller.get("targets", [])
-    if target.get("id") == "host:node2"
-)
-assert operation_id
+remote_path, ssh_log = sys.argv[1:]
+commands = open(ssh_log, encoding="utf-8").read()
+matches = re.findall(r"UU_PACKAGE_MUTATION_OPERATION_ID=(uu-op-[A-Za-z0-9T_.:-]{8,160})", commands)
+operation_id = matches[0] if matches else None
+assert operation_id, commands
 with open(remote_path, encoding="utf-8") as handle:
     remote = json.load(handle)
 for target in remote.get("targets", []):
@@ -190,9 +187,9 @@ assert set(targets) == {"host:node1", "101", "host:node2", "200", "201", "extern
 assert "250" not in targets
 assert "251" not in targets
 assert "999" not in targets
-assert targets["host:node2"]["last_update"]["status"] == "success"
+assert targets["host:node2"]["last_update"]["status"] == "success", targets["host:node2"].get("last_update")
 assert targets["200"]["last_update"]["status"] == "success"
-assert targets["201"]["last_update"] == {"status": "failed", "timestamp": "2026-09-22T10:00:07Z", "exit_code": 42}
+assert targets["201"]["last_update"] == {"status": "failed", "timestamp": "2026-09-22T10:00:07Z", "exit_code": 42, "run_id": "ultimate-updater-update-all-systems-fixture"}
 assert targets["external-linux"]["last_update"]["status"] == "success"
 PY
 

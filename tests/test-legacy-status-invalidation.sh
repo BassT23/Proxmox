@@ -88,9 +88,19 @@ cmp -s "$WORK_DIR/ambiguous.json" "$WORK_DIR/ambiguous.before"
 
 # Missing External targets remain fail-closed when a status file already has
 # content, because no local authoritative identity is available.
-if run_invalidate "$WORK_DIR/missing.json" absent external "" uu-op-external-20261116T120000; then
+set +e
+missing_external_output=$(run_invalidate "$WORK_DIR/missing.json" absent external "" \
+  uu-op-external-20261116T120000 2>&1)
+missing_external_rc=$?
+set -e
+if [[ "$missing_external_rc" -eq 0 ]]; then
   echo 'missing external identity unexpectedly created' >&2
   exit 1
 fi
+grep -Fq 'STATUS_MODEL_INVALIDATE_REJECTED reason=external_status_record_missing' <<<"$missing_external_output"
+
+# The External update boundary preserves exit 43 while exposing the concrete
+# fail-closed cause instead of a generic freshness message alone.
+grep -Fq 'reason=external_status_record_missing' <<<"$missing_external_output"
 
 printf '%s\n' 'legacy status identity invalidation tests: PASS'

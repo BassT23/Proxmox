@@ -1,7 +1,129 @@
 Changelog:
 ==========
 
-**Unreleased**
+**v5.2-beta.6** (17.12.2026)
+
+Changed:
+- Docker Compose cleanup is independently configurable with `DOCKER_CLEANUP`
+  (default `true`) and `DOCKER_CLEANUP_VOLUMES` (default `false`). Existing
+  installations receive these defaults only when the settings are absent;
+  explicit values are preserved. Cleanup now uses one global `docker system
+  prune -a` command after successful project updates, with `--volumes` added
+  only when both cleanup settings authorize it. Docker only prunes unused
+  anonymous volumes through this option; named-volume cleanup is not added.
+
+Fixed:
+- Verified transient-unit cleanup remains eligible for normal job retention
+  after repeated cached polling and systemd has unloaded the unit. Job records
+  with pending or malformed remote handoffs remain protected independently of
+  `MAX_COMPLETED_JOBS` until the handoff is conclusively terminal.
+- Guest lifecycle failure codes now survive the final update error handler,
+  preserving unsafe-state, unverified-state, transport-unavailable, and
+  task-guard-blocked classifications in persisted status. Existing API
+  projections keep their bounded public explanations, and notifications retain
+  the lifecycle diagnostic.
+- Host internet checks now honor the configured probe executable and address.
+  Guest connectivity failures distinguish a missing probe, bounded timeout,
+  SSH/QGA transport or guest-exec failure, and an executed probe that returned
+  failure where the adapters provide that evidence. DNS, ICMP filtering, and
+  other nonzero probe causes remain unclassified rather than being guessed.
+  Status diagnostics and the Web UI expose safe, structured explanations;
+  QGA preflight failures now contribute to the update failure result. No new
+  probe destination, network repair, or lifecycle bypass was introduced.
+- Failed transient systemd job units are now cleared individually only after
+  their exact updater unit is confirmed terminal, the persisted job result
+  matches systemd's exit or signal status, and journal output is available.
+  Job state, exit details, logs, remote references, and retention remain
+  independent of unit existence; incomplete or conflicting evidence keeps the
+  unit untouched for later reconciliation. No global `reset-failed` is used.
+- Check and update VM lifecycle probes now share one transport selector and
+  the same guest-exec readiness contract. QGA ping alone is insufficient;
+  an alternate configured SSH/QGA path is considered only after a confirmed
+  transport failure, never after an unsafe or unverified guest observation or
+  a task-guard rejection. Package mutations are gated by the exact transport
+  they will use, with boot-marker continuity checked across transport changes.
+  Persisted lifecycle errors now distinguish unsafe guest state, unverified
+  state, transport unavailability, and blocking Proxmox task guards; a later
+  successful operation supersedes only the current lifecycle error while
+  retaining historical job results.
+- Terminal remote references are no longer reopened by later target
+  mutations. A terminal worker whose canonical remote node positively reports
+  its recorded workspace missing is retired as unavailable (not as a
+  successful handback); one ordinary target check may recover package status
+  through the existing provenance and quiescence gates. Offline nodes,
+  permission/probe failures, active workers, and malformed existing artifacts
+  remain retryable and fail-closed. Aged pending references are pruned only
+  after the worker is verified terminal. Selected-guest references are
+  superseded only when every selected guest independently has newer canonical
+  operation provenance; missing-workspace recovery validates the entire guest
+  selection and checks only those guests, never the node-wide inventory.
+  Reported by bwernli in issue #427.
+- APT package upgrades and cleaning now preserve the package mutation result
+  separately from autoremove/autoclean failures. A completed upgrade still
+  receives its safe post-update status refresh, while a cleaning failure
+  remains a failed target with the original exit code; the refresh cannot
+  convert it to success. Host `pveupdate` failures retain their diagnostics and
+  are treated as warnings only when a separate fresh host baseline succeeds.
+  APT operations use a bounded 60-second `DPkg::Lock::Timeout` where supported;
+  index refreshes have a separate 120-second command bound because the dpkg
+  timeout does not cover the APT lists lock. Lock failures retain their native
+  output and phase/exit diagnostics, with no lock deletion, process termination,
+  or mutation retry. External APT helpers follow the same cleaning and
+  diagnostic semantics.
+- Full and partial Proxmox check finalization now retains registered External
+  status records without refreshing their historical package observations.
+  Records are pruned only when a present, valid target inventory confirms that
+  an External target was removed; absent or invalid inventory is not treated as
+  removal. External mutation failures now report a safe, specific status or
+  identity rejection cause while preserving exit code 43 and fail-closed
+  behavior. Reported by bwernli in issue #427.
+- Global update exit code 10 is no longer neutralized by a later External
+  success unless a current, identity-bound Proxmox result or the validated
+  empty-selection marker proves the Core outcome. A missing or unverifiable
+  Core result remains a failed aggregate. Reported by bwernli in issue #427.
+- A later baseline-validated successful update clears only a stale current
+  `LIFECYCLE_UNSAFE_STATE` observation, without claiming a fresh package check
+  or changing package provenance. Global job error logs now include bounded,
+  run-matched target failure summaries in their isolated per-job files, and
+  competing-task diagnostics identify safe task type, target, and node fields
+  without exposing UPIDs or user data. Verified pending task guards remain
+  recoverable only after task, identity, and guest-state checks. Reported by
+  bwernli in issue #427.
+- Global update aggregation now treats External no-op, filter, and unsupported
+  results as neutral only when the current run has a matching, identity-bound
+  status result. Neutral targets no longer stop later External updates or hide
+  real failures; a fresh remote package check, not a cached zero count, proves
+  an External no-op. Reported by bwernli in issue #427.
+- Remote cluster updates can reconcile fully verified guest guards when the
+  controller retains a valid historical mutation operation ID, and can safely
+  continue from a verified stopped state before restoring initially stopped
+  guests after the update. Active, invalidated, malformed, or current-operation
+  guest provenance remains blocked. Follow-up to issue #427 reported by bwernli.
+- Fixed POSIX-shell quoting for VM lifecycle probes over SSH and reboot paths,
+  preserving embedded quotes, backslashes, newlines, and percent sequences.
+  Reported by bwernli in issue #427.
+- Remote cluster-update workers now receive a validated controller snapshot
+  for node reservations and quiescent guest generations, allowing only fully
+  verified historical task guards to be reconciled on a subsequent operation.
+  Reported by bwernli in issue #427.
+- Global update runs now refresh only run-matched targets whose completed
+  package mutation remains invalidated and inactive after a partial failure.
+  Successful partial results are preserved monotonically, remote workers carry
+  the global run identity, and a Web UI opened after job completion reloads the
+  current backend status without releasing unresolved reservations.
+
+Documentation:
+- Finalized the Beta 6 release notes and updated current-version guidance
+  while preserving the published Beta 5 notes and release history.
+- Clarified Docker cleanup defaults and migration, APT lock/cleaning outcomes,
+  connectivity diagnostics, remote-reference recovery, VM lifecycle transport
+  classification, and safe cleanup of terminal systemd job units.
+- Recorded that automated source verification and targeted historical live
+  acceptance are different evidence, and retained the remaining broad lab
+  acceptance limits without presenting them as validated.
+- Added acknowledgment for bwernli's issue #427 reports and diagnostics.
+
+**v5.2-beta.5** (13.12.2026)
 
 Added:
 - `WEB_UI_ENABLED=false` lets installations omit the Web UI service; the default

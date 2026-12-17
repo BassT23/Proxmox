@@ -11,8 +11,12 @@ awk '/^CHECK_CONTAINER_FAILURE\(\)/{copy=1} /^## VM ##/{if(copy) exit} copy' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/check-container.sh"
 awk '/^GUEST_INTERNET_PREFLIGHT_COMMAND\(\)/,/^# Wait for bootup/' \
   "$ROOT_DIR/check-updates.sh" > "$WORK_DIR/preflight-functions.sh"
-awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+awk '/^UU_SHELL_QUOTE_POSIX\(\)/,/^}/' \
   "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
+awk '/^UU_CONNECTIVITY_PROBE_COMMAND\(\)/,/^}/; /^UU_CONNECTIVITY_CLASSIFY_FAILURE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
+awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
+  "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
 cat > "$WORK_DIR/harness.sh" <<'HARNESS'
 #!/bin/bash
 set -euo pipefail
@@ -39,6 +43,7 @@ PACKAGE_COUNT_REMOTE_COMMAND() { printf ':'; }
 PARSE_PACKAGE_UPDATE_COUNTS() { PACKAGE_COUNTS_TOTAL=0; }
 cluster_target_guest_name() { printf 'smarthome-service\n'; }
 STATUS_MODEL_RECORD() { printf '%s\n' "$*" >> "$STATUS_MODEL_RECORD_FILE"; }
+STATUS_MODEL_DIAGNOSTIC() { :; }
 RUN_PCT_COMMAND() {
   local id="$1"; shift
   [[ "$id" == 200 ]]
@@ -96,6 +101,7 @@ PACKAGE_COUNT_REMOTE_COMMAND() { printf ':'; }
 PARSE_PACKAGE_UPDATE_COUNTS() { PACKAGE_COUNTS_TOTAL=0; }
 cluster_target_guest_name() { printf 'tasmota\n'; }
 STATUS_MODEL_RECORD() { printf '%s\n' "$*" >> "$STATUS_MODEL_RECORD_FILE"; }
+STATUS_MODEL_DIAGNOSTIC() { :; }
 RUN_PCT_COMMAND() {
   local id="$1"; shift
   [[ "$id" == 230 ]]
@@ -157,6 +163,7 @@ PACKAGE_COUNT_REMOTE_COMMAND() { printf ':'; }
 PARSE_PACKAGE_UPDATE_COUNTS() { PACKAGE_COUNTS_TOTAL=0; }
 cluster_target_guest_name() { printf 'iobroker\n'; }
 STATUS_MODEL_RECORD() { printf '%s\n' "$*" >> "$STATUS_MODEL_RECORD_FILE"; }
+STATUS_MODEL_DIAGNOSTIC() { :; }
 RUN_PCT_COMMAND() {
   local id="$1"; shift
   [[ "$id" == 211 ]]
@@ -181,8 +188,14 @@ source "$PWD/check-container.sh"
 source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
 CHECK_CONTAINER 211 || true
-grep -Fq 'CHECK_COMMAND_FAILED' "$STATUS_MODEL_RECORD_FILE"
-grep -Fq 'Could not determine APT update counts for LXC 211' "$STATUS_MODEL_RECORD_FILE"
+grep -Fq 'APT_COUNT_COMMAND_FAILED' "$STATUS_MODEL_RECORD_FILE" || {
+  cat "$STATUS_MODEL_RECORD_FILE" >&2
+  exit 1
+}
+grep -Fq 'APT package check command failed for LXC 211' "$STATUS_MODEL_RECORD_FILE" || {
+  cat "$STATUS_MODEL_RECORD_FILE" >&2
+  exit 1
+}
 ! grep -Fq 'CONNECTIVITY_FAILED' "$STATUS_MODEL_RECORD_FILE"
 HARNESS
 chmod 750 "$WORK_DIR/apt-failure.sh"

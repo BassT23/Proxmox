@@ -16,12 +16,16 @@ IOBROKER=$(awk -F'"' '/^IOBROKER=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
 PTERODACTYL=$(awk -F'"' '/^PTERODACTYL=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
 OCTOPRINT=$(awk -F'"' '/^OCTOPRINT=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
 DOCKER_COMPOSE=$(awk -F'"' '/^DOCKER_COMPOSE=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+DOCKER_CLEANUP=$(awk -F'"' '/^DOCKER_CLEANUP=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
+DOCKER_CLEANUP_VOLUMES=$(awk -F'"' '/^DOCKER_CLEANUP_VOLUMES=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
 COMPOSE_PATH=$(awk -F'"' '/^COMPOSE_PATH=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
 INCLUDE_HELPER_SCRIPTS=$(awk -F'"' '/^INCLUDE_HELPER_SCRIPTS=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
 IN_HEADLESS_MODE=$(awk -F'"' '/^IN_HEADLESS_MODE=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
 EXIT_ON_ERROR=$(awk -F'"' '/^EXIT_ON_ERROR=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
 DEBUG=$(awk -F'"' '/^DEBUG=/ {print $2}' "$CONFIG_FILE" 2>/dev/null)
 COMPOSE_PATH="${COMPOSE_PATH:-/home}"
+DOCKER_CLEANUP="${DOCKER_CLEANUP:-true}"
+DOCKER_CLEANUP_VOLUMES="${DOCKER_CLEANUP_VOLUMES:-false}"
 EXIT_ON_ERROR="${EXIT_ON_ERROR:-false}"
 DEBUG="${DEBUG:-false}"
 COMMUNITY_UPDATE_COMMAND="${UU_COMMUNITY_UPDATE_COMMAND:-update}"
@@ -244,22 +248,24 @@ DOCKER_COMPOSE_RUN_PROJECT() {
 }
 
 DOCKER_COMPOSE_CLEAN() {
-  local command_rc command_args
+  local command_rc
+  local -a command_args=(system prune -a -f)
+  if [[ "$DOCKER_CLEANUP_VOLUMES" == true ]]; then
+    command_args=(system prune -a --volumes -f)
+  fi
   echo -e "\n*** Cleaning ***"
-  for command_args in 'container prune -f' 'system prune -a -f' 'image prune -f' 'system prune --volumes -f'; do
-    # Keep the existing prune operations and scope; stop immediately on an
-    # error so later destructive cleanup is not attempted after a failure.
-    # shellcheck disable=SC2086
-    if docker $command_args; then
-      :
-    else
-      command_rc=$?
-      printf '⚠ Docker cleaning failed for `docker %s` (exit code %s).\n' \
-        "$command_args" "$command_rc" >&2
-      return "$command_rc"
-    fi
-  done
-  return 0
+  if [[ "$DOCKER_CLEANUP" != true ]]; then
+    echo 'ℹ Docker cleanup is disabled.'
+    return 0
+  fi
+  if docker "${command_args[@]}"; then
+    return 0
+  else
+    command_rc=$?
+    printf '⚠ Docker cleaning failed for `docker %s` (exit code %s).\n' \
+      "${command_args[*]}" "$command_rc" >&2
+    return "$command_rc"
+  fi
 }
 
 DOCKER_COMPOSE_EXIT=0
@@ -289,6 +295,9 @@ if [[ "$DOCKER_COMPOSE" == true ]]; then
       done
       if [[ "$compose_failed" == true ]]; then
         echo '⚠ Docker Compose updates completed with errors; Docker cleaning skipped to preserve rollback resources.' >&2
+      elif [[ "$DOCKER_CLEANUP" != true ]]; then
+        echo 'All Docker Compose projects have been updated.'
+        echo 'ℹ Docker cleanup is disabled.'
       elif DOCKER_COMPOSE_CLEAN; then
         echo 'All Docker Compose projects have been updated.'
       else

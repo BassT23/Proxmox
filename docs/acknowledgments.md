@@ -23,3 +23,15 @@ X1pheR — original scheduled-check lifecycle-safety implementation and
 regression coverage in [PR #368](https://github.com/BassT23/Proxmox/pull/368),
 preserved in the develop history and extended here with explicit per-schedule
 read-only/normal modes, legacy-unit migration, and remote-context propagation.
+
+## 5.2 beta contributions
+
+BadFlo — contributions incorporated for optional Web UI service management
+and the opt-in Debian/Ubuntu VM `dist-upgrade` setting in [PR #415](https://github.com/BassT23/Proxmox/pull/415)
+and [PR #417](https://github.com/BassT23/Proxmox/pull/417). These changes
+retain the existing CLI and update safety boundaries.
+
+## 5.2 Beta 6 reliability reports
+
+bwernli — detailed reports and reproducible diagnostics for remote guest
+task-guard reconciliation and related result-handling cases in [issue #427](https://github.com/BassT23/Proxmox/issues/427).

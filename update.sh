@@ -26,6 +26,8 @@ UPDATE_SELECTION_NOOP=false
 UPDATE_ABORT_AFTER_CURRENT_TARGET=false
 UPDATE_POST_CHECK_PENDING_TARGET=""
 POST_UPDATE_STATUS_CAPTURE_RC=0
+APT_DPKG_LOCK_TIMEOUT=60
+APT_INDEX_REFRESH_TIMEOUT=120
 SINGLE_TARGET_EXECUTED=false
 TARGET_SELECTION_RUNTIME_ERROR=false
 # Informational commands share the normal EXIT trap so that their cleanup and
@@ -37,6 +39,11 @@ declare -a OPTIONAL_PROTECTION_DIAGNOSTICS=()
 declare -A PACKAGE_MUTATION_KEYS=()
 declare -A PACKAGE_MUTATION_OPERATIONS=()
 declare -A UPDATE_TARGET_OPTIONAL_WARNINGS=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_STEP=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_RC=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_MESSAGE=()
+declare -A UPDATE_TARGET_APT_MUTATION_UNVERIFIED=()
+UPDATE_ACTIVE_APT_MUTATION_KEY=""
 declare -A UPDATE_PENDING_BEFORE=()
 declare -A UPDATE_PENDING_BEFORE_OPERATION_ID=()
 UPDATE_PENDING_BEFORE_FAILURE_REASON=""
@@ -131,12 +138,15 @@ fi
 # again merely to obtain diagnostics.  Interactive runs keep native terminal
 # fds; headless runs capture and replay combined output for the job log.
 RUN_UPDATE_COMMAND() {
-  local rc
+  local rc command_text apt_phase required_transport=auto
+  if [[ "${CVM:-false}" == true && "${1:-}" == ssh ]]; then required_transport=ssh; fi
+  if [[ "${CCONTAINER:-false}" == true && "${1:-}" == pct ]]; then required_transport=pct; fi
   if declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 &&
-    ! GUEST_LIFECYCLE_MUTATION_GUARD; then
+    ! GUEST_LIFECYCLE_MUTATION_GUARD "$required_transport"; then
     return 41
   fi
   UPDATE_STEP_OUTPUT=""
+  printf -v command_text '%s ' "$@"
   if EFFECTIVE_HEADLESS; then
     UPDATE_STEP_OUTPUT=$("$@" 2>&1)
     rc=$?
@@ -146,7 +156,98 @@ RUN_UPDATE_COMMAND() {
     rc=$?
     UPDATE_STEP_OUTPUT="The command output was streamed directly above."
   fi
+  if [[ "$rc" -ne 0 ]]; then
+    if [[ "$command_text" == *apt-get* || "$command_text" == *APT_COMMAND* ]]; then
+      case "$command_text" in
+        *apt-get*update*|*APT_COMMAND*update*) apt_phase=apt-index-refresh ;;
+        *autoremove*) apt_phase=autoremove ;;
+        *autoclean*) apt_phase=autoclean ;;
+        *dist-upgrade*|*apt-get*upgrade*|*APT_COMMAND*upgrade*) apt_phase=apt-upgrade ;;
+        *) apt_phase=apt-command ;;
+      esac
+      printf 'UU_APT_FAILURE phase=%s exit_code=%s\n' "$apt_phase" "$rc" >&2
+      if [[ "$UPDATE_STEP_OUTPUT" != 'The command output was streamed directly above.' &&
+        "$UPDATE_STEP_OUTPUT" =~ (Could.not.get.lock|Unable.to.acquire.*lock|dpkg.*lock|apt.*lists.*lock) ]]; then
+        if [[ "$UPDATE_STEP_OUTPUT" == *'/var/lib/apt/lists/lock'* ]]; then
+          printf 'UU_APT_LOCK_WAIT_FAILED lock=apt-index phase=%s exit_code=%s\n' "$apt_phase" "$rc" >&2
+        elif [[ "$UPDATE_STEP_OUTPUT" == *'/var/lib/dpkg/'*lock* || "$UPDATE_STEP_OUTPUT" == *'dpkg frontend lock'* ]]; then
+          printf 'UU_APT_LOCK_WAIT_FAILED lock=dpkg phase=%s exit_code=%s\n' "$apt_phase" "$rc" >&2
+        else
+          printf 'UU_APT_LOCK_WAIT_FAILED lock=unspecified phase=%s exit_code=%s\n' "$apt_phase" "$rc" >&2
+        fi
+      fi
+    fi
+  fi
   return "$rc"
+}
+
+# Track the exact target around a package-mutating APT command. A timeout or
+# lost SSH transport does not prove that the remote/local package process has
+# stopped, so the reservation must survive the EXIT trap until reconciliation.
+RUN_APT_MUTATION() {
+  local target="$1" kind="$2" key rc previous_active_key display_target
+  shift 2
+  key="$kind:$target"
+  display_target="$target"
+  [[ "$kind" != host || "$target" != host:* ]] || display_target="${target#host:}"
+  previous_active_key="$UPDATE_ACTIVE_APT_MUTATION_KEY"
+  UPDATE_ACTIVE_APT_MUTATION_KEY="$key"
+  if RUN_UPDATE_COMMAND "$@"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [[ "$rc" -eq 124 || "$rc" -ge 128 || ( "$rc" -eq 255 && "$(printf '%s ' "$@")" == *ssh* ) ]]; then
+    if [[ -n "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$key]-}" ]]; then
+      :
+    elif [[ "$rc" -eq 124 ]]; then
+      UPDATE_TARGET_APT_MUTATION_UNVERIFIED["$key"]="apt-command-timeout:$rc"
+    elif [[ "$rc" -eq 255 && "$(printf '%s ' "$@")" == *ssh* ]]; then
+      UPDATE_TARGET_APT_MUTATION_UNVERIFIED["$key"]="ssh-transport-lost:$rc"
+    elif [[ "$rc" -ge 128 ]]; then
+      UPDATE_TARGET_APT_MUTATION_UNVERIFIED["$key"]="apt-command-interrupted:$rc"
+    fi
+    UPDATE_FAILURE=true
+    SAFETY_FAILURE=true
+    [[ "${EXIT_ON_ERROR:-true}" == false ]] || UPDATE_ABORT_AFTER_CURRENT_TARGET=true
+    printf 'APT_MUTATION_COMPLETION_UNVERIFIED target=%s:%s exit_code=%s; the package process may still be active, so its reservation is retained.\n' \
+      "$kind" "$display_target" "$rc" >&2
+  else
+    UPDATE_ACTIVE_APT_MUTATION_KEY="$previous_active_key"
+  fi
+  return "$rc"
+}
+
+GUEST_APT_MUTATION_COMPLETION_UNVERIFIED() {
+  local target="$1" kind="$2" key reason node exit_code=255 display_target
+  key="$kind:$target"
+  reason="${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$key]-}"
+  [[ -n "$reason" ]] || return 0
+  if [[ "$reason" == *:* ]]; then
+    exit_code="${reason##*:}"
+    reason="${reason%:*}"
+    [[ "$exit_code" =~ ^[0-9]+$ ]] || exit_code=255
+  fi
+  UPDATE_FAILURE=true
+  SAFETY_FAILURE=true
+  GUEST_LIFECYCLE_ABORTED_TARGET="$target"
+  GUEST_LIFECYCLE_ERROR=package_mutation_completion_unverified
+  if [[ "$kind" == host && "$target" == host:* ]]; then
+    node="${target#host:}"
+    display_target="$node"
+  else
+    node="${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}"
+    display_target="$target"
+  fi
+  printf 'PACKAGE_MUTATION_COMPLETION_UNVERIFIED target=%s:%s reason=%s; reservation retained and no post-update check or lifecycle action will run.\n' \
+    "$kind" "$display_target" "$reason" >&2
+  if declare -F STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
+    UU_API_EXPECTED_TARGET_ID="$target" UU_API_EXPECTED_TARGET_KIND="$kind" \
+      UU_API_EXPECTED_TARGET_NODE="$node" \
+      STATUS_MODEL_UPDATE_RESULT "$target" failed "$exit_code" || \
+        printf 'Could not persist the unverified remote APT result for %s.\n' "$key" >&2
+  fi
+  return 1
 }
 
 # Capture the package count before a mutating path or its post-check can
@@ -582,6 +683,8 @@ GUEST_LIFECYCLE_BOOT_MARKER=""
 GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
 GUEST_LIFECYCLE_ERROR=""
 GUEST_LIFECYCLE_ABORTED_TARGET=""
+GUEST_LIFECYCLE_FAILURE_CODE=""
+GUEST_LIFECYCLE_VM_TRANSPORT=""
 
 GUEST_LIFECYCLE_VM_SSH_COMMAND() {
   local target="$1" command_text="$2" ssh_state=3 quoted_command windows_command="${3:-false}"
@@ -623,57 +726,14 @@ GUEST_LIFECYCLE_VM_SSH_COMMAND() {
     RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" \
       "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $command_text"
   else
-    printf -v quoted_command "'${command_text//\'/\'\\\'\'}'"
+    declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || return 78
+    quoted_command=$(UU_SHELL_QUOTE_POSIX "$command_text") || return 78
     RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" "sh -c $quoted_command"
   fi
 }
 
 GUEST_LIFECYCLE_PROBE() {
-  local kind="$1" target="$2" status="" output="" rc=0 script qga_rc=1 is_windows=false powershell_probe encoded
-  script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || return 44
-  case "$kind" in
-    lxc)
-      status=$(timeout 10 pct status "$target" 2>/dev/null) || return 44
-      [[ "$status" == "status: running" ]] || { printf 'UU_GUEST_UNSAFE|proxmox|%s\n' "${status:-status-unavailable}"; return 41; }
-      output=$(timeout 15 pct exec "$target" -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c "$script" 2>&1) || rc=$?
-      ;;
-    vm)
-      status=$(timeout 10 qm status "$target" 2>/dev/null) || return 44
-      [[ "$status" == "status: running" ]] || { printf 'UU_GUEST_UNSAFE|proxmox|%s\n' "${status:-status-unavailable}"; return 41; }
-      if VM_IS_WINDOWS "$target"; then
-        is_windows=true
-        powershell_probe='$ErrorActionPreference="Stop"; $os=Get-CimInstance Win32_OperatingSystem; if (-not $os) { exit 44 }; $boot=$os.LastBootUpTime.ToUniversalTime().Ticks; try { $event=Get-WinEvent -FilterHashtable @{LogName="System"; Id=1074; StartTime=$os.LastBootUpTime} -MaxEvents 1 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound") { $event=$null } else { exit 44 } }; if ($event) { Write-Output "UU_GUEST_UNSAFE|windows|shutdown-requested"; exit 41 }; Write-Output "UU_GUEST_READY|windows|$boot"'
-        encoded=$(printf '%s' "$powershell_probe" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())') || return 44
-      fi
-      timeout 5 qm agent "$target" ping >/dev/null 2>&1 && qga_rc=0
-      if [[ "$qga_rc" -eq 0 ]]; then
-        if [[ "$is_windows" == true ]]; then
-          QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- powershell.exe -NoLogo -NoProfile \
-            -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded"
-        else
-          QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- sh -c "$script"
-        fi
-        if [[ "$QEMU_EXEC_TRANSPORT_RC" == 0 ]]; then
-          output="$QEMU_EXEC_STDOUT${QEMU_EXEC_STDERR:+$'\n'$QEMU_EXEC_STDERR}"
-          rc="${QEMU_EXEC_EXITCODE:-1}"
-        else
-          output="$QEMU_EXEC_OUTPUT"; rc="$QEMU_EXEC_TRANSPORT_RC"
-        fi
-      elif [[ "$is_windows" == true ]]; then
-        output=$(GUEST_LIFECYCLE_VM_SSH_COMMAND "$target" "$encoded" true) || rc=$?
-      else
-        output=$(GUEST_LIFECYCLE_VM_SSH_COMMAND "$target" "$script") || rc=$?
-      fi
-      ;;
-    *) return 2 ;;
-  esac
-  [[ -n "$output" ]] && printf '%s\n' "$output"
-  if [[ "$rc" -ne 0 ]]; then
-    [[ "$rc" == 41 ]] && return 41
-    return 44
-  fi
-  grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
-  return 0
+  PROXMOX_GUEST_LIFECYCLE_PROBE "$@"
 }
 
 GUEST_LIFECYCLE_TARGET_OPERATION_ID() {
@@ -711,7 +771,8 @@ GUEST_LIFECYCLE_TARGET_OPERATION_ID() {
 }
 
 GUEST_LIFECYCLE_BEGIN() {
-  local kind="$1" target="$2" original_state="${3:-running}" started_by_job="${4:-false}" probe rc
+  local kind="$1" target="$2" original_state="${3:-running}" started_by_job="${4:-false}"
+  local probe rc classification transport
   GUEST_LIFECYCLE_TARGET="$target"
   GUEST_LIFECYCLE_KIND="$kind"
   GUEST_LIFECYCLE_ORIGINAL_STATE="$original_state"
@@ -720,6 +781,8 @@ GUEST_LIFECYCLE_BEGIN() {
   GUEST_LIFECYCLE_BOOT_MARKER=""
   GUEST_LIFECYCLE_ERROR=""
   GUEST_LIFECYCLE_ABORTED_TARGET=""
+  GUEST_LIFECYCLE_FAILURE_CODE=""
+  GUEST_LIFECYCLE_VM_TRANSPORT=""
   if [[ "$started_by_job" == true ]]; then
     probe=$(PROXMOX_GUEST_WAIT_READY GUEST_LIFECYCLE_PROBE "$kind" "$target") || rc=$?
   else
@@ -727,12 +790,17 @@ GUEST_LIFECYCLE_BEGIN() {
   fi
   if [[ "${rc:-0}" != 0 ]]; then
     local observation
+    classification=$(GUEST_LIFECYCLE_PROBE_CLASSIFICATION "$probe")
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS "$classification"
     observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
     GUEST_LIFECYCLE_ERROR="initial_probe_failed:$rc;original=$original_state;observed=$observation"
     return "$rc"
   fi
-  GUEST_LIFECYCLE_BOOT_MARKER="${probe##*|}"
+  GUEST_LIFECYCLE_BOOT_MARKER=$(GUEST_LIFECYCLE_PROBE_MARKER "$probe")
   [[ -n "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]] || { GUEST_LIFECYCLE_ERROR=boot_marker_missing; return 44; }
+  transport=$(GUEST_LIFECYCLE_PROBE_TRANSPORT "$probe")
+  [[ "$kind" != vm || -z "$transport" || "$transport" == config || "$transport" == none ]] ||
+    GUEST_LIFECYCLE_VM_TRANSPORT="$transport"
   # A previous worker may have died after PVE accepted a lifecycle task. Once
   # this probe proves the guest is ready, reconcile that exact persisted task
   # before taking a package baseline or starting any new PVE operation. The
@@ -741,12 +809,14 @@ GUEST_LIFECYCLE_BEGIN() {
   if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
     GUEST_LIFECYCLE_TARGET_OPERATION_ID "$target" "$kind" || {
       GUEST_LIFECYCLE_ERROR=package_mutation_operation_ambiguous
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
       return 44
     }
     if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "$GUEST_LIFECYCLE_OPERATION_ID" \
       "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}}" \
       "$GUEST_LIFECYCLE_BOOT_MARKER"; then
       GUEST_LIFECYCLE_ERROR="initial_proxmox_task_reconciliation_unverified:${PROXMOX_TASK_LAST_DIAGNOSTIC:-unspecified}"
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
       return 44
     fi
   fi
@@ -768,18 +838,53 @@ GUEST_LIFECYCLE_PROBE_OBSERVATION() {
   printf '%s' "${observation:-unverified}"
 }
 
+GUEST_LIFECYCLE_PROBE_CLASSIFICATION() {
+  local probe_output="${1:-}" classification
+  classification=$(awk -F'|' '/^UU_GUEST_PROBE_CLASS\|/ {print $2; exit}' <<< "$probe_output")
+  if [[ -z "$classification" ]]; then
+    if grep -q '^UU_GUEST_UNSAFE|' <<< "$probe_output"; then classification=unsafe
+    elif grep -q '^UU_GUEST_UNKNOWN|' <<< "$probe_output"; then classification=unverified
+    elif grep -q '^UU_GUEST_READY|' <<< "$probe_output"; then classification=ready
+    else classification=unverified
+    fi
+  fi
+  printf '%s' "$classification"
+}
+
+GUEST_LIFECYCLE_PROBE_TRANSPORT() {
+  awk -F'|' '/^UU_GUEST_TRANSPORT\|/ {print $2; exit}' <<< "${1:-}"
+}
+
+GUEST_LIFECYCLE_PROBE_MARKER() {
+  awk -F'|' '/^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|/ {marker=$3} END {print marker}' <<< "${1:-}"
+}
+
+GUEST_LIFECYCLE_SET_FAILURE_CLASS() {
+  local classification="${1:-unverified}"
+  case "$classification" in
+    unsafe) GUEST_LIFECYCLE_FAILURE_CODE=LIFECYCLE_UNSAFE_STATE ;;
+    transport|transport_unavailable) GUEST_LIFECYCLE_FAILURE_CODE=LIFECYCLE_TRANSPORT_UNAVAILABLE ;;
+    task_guard) GUEST_LIFECYCLE_FAILURE_CODE=LIFECYCLE_TASK_GUARD_BLOCKED ;;
+    *) GUEST_LIFECYCLE_FAILURE_CODE=LIFECYCLE_STATE_UNVERIFIED ;;
+  esac
+}
+
 GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
-  local kind="$1" target="$2" stage="${3:-update}" probe rc marker observation
+  local kind="$1" target="$2" stage="${3:-update}" required_transport="${4:-auto}"
+  local probe rc marker observation classification transport
   if declare -F PROXMOX_TASK_TARGET_UNVERIFIED >/dev/null 2>&1 &&
     PROXMOX_TASK_TARGET_UNVERIFIED "$kind" "$target"; then
     GUEST_LIFECYCLE_ERROR="${stage}_proxmox_task_unverified:${PROXMOX_TASK_UNVERIFIED_TARGETS[$kind:$target]}"
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
     printf '❌ Proxmox task completion is unverified for %s %s; refusing further guest operations.\n' \
       "${kind^^}" "$target" >&2
     return 44
   fi
   if [[ "${GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART:-false}" == true ]]; then
-    probe=$(PROXMOX_GUEST_WAIT_READY GUEST_LIFECYCLE_PROBE "$kind" "$target") || {
+    probe=$(PROXMOX_GUEST_WAIT_READY GUEST_LIFECYCLE_PROBE "$kind" "$target" "$required_transport") || {
       rc=$?
+      classification=$(GUEST_LIFECYCLE_PROBE_CLASSIFICATION "$probe")
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS "$classification"
       observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
       GUEST_LIFECYCLE_ERROR="${stage}_probe_failed:$rc;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=$observation"
       printf '❌ Guest operational state could not be verified for %s %s (%s).\n' \
@@ -787,15 +892,25 @@ GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
       return "$rc"
     }
   else
-    probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target") || {
+    probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target" "$required_transport") || {
     rc=$?
+    classification=$(GUEST_LIFECYCLE_PROBE_CLASSIFICATION "$probe")
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS "$classification"
     observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
     GUEST_LIFECYCLE_ERROR="${stage}_probe_failed:$rc;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=$observation"
     printf '❌ Guest operational state could not be verified for %s %s (%s).\n' "${kind^^}" "$target" "$GUEST_LIFECYCLE_ERROR" >&2
     return "$rc"
     }
   fi
-  marker="${probe##*|}"
+  marker=$(GUEST_LIFECYCLE_PROBE_MARKER "$probe")
+  transport=$(GUEST_LIFECYCLE_PROBE_TRANSPORT "$probe")
+  [[ "$kind" != vm || -z "$transport" || "$transport" == config || "$transport" == none ]] ||
+    GUEST_LIFECYCLE_VM_TRANSPORT="$transport"
+  [[ -n "$marker" ]] || {
+    GUEST_LIFECYCLE_ERROR="${stage}_boot_marker_unavailable"
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS unverified
+    return 44
+  }
   if [[ "$marker" != "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]]; then
     if [[ "${GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART:-false}" == true &&
       "${BACKUP:-false}" == true && "${BACKUP_MODE:-snapshot}" == stop ]]; then
@@ -806,6 +921,7 @@ GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
       GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
     else
       GUEST_LIFECYCLE_ERROR="${stage}_boot_identity_changed;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=ready_with_new_boot_identity"
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS unsafe
       printf '❌ Guest lifecycle changed during %s for %s %s; refusing package mutation.\n' \
         "$stage" "${kind^^}" "$target" >&2
       return 41
@@ -816,12 +932,14 @@ GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
   if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
     GUEST_LIFECYCLE_TARGET_OPERATION_ID "$target" "$kind" || {
       GUEST_LIFECYCLE_ERROR="${stage}_package_mutation_operation_ambiguous"
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
       return 44
     }
     if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" \
       "$GUEST_LIFECYCLE_OPERATION_ID" \
       "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" "$marker"; then
       GUEST_LIFECYCLE_ERROR="${stage}_proxmox_task_reconciliation_unverified:${PROXMOX_TASK_LAST_DIAGNOSTIC:-unspecified}"
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
       printf '❌ A previous Proxmox task for %s %s is not fully reconciled; refusing further guest operations.\n' \
         "${kind^^}" "$target" >&2
       return 44
@@ -843,7 +961,8 @@ GUEST_LIFECYCLE_ABORT_UPDATE() {
   NAME="${display_kind} $target"
   ERROR_MSG="Critical guest lifecycle failure: $detail. No further guest mutation was allowed. Manual intervention is required to verify or restore the guest."
   printf '🛑 Update aborted for safety reasons: %s\n' "$ERROR_MSG" >&2
-  RECORD_UPDATE_RESULT "$target" failed 1 "" "" "" LIFECYCLE_UNSAFE_STATE \
+  GUEST_LIFECYCLE_FAILURE_CODE="${GUEST_LIFECYCLE_FAILURE_CODE:-LIFECYCLE_STATE_UNVERIFIED}"
+  RECORD_UPDATE_RESULT "$target" failed 1 "" "" "" "$GUEST_LIFECYCLE_FAILURE_CODE" \
     "$GUEST_LIFECYCLE_ERROR" "$kind" \
     "${UU_API_EXPECTED_TARGET_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" || true
   ERROR
@@ -851,7 +970,7 @@ GUEST_LIFECYCLE_ABORT_UPDATE() {
 }
 
 GUEST_LIFECYCLE_MUTATION_GUARD() {
-  local kind target
+  local kind target required_transport="${1:-auto}"
   if [[ "${CCONTAINER:-false}" == true && "${CONTAINER:-}" =~ ^[0-9]+$ ]]; then
     kind=lxc; target="$CONTAINER"
   elif [[ "${CVM:-false}" == true && "${VM:-}" =~ ^[0-9]+$ ]]; then
@@ -866,7 +985,10 @@ GUEST_LIFECYCLE_MUTATION_GUARD() {
       GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR"
       return 1
     }
-  GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$kind" "$target" before_mutation || {
+  if [[ "$required_transport" == auto && "$kind" == vm && -n "${GUEST_LIFECYCLE_VM_TRANSPORT:-}" ]]; then
+    required_transport="$GUEST_LIFECYCLE_VM_TRANSPORT"
+  fi
+  GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$kind" "$target" before_mutation "$required_transport" || {
     GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR"
     return 1
   }
@@ -881,7 +1003,7 @@ GUEST_LIFECYCLE_MAY_RESTORE_STOPPED() {
       return 1
     }
   probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target") || { rc=$?; GUEST_LIFECYCLE_ERROR="restore_probe_failed:$rc"; return 1; }
-  marker="${probe##*|}"
+  marker=$(GUEST_LIFECYCLE_PROBE_MARKER "$probe")
   [[ "$marker" == "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]] || {
     GUEST_LIFECYCLE_ERROR=restore_boot_identity_changed
     return 1
@@ -1520,9 +1642,16 @@ MARK_PACKAGE_DATA_MUTATION_COMPLETE() {
 
 # shellcheck disable=SC2329
 CLEAR_PACKAGE_MUTATION_RESERVATIONS() {
-  local entry target_id target_type target_node
+  local entry target_id target_type target_node key
   for entry in "${PACKAGE_MUTATION_TARGETS[@]}"; do
     IFS='|' read -r target_id target_type target_node <<< "$entry"
+    key="$target_type:$target_id"
+    if [[ -n "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$key]-}" ||
+      "${UPDATE_ACTIVE_APT_MUTATION_KEY:-}" == "$key" ]]; then
+      printf 'Package mutation reservation retained for %s: command completion is not proven.\n' \
+        "$key" >&2
+      continue
+    fi
     MARK_PACKAGE_DATA_MUTATION_COMPLETE "$target_id" "$target_type" "$target_node" || true
   done
 }
@@ -1573,7 +1702,8 @@ INSTALLED_BUILD_IDENTITY=$(UU_FORMAT_BUILD_IDENTITY "$INSTALLED_VERSION" "$INSTA
 # stable master target; beta/develop require an explicit selector.
 BRANCH=master
 SERVER_URL="https://raw.githubusercontent.com/BassT23/Proxmox/$INSTALLED_BRANCH"
-DPKG_OPTIONS=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+DPKG_OPTIONS=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+  -o DPkg::Lock::Timeout=60)
 DPKG_OPTIONS_STRING="${DPKG_OPTIONS[*]}"
 HEADLESS=false
 IN_HEADLESS_MODE=false
@@ -1593,11 +1723,68 @@ APT_FRONTEND_PREFIX() {
 }
 
 APT_COMMAND() {
+  local arg is_index_refresh=false lock_timeout_configured=false
+  local -a apt_options=()
+  for arg in "$@"; do
+    if [[ "$arg" == update ]]; then
+      is_index_refresh=true
+    fi
+    if [[ "$arg" == DPkg::Lock::Timeout=* || "$arg" == -oDPkg::Lock::Timeout=* ]]; then
+      lock_timeout_configured=true
+    fi
+  done
+  [[ "$lock_timeout_configured" == true ]] ||
+    apt_options=(-o "DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT")
   if EFFECTIVE_HEADLESS; then
-    DEBIAN_FRONTEND=noninteractive apt-get "$@"
+    if [[ "$is_index_refresh" == true ]]; then
+      timeout "$APT_INDEX_REFRESH_TIMEOUT" env DEBIAN_FRONTEND=noninteractive \
+        apt-get "${apt_options[@]}" "$@"
+    else
+      DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" "$@"
+    fi
   else
-    apt-get "$@"
+    if [[ "$is_index_refresh" == true ]]; then
+      timeout "$APT_INDEX_REFRESH_TIMEOUT" apt-get "${apt_options[@]}" "$@"
+    else
+      apt-get "${apt_options[@]}" "$@"
+    fi
   fi
+}
+
+APT_CLEANING_FAILED() {
+  local target="$1" kind="$2" step="$3" rc="$4" output="${5:-}"
+  local display_kind="$kind"
+  [[ "$kind" == lxc ]] && display_kind=LXC
+  [[ "$kind" == vm ]] && display_kind=VM
+  [[ "$kind" == host ]] && display_kind='Proxmox host'
+  UPDATE_TARGET_APT_CLEANING_FAILURE_STEP["$target"]="$step"
+  UPDATE_TARGET_APT_CLEANING_FAILURE_RC["$target"]="$rc"
+  UPDATE_TARGET_APT_CLEANING_FAILURE_MESSAGE["$target"]="APT $step failed for $display_kind $target (exit code $rc)"
+  UPDATE_FAILURE=true
+  [[ "${EXIT_ON_ERROR:-true}" == false ]] || UPDATE_ABORT_AFTER_CURRENT_TARGET=true
+  ID="$target"
+  NAME="$display_kind $target"
+  ERROR_CODE="$rc"
+  ERROR_MSG="${UPDATE_TARGET_APT_CLEANING_FAILURE_MESSAGE[$target]}"
+  if [[ -n "$output" && "$output" != 'The command output was streamed directly above.' ]]; then
+    ERROR_MSG+=$'\n'"$output"
+  fi
+  printf '⚠ %s; the package upgrade itself completed. Refreshing package status before finalizing the failed update result.\n' \
+    "${ERROR_MSG%%$'\n'*}" >&2
+  ERROR
+}
+
+RUN_APT_CLEANING_STEP() {
+  local target="$1" kind="$2" step="$3" rc
+  shift 3
+  if RUN_APT_MUTATION "$target" "$kind" "$@"; then
+    return 0
+  else
+    rc=$?
+  fi
+  APT_CLEANING_FAILED "$target" "$kind" "$step" "$rc" \
+    "${UPDATE_STEP_OUTPUT:-${QEMU_EXEC_OUTPUT:-}}"
+  return "$rc"
 }
 
 # Optional dpkg repair is deliberately a preflight, not a generic APT error
@@ -1898,19 +2085,54 @@ START_INITIAL_INVENTORY () {
 
 # Check internet status
 CHECK_INTERNET () {
-  local attempt delay
+  local attempt delay command_rc=0 timeout_seconds="${UU_GLOBAL_INTERNET_TIMEOUT:-10}"
+  local executable="${CHECK_URL_EXE:-ping}"
+  local error_code=CONNECTIVITY_FAILED error_message
+  [[ "$timeout_seconds" =~ ^[0-9]+$ && "$timeout_seconds" -gt 0 ]] || timeout_seconds=10
+  if [[ -z "${CHECK_URL:-}" ]]; then
+    error_code=CONNECTIVITY_CONFIGURATION_INVALID
+    command_rc=2
+    error_message='The configured connectivity-check address is empty.'
+  elif ! command -v "$executable" >/dev/null 2>&1; then
+    error_code=CONNECTIVITY_PROBE_UNAVAILABLE
+    command_rc=127
+    error_message='The configured connectivity probe program is not available on the host.'
+  elif ! command -v timeout >/dev/null 2>&1; then
+    error_code=CONNECTIVITY_CHECK_UNCLASSIFIED
+    command_rc=127
+    error_message='The timeout utility required to bound the host connectivity probe is unavailable.'
+  else
+    error_message='The configured connectivity probe returned failure; this alone does not establish that DNS or general Internet access is unavailable.'
+  fi
+  if [[ "$error_code" == CONNECTIVITY_CONFIGURATION_INVALID ||
+    "$error_code" == CONNECTIVITY_PROBE_UNAVAILABLE ||
+    "$error_code" == CONNECTIVITY_CHECK_UNCLASSIFIED ]]; then
+    printf 'HOST_CONNECTIVITY_CHECK_FAILED code=%s; %s\n' "$error_code" "$error_message" >&2
+    echo -e "\n${OR:-} ❌ Host update blocked: $error_message${CL:-}\n" >&2
+    exit 2
+  fi
   for attempt in 1 2 3; do
-    if "$CHECK_URL_EXE" -q -c1 "$CHECK_URL" &>/dev/null; then
+    if timeout --kill-after=2s "$timeout_seconds" "$executable" -q -c1 "$CHECK_URL" &>/dev/null; then
       [[ "$attempt" -gt 1 ]] && echo -e "${GN:-}✅ Internet connection available${CL:-}"
       return 0
+    else
+      command_rc=$?
     fi
     if [[ "$attempt" -lt 3 ]]; then
       delay=$((attempt + 1))
-      echo "Internet check failed (attempt $attempt/3), retrying..." >&2
+      echo "Configured connectivity probe failed (attempt $attempt/3, exit $command_rc), retrying..." >&2
       sleep "$delay"
     fi
   done
-  echo -e "\n${OR:-} ❌ Internet check fail - Can't update without internet${CL:-}\n"
+  if [[ "$command_rc" -eq 124 ]]; then
+    error_code=CONNECTIVITY_CHECK_TIMEOUT
+    error_message='The configured host connectivity probe timed out; its result is unknown.'
+  else
+    error_code=CONNECTIVITY_FAILED
+    error_message='The configured connectivity probe returned failure; this alone does not establish that DNS or general Internet access is unavailable.'
+  fi
+  printf 'HOST_CONNECTIVITY_CHECK_FAILED code=%s exit_code=%s\n' "$error_code" "$command_rc" >&2
+  echo -e "\n${OR:-} ❌ Host update blocked [$error_code, exit $command_rc]: $error_message${CL:-}\n" >&2
   exit 2
 }
 
@@ -1919,34 +2141,60 @@ CHECK_INTERNET () {
 # lifecycle commands remain single-shot and fail closed.
 UPDATE_GUEST_INTERNET_COMMAND() {
   local executable="${CHECK_URL_EXE:-ping}" url="${CHECK_URL:-}"
-  local executable_q url_q
-  [[ -n "$url" ]] || return 1
-  printf -v executable_q '%q' "$executable"
-  printf -v url_q '%q' "$url"
-  printf '%s -q -c1 %s >/dev/null 2>&1' "$executable_q" "$url_q"
+  UU_CONNECTIVITY_PROBE_COMMAND "$executable" "$url" false
 }
 
 UPDATE_GUEST_INTERNET_PCT() {
-  local command
+  local command output command_rc=0
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_PCT_COMMAND "$1" bash -c "$command"
+  output=$(RUN_PCT_COMMAND "$1" bash -c "$command" 2>&1) || command_rc=$?
+  if [[ "$command_rc" -eq 0 ]]; then return 0; fi
+  UU_CONNECTIVITY_CLASSIFY_FAILURE pct "$command_rc" "$output"
+  return "$command_rc"
 }
 
 UPDATE_GUEST_INTERNET_SSH() {
-  local command
+  local command output command_rc=0
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_SSH_COMMAND "$1" "$2" "$3" "$command"
+  output=$(RUN_SSH_COMMAND "$1" "$2" "$3" "$command" 2>&1) || command_rc=$?
+  if [[ "$command_rc" -eq 0 ]]; then return 0; fi
+  UU_CONNECTIVITY_CLASSIFY_FAILURE ssh "$command_rc" "$output"
+  return "$command_rc"
 }
 
 UPDATE_GUEST_INTERNET_QGA() {
-  local command
+  local command command_rc=0
   command=$(UPDATE_GUEST_INTERNET_COMMAND) || return 1
-  RUN_QEMU_COMMAND "$1" -- bash -c "$command"
+  QEMU_EXEC_ERROR_CLASS=""
+  QEMU_EXEC_STDOUT=""
+  QEMU_EXEC_STDERR=""
+  QEMU_EXEC_OUTPUT=""
+  RUN_QEMU_COMMAND "$1" -- bash -c "$command" >/dev/null || command_rc=$?
+  [[ "$command_rc" -eq 0 ]] && return 0
+  UU_CONNECTIVITY_CLASSIFY_FAILURE qga "$command_rc" \
+    "${QEMU_EXEC_STDOUT:-}${QEMU_EXEC_STDERR:-}${QEMU_EXEC_OUTPUT:-}" "${QEMU_EXEC_ERROR_CLASS:-}"
+  return "$command_rc"
 }
 
 UPDATE_GUEST_INTERNET_RETRY() {
-  UPDATE_GUEST_INTERNET_COMMAND >/dev/null || return 1
+  local command_rc=0
+  UPDATE_GUEST_INTERNET_COMMAND >/dev/null || command_rc=$?
+  if [[ "$command_rc" -ne 0 ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CONFIGURATION_INVALID
+    UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity-check address is empty or invalid.'
+    # shellcheck disable=SC2034 # consumed by UPDATE_GUEST_INTERNET_REPORT_FAILURE
+    UU_CONNECTIVITY_ERROR_RC="$command_rc"
+    return 1
+  fi
   UU_RETRY_READONLY_PROBE "$@"
+}
+
+UPDATE_GUEST_INTERNET_REPORT_FAILURE() {
+  local kind="${1:-guest}" target="${2:-unknown}"
+  printf '❌ Update blocked by connectivity preflight for %s %s [%s, exit %s]: %s\n' \
+    "$kind" "$target" "${UU_CONNECTIVITY_ERROR_CODE:-CONNECTIVITY_CHECK_UNCLASSIFIED}" \
+    "${UU_CONNECTIVITY_ERROR_RC:-unknown}" \
+    "${UU_CONNECTIVITY_ERROR_MESSAGE:-The probe result could not be classified.}" >&2
 }
 
 ARGUMENTS () {
@@ -2655,8 +2903,15 @@ QUEUE_GUEST_POST_UPDATE_CHECK() {
 
 FINALIZE_GUEST_POST_UPDATE_STATUS() {
   local target="$1" kind="$2" mutation_completed="${3:-true}"
-  local refresh_rc=0 queued=false output_file=""
+  local refresh_rc=0 queued=false output_file="" expected_type="$kind" expected_node mutation_kind="$kind"
   [[ "$UPDATE_POST_CHECK_PENDING_TARGET" == "$target" ]] && queued=true
+  [[ "$mutation_kind" == ccontainer ]] && mutation_kind=lxc
+  [[ "$mutation_kind" == cvm ]] && mutation_kind=vm
+  if [[ -n "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$mutation_kind:$target]-}" ]]; then
+    GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$target" "$mutation_kind" || true
+    UPDATE_FAILURE=true
+    return 1
+  fi
   if [[ "$mutation_completed" != true ]]; then
     UPDATE_FAILURE=true
     printf 'Post-update result for %s was not finalized because its package mutation reservation could not be completed.\n' \
@@ -2675,26 +2930,41 @@ FINALIZE_GUEST_POST_UPDATE_STATUS() {
         CCONTAINER=""
       fi
       UPDATE_CHECK
-      local check_rc=$?
+      refresh_rc=$?
       CCONTAINER=""
       CVM=""
-      return "$check_rc"
+    else
+      return 0
     fi
-    return 0
-  fi
-
-  if [[ "$queued" == true && "$WELCOME_SCREEN" == true ]]; then
-    echo -e "${OR:-}--- Check Status for Welcome-Screen ---${CL:-}"
-    output_file="$CHECK_OUTPUT_FILE"
-  fi
-  CAPTURE_POST_UPDATE_STATUS "$target" "$kind" "$output_file"
-  refresh_rc="$POST_UPDATE_STATUS_CAPTURE_RC"
-  if [[ "$queued" == true && "$WELCOME_SCREEN" == true ]]; then
-    echo -e "${GN:-}---          Finished check         ---${CL:-}\n"
-    [[ "$WILL_STOP" != true ]] && echo
+  else
+    if [[ "$queued" == true && "$WELCOME_SCREEN" == true ]]; then
+      echo -e "${OR:-}--- Check Status for Welcome-Screen ---${CL:-}"
+      output_file="$CHECK_OUTPUT_FILE"
+    fi
+    CAPTURE_POST_UPDATE_STATUS "$target" "$kind" "$output_file"
+    refresh_rc="$POST_UPDATE_STATUS_CAPTURE_RC"
+    if [[ "$queued" == true && "$WELCOME_SCREEN" == true ]]; then
+      echo -e "${GN:-}---          Finished check         ---${CL:-}\n"
+      [[ "$WILL_STOP" != true ]] && echo
+    fi
   fi
 
   [[ "$queued" == true ]] || return 0
+  if [[ -n "${UPDATE_TARGET_APT_CLEANING_FAILURE_STEP[$target]-}" ]]; then
+    local cleaning_rc="${UPDATE_TARGET_APT_CLEANING_FAILURE_RC[$target]}"
+    local cleaning_step="${UPDATE_TARGET_APT_CLEANING_FAILURE_STEP[$target]}"
+    if [[ "$refresh_rc" -ne 0 ]]; then
+      printf 'POST_UPDATE_STATUS_REFRESH_FAILED target=%s exit_code=%s after APT %s failure; package freshness remains invalidated.\n' \
+        "$target" "$refresh_rc" "$cleaning_step" >&2
+    fi
+    expected_type="$kind"
+    [[ "$expected_type" == ccontainer ]] && expected_type=lxc
+    [[ "$expected_type" == cvm ]] && expected_type=vm
+    expected_node="${UU_API_EXPECTED_TARGET_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}"
+    RECORD_UPDATE_RESULT "$target" failed "$cleaning_rc" "" "" "" "" "" \
+      "$expected_type" "$expected_node" || return 1
+    return 0
+  fi
   if [[ "$refresh_rc" == 0 ]]; then
     RECORD_UPDATE_RESULT "$target" success 0 || return 1
     return 0
@@ -3300,7 +3570,7 @@ EXTRAS () {
 # targets are attempted and the overall run remains failed when disabled.
 RUN_GUEST_EXTRA_UPDATES() {
   local target="$1" extra_rc
-  GUEST_LIFECYCLE_MUTATION_GUARD || return 41
+  GUEST_LIFECYCLE_MUTATION_GUARD "${GUEST_LIFECYCLE_VM_TRANSPORT:-auto}" || return 41
   if EXTRAS; then
     return 0
   else
@@ -3390,11 +3660,11 @@ DIST_UPGRADE () {
       echo -e "${OR:-}--- Enable stop on error ---\n${CL:-}"
       set -e
       echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
-      pct exec "$CONTAINER" -- bash -c "apt-get update -y"
+      pct exec "$CONTAINER" -- bash -c "timeout $APT_INDEX_REFRESH_TIMEOUT apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT update -y"
       echo -e "${OR:-}--- APT UPGRADE ---${CL:-}"
       pct exec "$CONTAINER" -- bash -c "apt-get $DPKG_OPTIONS_STRING dist-upgrade -y"
       echo -e "${OR:-}--- Cleaning ---${CL:-}"
-      pct exec "$CONTAINER" -- bash -c "apt-get --purge autoremove -y && apt-get autoclean -y"
+      pct exec "$CONTAINER" -- bash -c "apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT --purge autoremove -y && apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT autoclean -y"
       echo -e "\n${OR:-}--- Need 5Gig on root folder for upgrade - check it now ---${CL:-}"
       if [[ $(pct exec "$CONTAINER" -- bash -c "df --output=avail -BG / | tail -1 | sed 's/G//'") -gt 5 ]]; then
         echo -e "✅ OK\n"
@@ -3407,7 +3677,7 @@ DIST_UPGRADE () {
           pct exec "$CONTAINER" -- bash -c "sed -i 's/bookworm/trixie/g' /etc/apt/sources.list"
           pct exec "$CONTAINER" -- bash -c "find /etc/apt/sources.list.d -type f -exec sed -i 's/bookworm/trixie/g' {} \;"
           echo -e "${OR:-}--- APT UPDATE for Trixie ---${CL:-}"
-          pct exec "$CONTAINER" -- bash -c "apt-get update -y"
+          pct exec "$CONTAINER" -- bash -c "timeout $APT_INDEX_REFRESH_TIMEOUT apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT update -y"
           echo -e "${OR:-}--- APT UPGRADE for Trixie ---${CL:-}"
           pct exec "$CONTAINER" -- bash -c "apt-get $DPKG_OPTIONS_STRING dist-upgrade -y"
           echo -e "\n${GR:-}✅ UPGRADE to Trixie done ${CL:-}"
@@ -3685,7 +3955,7 @@ fi
 # A non-zero transport status is returned unchanged.
 RUN_QEMU_COMMAND () {
   if declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 &&
-    ! GUEST_LIFECYCLE_MUTATION_GUARD; then
+    ! GUEST_LIFECYCLE_MUTATION_GUARD qga; then
     return 41
   fi
   QEMU_GUEST_EXEC "$@"
@@ -3702,16 +3972,40 @@ RUN_QEMU_COMMAND () {
 }
 
 RUN_QEMU_DURABLE () {
+  local active_key="" previous_active_key=""
   if declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 &&
-    ! GUEST_LIFECYCLE_MUTATION_GUARD; then
+    ! GUEST_LIFECYCLE_MUTATION_GUARD qga; then
     return 41
+  fi
+  if [[ "${VM:-}" =~ ^[0-9]+$ ]]; then
+    active_key="vm:$VM"
+    previous_active_key="$UPDATE_ACTIVE_APT_MUTATION_KEY"
+    UPDATE_ACTIVE_APT_MUTATION_KEY="$active_key"
   fi
   QEMU_GUEST_EXEC_DURABLE "$@"
   if [[ $QEMU_EXEC_TRANSPORT_RC -ne 0 ]]; then
     [[ -n "$QEMU_EXEC_OUTPUT" ]] && printf '%s\n' "$QEMU_EXEC_OUTPUT"
+    case "${QEMU_EXEC_ERROR_CLASS:-}" in
+      QGA_START_TIMEOUT|QGA_TIMEOUT|QGA_GUEST_EXEC_STATUS|QGA_INVALID_PID)
+        if [[ -n "$active_key" ]]; then
+          UPDATE_TARGET_APT_MUTATION_UNVERIFIED["$active_key"]="qga-command-state-unknown:$QEMU_EXEC_TRANSPORT_RC"
+          UPDATE_FAILURE=true
+          SAFETY_FAILURE=true
+          [[ "${EXIT_ON_ERROR:-true}" == false ]] || UPDATE_ABORT_AFTER_CURRENT_TARGET=true
+          printf 'APT_MUTATION_COMPLETION_UNVERIFIED target=%s transport=%s exit_code=%s; durable guest command state is unknown, retaining package reservation.\n' \
+            "$active_key" "$QEMU_EXEC_ERROR_CLASS" "$QEMU_EXEC_TRANSPORT_RC" >&2
+        fi
+        ;;
+    esac
+    if [[ -n "$active_key" && -z "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$active_key]-}" ]]; then
+      UPDATE_ACTIVE_APT_MUTATION_KEY="$previous_active_key"
+    fi
     return "$QEMU_EXEC_TRANSPORT_RC"
   fi
   printf '%s' "$QEMU_EXEC_STDOUT"
+  if [[ -n "$active_key" && -z "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$active_key]-}" ]]; then
+    UPDATE_ACTIVE_APT_MUTATION_KEY="$previous_active_key"
+  fi
   return "$QEMU_EXEC_EXITCODE"
 }
 
@@ -3918,7 +4212,7 @@ UPDATE_HOST () {
   local remote_workspace="" remote_job_unit="" remote_state_dir=""
   local remote_started_at="" remote_finished_at="" remote_state="" remote_workspace_setup=""
   local remote_finalize_command="" remote_handoff_rc=0
-  local controller_status_context_file="" expected_scope_env=""
+  local controller_status_context_file="" expected_scope_env="" context_exporter="" context_export_rc=0
   local apt_count_file rpm_count_file package_count_file product_metadata_file source
   local selected_pair selected_id selected_kind expected_kind previous_id index
   local -a selected_pairs=() selected_ids=()
@@ -3944,6 +4238,10 @@ UPDATE_HOST () {
   fi
   if [[ "${UU_API_ACTION:-}" == update ]]; then
     API_UPDATE_REJECT_UNSAFE_SCRIPT_PATH "$HOST" host proxmox || return $?
+  fi
+  if [[ -n "${UU_UPDATE_RUN_ID:-}" ]]; then
+    printf -v selected_scope_env 'UU_UPDATE_RUN_ID=%q ' "$UU_UPDATE_RUN_ID"
+    remote_update_env+="$selected_scope_env"
   fi
   if [[ -z "$host_node" ]]; then
     host_node=$(cluster_target_node_for_host "$HOST") || {
@@ -4108,9 +4406,14 @@ UPDATE_HOST () {
       [[ -f "$source" ]] || continue
       scp "$source" "$HOST:$remote_workspace/exit/$(basename -- "$source")"
     done
-    if [[ "$remote_status_scope" == selected-guests ]]; then
-      declare -F STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXTS >/dev/null 2>&1 || {
-        printf 'Controller mutation context export is unavailable; refusing remote guest dispatch.\n' >&2
+    if [[ "$remote_status_scope" == selected-guests || "$remote_status_scope" == host ]]; then
+      if [[ "$remote_status_scope" == selected-guests ]]; then
+        context_exporter=STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXTS
+      else
+        context_exporter=STATUS_MODEL_EXPORT_REMOTE_NODE_TASK_CONTEXT
+      fi
+      declare -F "$context_exporter" >/dev/null 2>&1 || {
+        printf 'Controller task-reconciliation context export is unavailable; refusing remote dispatch.\n' >&2
         ssh -q -p "$SSH_PORT" "$HOST" \
           "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
         UPDATE_FAILURE=true
@@ -4130,13 +4433,28 @@ UPDATE_HOST () {
         UPDATE_FAILURE=true
         return 1
       }
-      if ! STATUS_MODEL_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" \
-        STATUS_MODEL_EXPORT_PACKAGE_MUTATION_CONTEXTS "$host_node" "$remote_operation_id" \
-        "${selected_pairs[@]}" > "$controller_status_context_file"; then
+      if [[ "$remote_status_scope" == selected-guests ]]; then
+        if STATUS_MODEL_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" \
+          "$context_exporter" "$host_node" "$remote_operation_id" \
+          "${selected_pairs[@]}" > "$controller_status_context_file"; then
+          context_export_rc=0
+        else
+          context_export_rc=$?
+        fi
+      else
+        if STATUS_MODEL_FILE="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}" \
+          "$context_exporter" "$host_node" "$remote_operation_id" \
+          > "$controller_status_context_file"; then
+          context_export_rc=0
+        else
+          context_export_rc=$?
+        fi
+      fi
+      if [[ "$context_export_rc" -ne 0 ]]; then
         rm -f -- "$controller_status_context_file"
         ssh -q -p "$SSH_PORT" "$HOST" \
           "rm -rf -- $(printf '%q' "$remote_workspace")" >/dev/null 2>&1 || true
-        printf 'Controller mutation context is invalid for selected guests on %s; refusing remote dispatch.\n' \
+        printf 'Controller task-reconciliation context is invalid for remote node %s; refusing dispatch.\n' \
           "$host_node" >&2
         UPDATE_FAILURE=true
         return 46
@@ -4227,7 +4545,7 @@ UPDATE_HOST () {
 
 # shellcheck disable=SC2015
 UPDATE_HOST_ITSELF () {
-  local host_target
+  local host_target pveupdate_rc=0 pveupdate_output="" cleaning_rc=0
   host_target="$(HOST_UPDATE_TARGET_ID)"
   HOST_UPDATE_BASELINE_PREFLIGHT "$host_target" || return 1
   if [[ "${UPDATE_PENDING_BEFORE["$host_target"]-}" == 0 ]]; then
@@ -4264,12 +4582,32 @@ UPDATE_HOST_ITSELF () {
     RECORD_UPDATE_RESULT "$host_target" success 0 || return 1
     return 0
   fi
+
+  # pveupdate refreshes Proxmox's package-update view (including the APT
+  # indexes).  Preserve its real result and then collect a new authoritative
+  # baseline; the earlier preflight must not be used after that refresh.
+  if pveupdate_output=$(timeout 180 pveupdate 2>&1); then
+    [[ -z "$pveupdate_output" ]] || printf '%s\n' "$pveupdate_output"
+  else
+    pveupdate_rc=$?
+    printf 'PVEUPDATE_FAILED exit_code=%s\n' "$pveupdate_rc" >&2
+    [[ -z "$pveupdate_output" ]] || printf '%s\n' "$pveupdate_output" >&2
+    UPDATE_TARGET_OPTIONAL_WARNINGS["$host_target"]=true
+    UPDATE_WARNING=true
+    UPDATE_WARNING_REAL=true
+  fi
+  HOST_UPDATE_BASELINE_PREFLIGHT "$host_target" || return 1
+  if [[ "${UPDATE_PENDING_BEFORE["$host_target"]-}" == 0 ]]; then
+    RECORD_UPDATE_RESULT "$host_target" success 0 || return 1
+    return 0
+  fi
+
   REQUIRE_PACKAGE_DATA_INVALIDATION || return 1
   MARK_PACKAGE_DATA_INVALIDATED "$host_target" host "${host_target#host:}" || {
     UPDATE_FAILURE=true
     return 1
   }
-  echo -e "${OR:-}--- PVE UPDATE ---${CL:-}" && pveupdate || true
+  [[ "$pveupdate_rc" -eq 0 ]] && echo -e "${OR:-}--- PVE UPDATE ---${CL:-}"
   if ! DPKG_REPAIR_PREPARE "host:$(hostname -s 2>/dev/null || hostname)" \
       "Proxmox host (no snapshot/backup protection)" DPKG_REPAIR_RUN_LOCAL; then
     ERROR_CODE=1
@@ -4281,23 +4619,31 @@ UPDATE_HOST_ITSELF () {
   fi
   if EFFECTIVE_HEADLESS; then
     echo -e "\n${OR:-}--- APT UPGRADE HEADLESS ---${CL:-}" && \
-    RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+    RUN_APT_MUTATION "$host_target" host APT_COMMAND "${DPKG_OPTIONS[@]}" dist-upgrade -y || { ERROR_CODE=$?; GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$host_target" host || true; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     if [[ $ERROR_CODE != "" ]]; then return; fi
   else
     if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
       echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}" && \
-      RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_APT_MUTATION "$host_target" host APT_COMMAND "${DPKG_OPTIONS[@]}" dist-upgrade -y || { ERROR_CODE=$?; GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$host_target" host || true; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
     else
       echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}" && \
-      RUN_UPDATE_COMMAND APT_COMMAND "${DPKG_OPTIONS[@]}" -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_APT_MUTATION "$host_target" host APT_COMMAND "${DPKG_OPTIONS[@]}" -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y || { ERROR_CODE=$?; GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$host_target" host || true; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
     fi
   fi
-  echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}" && \
-  RUN_UPDATE_COMMAND APT_COMMAND --purge autoremove -y || { ERROR_CODE=$?; ID=$HOSTNAME; NAME=$HOSTNAME; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-  if [[ $ERROR_CODE != "" ]]; then return; fi
+  echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}"
+  if RUN_APT_CLEANING_STEP "$host_target" host autoremove APT_COMMAND --purge autoremove -y; then
+    :
+  else
+    cleaning_rc=$?
+  fi
   echo
+  if GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$host_target" host; then
+    :
+  else
+    return 124
+  fi
   # Complete the local mutation reservation before the post-update check.
   # Without this transition, the status model correctly treats the next
   # observation as having started during an active mutation and rejects the
@@ -4306,6 +4652,16 @@ UPDATE_HOST_ITSELF () {
     UPDATE_FAILURE=true
     return 1
   }
+  if [[ "$cleaning_rc" -ne 0 ]]; then
+    CAPTURE_POST_UPDATE_STATUS "$host_target" chost
+    if [[ "$POST_UPDATE_STATUS_CAPTURE_RC" -ne 0 ]]; then
+      printf 'POST_UPDATE_STATUS_REFRESH_FAILED target=%s exit_code=%s after APT autoremove failure; package freshness remains invalidated.\n' \
+        "$host_target" "$POST_UPDATE_STATUS_CAPTURE_RC" >&2
+    fi
+    RECORD_UPDATE_RESULT "$host_target" failed "$cleaning_rc" "" "" "" "" "" \
+      host "${host_target#host:}" || return 1
+    return "$cleaning_rc"
+  fi
   CHOST="true"
   UPDATE_CHECK
   CHOST=""
@@ -4393,6 +4749,7 @@ CONTAINER_UPDATE_START () {
           SINGLE_TARGET_EXECUTED=true
           if GUEST_LIFECYCLE_BEGIN lxc "$CONTAINER" stopped true; then
             UPDATE_CONTAINER "$CONTAINER"
+            GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$CONTAINER" lxc || true
             if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$CONTAINER" ]] &&
               ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL lxc "$CONTAINER" after_update; then
               GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
@@ -4403,7 +4760,9 @@ CONTAINER_UPDATE_START () {
             GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
           fi
           mutation_completed=true
-          if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc; then
+          if [[ -n "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[lxc:$CONTAINER]-}" ]]; then
+            mutation_completed=false
+          elif ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc; then
             UPDATE_FAILURE=true
             mutation_completed=false
           fi
@@ -4451,12 +4810,15 @@ CONTAINER_UPDATE_START () {
         fi
         SINGLE_TARGET_EXECUTED=true
         UPDATE_CONTAINER "$CONTAINER"
+        GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$CONTAINER" lxc || true
         if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$CONTAINER" ]] &&
           ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL lxc "$CONTAINER" after_update; then
           GUEST_LIFECYCLE_ABORT_UPDATE lxc "$CONTAINER" "$GUEST_LIFECYCLE_ERROR" || true
         fi
         mutation_completed=true
-        if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc; then
+        if [[ -n "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[lxc:$CONTAINER]-}" ]]; then
+          mutation_completed=false
+        elif ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$CONTAINER" lxc; then
           UPDATE_FAILURE=true
           mutation_completed=false
         fi
@@ -4523,7 +4885,7 @@ UPDATE_CONTAINER () {
   # Check Internet connection
   if [[ "$OS" != alpine ]]; then
     if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_PCT "$CONTAINER"; then
-      echo -e "${OR:-} ❌ Internet check fail - skip this container${CL:-}\n"
+      UPDATE_GUEST_INTERNET_REPORT_FAILURE LXC "$CONTAINER"
       UPDATE_FAILURE=true
       return
     fi
@@ -4592,9 +4954,9 @@ UPDATE_CONTAINER () {
     if pct exec "$CONTAINER" -- bash -c "grep -rnw /etc/apt -e unifi >/dev/null 2>&1"; then
       UNIFI="true"
       # --allow-releaseinfo-change needed because Unifi regularly changes repository metadata between versions
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update --allow-releaseinfo-change" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)timeout $APT_INDEX_REFRESH_TIMEOUT apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT update --allow-releaseinfo-change" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     else
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get update" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)timeout $APT_INDEX_REFRESH_TIMEOUT apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT update" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
     fi
     if [[ $ERROR_CODE != "" ]]; then return; fi
 
@@ -4630,33 +4992,43 @@ UPDATE_CONTAINER () {
     # Check END
     if EFFECTIVE_HEADLESS; then
       echo -e "\n${OR:-}--- APT UPGRADE HEADLESS ---${CL:-}"
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_APT_MUTATION "$CONTAINER" lxc pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
       UNIFI=""
       if [[ $ERROR_CODE != "" ]]; then return; fi
     elif [[ "$UNIFI" == true ]]; then
       echo -e "\n${OR:-}--- APT UPGRADE HEADLESS (Unifi) ---${CL:-}"
       # Use --force-confdef/--force-confold to suppress Unifi interactive prompts
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+      RUN_APT_MUTATION "$CONTAINER" lxc pct exec "$CONTAINER" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
       UNIFI=""
       if [[ $ERROR_CODE != "" ]]; then return; fi
     else
       echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
       if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
-        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        RUN_APT_MUTATION "$CONTAINER" lxc pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
       else
-        RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        RUN_APT_MUTATION "$CONTAINER" lxc pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
       fi
     fi
+      QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
       echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}"
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get --purge autoremove -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-      if [[ $ERROR_CODE != "" ]]; then return; fi
-      RUN_UPDATE_COMMAND pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get autoclean -y" || { ERROR_CODE=$?; ID=$CONTAINER; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-      if [[ $ERROR_CODE != "" ]]; then return; fi
+      if RUN_APT_CLEANING_STEP "$CONTAINER" lxc autoremove \
+        pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT --purge autoremove -y"; then
+        :
+      else
+        local cleaning_rc=$?
+        return "$cleaning_rc"
+      fi
+      if RUN_APT_CLEANING_STEP "$CONTAINER" lxc autoclean \
+        pct exec "$CONTAINER" -- bash -c "$(APT_FRONTEND_PREFIX)apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT autoclean -y"; then
+        :
+      else
+        local cleaning_rc=$?
+        return "$cleaning_rc"
+      fi
       RUN_GUEST_EXTRA_UPDATES "$CONTAINER"
       TRIM_FILESYSTEM || return $?
-      QUEUE_GUEST_POST_UPDATE_CHECK "$CONTAINER"
   elif [[ "$OS" =~ fedora ]]; then
     echo -e "\n${OR:-}--- DNF UPGRATE ---${CL:-}"
     REFRESH_GUEST_PACKAGE_BASELINE "$CONTAINER" lxc dnf pct \
@@ -4813,6 +5185,7 @@ VM_UPDATE_START () {
           SINGLE_TARGET_EXECUTED=true
           if GUEST_LIFECYCLE_BEGIN vm "$VM" stopped true; then
             UPDATE_VM "$VM"
+            GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$VM" vm || true
           else
             lifecycle_rc=$?
             GUEST_LIFECYCLE_ERROR="${GUEST_LIFECYCLE_ERROR:-post_start_probe_failed:$lifecycle_rc}"
@@ -4823,7 +5196,9 @@ VM_UPDATE_START () {
             GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR" || true
           fi
           mutation_completed=true
-          if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm; then
+          if [[ -n "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[vm:$VM]-}" ]]; then
+            mutation_completed=false
+          elif ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm; then
             UPDATE_FAILURE=true
             mutation_completed=false
           fi
@@ -4864,12 +5239,15 @@ VM_UPDATE_START () {
         fi
         SINGLE_TARGET_EXECUTED=true
         UPDATE_VM "$VM"
+        GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$VM" vm || true
         if [[ "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" != "$VM" ]] &&
           ! GUEST_LIFECYCLE_ASSERT_OPERATIONAL vm "$VM" after_update; then
           GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR" || true
         fi
         mutation_completed=true
-        if ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm; then
+        if [[ -n "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[vm:$VM]-}" ]]; then
+          mutation_completed=false
+        elif ! MARK_PACKAGE_DATA_MUTATION_COMPLETE "$VM" vm; then
           UPDATE_FAILURE=true
           mutation_completed=false
         fi
@@ -5042,6 +5420,10 @@ UPDATE_VM () {
         ;;
     esac
   fi
+  if [[ "${GUEST_LIFECYCLE_VM_TRANSPORT:-}" == qga ]]; then
+    UPDATE_VM_QEMU
+    return $?
+  fi
   if [[ "$ssh_profile_configured" == true ]]; then
     if ! INTERNAL_SSH_RESOLVE_VM "$VM" "${IP:-}" "${USER:-root}" "${SSH_VM_PORT:-22}"; then
       echo -e "${RD:-}  ❌ Could not resolve SSH configuration for VM $VM: ${INTERNAL_SSH_ERROR:-unknown error}${CL:-}" >&2
@@ -5061,8 +5443,12 @@ UPDATE_VM () {
       echo -e "ℹ ${OR:-} $SSH_START_DELAY_TIME seconds is set for sleep between tryouts in SSH-VM config file${CL:-}\n"
       if ! WAIT_FOR_BOOTUP_SSH; then
         START_WAITING=false
-        UPDATE_VM_QEMU
-        return
+        if GUEST_LIFECYCLE_ASSERT_OPERATIONAL vm "$VM" transport_fallback qga; then
+          UPDATE_VM_QEMU
+          return $?
+        fi
+        GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+        return 1
       fi
     fi
     if ! RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" exit >/dev/null 2>&1; then
@@ -5071,7 +5457,12 @@ UPDATE_VM () {
   Infos can be found here:<https://github.com/BassT23/Proxmox/blob/${INSTALLED_BRANCH:-master}/ssh.md>
   Try to use QEMU insead\n"
       START_WAITING=false
-      UPDATE_VM_QEMU
+      if GUEST_LIFECYCLE_ASSERT_OPERATIONAL vm "$VM" transport_fallback qga; then
+        UPDATE_VM_QEMU
+      else
+        GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+        return 1
+      fi
     else
       # Run the selected VM transport for the complete operation.  Windows
       # uses its existing PowerShell/WUA commands through OpenSSH; QGA is only
@@ -5115,7 +5506,7 @@ UPDATE_VM () {
       elif [[ "${OS,,}" =~ debian|ubuntu|mint|kali|neon|devuan ]]; then
         # Check Internet connection
         if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_SSH "$IP" "$SSH_VM_PORT" "$USER"; then
-          echo -e "${OR:-} ❌ Internet check fail - skip this VM${CL:-}\n"
+          UPDATE_GUEST_INTERNET_REPORT_FAILURE VM "$VM"
           UPDATE_FAILURE=true
           return
         fi
@@ -5138,26 +5529,36 @@ UPDATE_VM () {
           fi
         fi
         echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
-        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get update -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "timeout $APT_INDEX_REFRESH_TIMEOUT ${apt_prefix}apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT update -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
         VM_REFRESH_PENDING_BEFORE || return $?
         echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
         local vm_apt_upgrade
         vm_apt_upgrade=$(VM_APT_UPGRADE_VERB)
         if [[ "$INCLUDE_PHASED_UPDATES" != "true" ]]; then
-          RUN_UPDATE_COMMAND ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" "${apt_prefix}apt-get ${DPKG_OPTIONS_STRING} ${vm_apt_upgrade} -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+          RUN_APT_MUTATION "$VM" vm ssh -tt -q -p "$SSH_VM_PORT" "$USER"@"$IP" "${apt_prefix}apt-get ${DPKG_OPTIONS_STRING} ${vm_apt_upgrade} -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
           if [[ $ERROR_CODE != "" ]]; then return; fi
         else
-          RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get ${DPKG_OPTIONS_STRING} -o APT::Get::Always-Include-Phased-Updates=true ${vm_apt_upgrade} -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
+          RUN_APT_MUTATION "$VM" vm ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get ${DPKG_OPTIONS_STRING} -o APT::Get::Always-Include-Phased-Updates=true ${vm_apt_upgrade} -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
           if [[ $ERROR_CODE != "" ]]; then return; fi
         fi
-        echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}"
-        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get --purge autoremove -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-        if [[ $ERROR_CODE != "" ]]; then return; fi
-        RUN_UPDATE_COMMAND ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get autoclean -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$UPDATE_STEP_OUTPUT"; ERROR; }
-        if [[ $ERROR_CODE != "" ]]; then return; fi
-        RUN_GUEST_EXTRA_UPDATES "$VM"
         QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
+        echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}"
+        if RUN_APT_CLEANING_STEP "$VM" vm autoremove \
+          ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT --purge autoremove -y"; then
+          :
+        else
+          local cleaning_rc=$?
+          return "$cleaning_rc"
+        fi
+        if RUN_APT_CLEANING_STEP "$VM" vm autoclean \
+          ssh -q -p "$SSH_VM_PORT" -tt "$USER"@"$IP" "${apt_prefix}apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT autoclean -y"; then
+          :
+        else
+          local cleaning_rc=$?
+          return "$cleaning_rc"
+        fi
+        RUN_GUEST_EXTRA_UPDATES "$VM"
       # Fedora
       elif [[ "$OS" =~ Fedora ]]; then
         echo -e "\n${OR:-}--- DNF UPGRADE ---${CL:-}"
@@ -5234,6 +5635,18 @@ UPDATE_VM_SSH_WINDOWS () {
 # shellcheck disable=SC2015
 UPDATE_VM_QEMU () {
   local qga_ready=false
+  if [[ "${GUEST_LIFECYCLE_VM_TRANSPORT:-}" != qga ]]; then
+    GUEST_LIFECYCLE_ERROR=qga_mutation_transport_not_preflighted
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS transport
+    GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+    return 44
+  fi
+  if ! QGA_CONFIG_ENABLED "$VM"; then
+    GUEST_LIFECYCLE_ERROR=qga_mutation_transport_not_configured
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS transport
+    GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+    return 44
+  fi
   echo -e " ▶${GN:-} Try to connect via QEMU${CL:-}"
   QGA_ERROR=""
   if WAIT_FOR_QGA; then
@@ -5272,7 +5685,8 @@ UPDATE_VM_QEMU () {
     elif [[ ${OS,,} =~ ubuntu|mint|kali|debian|devuan ]]; then
       # Check Internet connection
       if ! UPDATE_GUEST_INTERNET_RETRY UPDATE_GUEST_INTERNET_QGA "$VM"; then
-        echo -e "${OR:-} ❌ Internet is not reachable - skip the update${CL:-}\n"
+        UPDATE_GUEST_INTERNET_REPORT_FAILURE VM "$VM"
+        UPDATE_FAILURE=true
         return
       fi
       if ! DPKG_REPAIR_PREPARE "vm:$VM" "VM $VM via QEMU Guest Agent" DPKG_REPAIR_RUN_QGA "$VM"; then
@@ -5283,7 +5697,7 @@ UPDATE_VM_QEMU () {
         return
       fi
       echo -e "${OR:-}--- APT UPDATE ---${CL:-}"
-      RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
+      RUN_QEMU_COMMAND "$VM" --timeout "$APT_INDEX_REFRESH_TIMEOUT" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT update -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
       if [[ $ERROR_CODE != "" ]]; then return; fi
       VM_REFRESH_PENDING_BEFORE || return $?
       echo -e "\n${OR:-}--- APT UPGRADE ---${CL:-}"
@@ -5296,13 +5710,23 @@ UPDATE_VM_QEMU () {
         RUN_QEMU_DURABLE "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING -o APT::Get::Always-Include-Phased-Updates=true $vm_apt_upgrade -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
         if [[ $ERROR_CODE != "" ]]; then return; fi
       fi
-      echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}"
-      RUN_QEMU_COMMAND "$VM" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get --purge autoremove -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
-      if [[ $ERROR_CODE != "" ]]; then return; fi
-      RUN_QEMU_COMMAND "$VM" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get autoclean -y" || { ERROR_CODE=$?; ID=$VM; ERROR_MSG="$QEMU_EXEC_OUTPUT"; ERROR; }
-      if [[ $ERROR_CODE != "" ]]; then return; fi
-      echo
       QUEUE_GUEST_POST_UPDATE_CHECK "$VM"
+      echo -e "\n${OR:-}--- APT CLEANING ---${CL:-}"
+      if RUN_APT_CLEANING_STEP "$VM" vm autoremove \
+        RUN_QEMU_DURABLE "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT --purge autoremove -y"; then
+        :
+      else
+        local cleaning_rc=$?
+        return "$cleaning_rc"
+      fi
+      if RUN_APT_CLEANING_STEP "$VM" vm autoclean \
+        RUN_QEMU_DURABLE "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT autoclean -y"; then
+        :
+      else
+        local cleaning_rc=$?
+        return "$cleaning_rc"
+      fi
+      echo
     elif [[ "$OS" =~ Fedora ]]; then
       echo -e "\n${OR:-}--- DNF UPGRADE ---${CL:-}"
       REFRESH_GUEST_PACKAGE_BASELINE "$VM" vm dnf qga \
@@ -5366,7 +5790,7 @@ UPDATE_VM_QEMU_WINDOWS () {
   local windows_transport="${WINDOWS_UPDATE_TRANSPORT:-qga}"
 
   if [[ "${WINDOWS_UPDATE_STATUS_ONLY:-false}" != true ]]; then
-    GUEST_LIFECYCLE_MUTATION_GUARD || return 41
+    GUEST_LIFECYCLE_MUTATION_GUARD "$windows_transport" || return 41
   fi
 
   WINDOWS_UPDATE_EXEC() {
@@ -5636,13 +6060,21 @@ CLEAN_LOGFILE () {
 
 # Error handling
 ERROR () {
+  local lifecycle_error_code
   UPDATE_FAILURE=true
   if [[ "${WINDOWS_UPDATE_UNRESOLVED:-false}" != true &&
     "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" == "${ID:-}" &&
     "${GUEST_LIFECYCLE_ERROR:-}" != "" ]] &&
     declare -F STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
+    case "${GUEST_LIFECYCLE_FAILURE_CODE:-}" in
+      LIFECYCLE_UNSAFE_STATE|LIFECYCLE_STATE_UNVERIFIED|\
+      LIFECYCLE_TRANSPORT_UNAVAILABLE|LIFECYCLE_TASK_GUARD_BLOCKED)
+        lifecycle_error_code="$GUEST_LIFECYCLE_FAILURE_CODE"
+        ;;
+      *) lifecycle_error_code=LIFECYCLE_STATE_UNVERIFIED ;;
+    esac
     STATUS_MODEL_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" "" "" "" "" \
-      LIFECYCLE_UNSAFE_STATE "$ERROR_MSG" || true
+      "$lifecycle_error_code" "$ERROR_MSG" || true
   elif [[ "${WINDOWS_UPDATE_UNRESOLVED:-false}" != true &&
     "${CCONTAINER:-}" == true && "${ID:-}" =~ ^[0-9]+$ ]] &&
     declare -F STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then

@@ -33,6 +33,24 @@ grep -Fq '"targets"' "$WORK_DIR/status-output"
 cat > "$WORK_DIR/update.sh" <<'EOF'
 #!/usr/bin/env bash
 printf 'UPDATE_TARGET=%s\n' "$1" >> "$POST_REFRESH_LOG"
+if [[ $# -eq 0 && -n "${UU_UPDATE_RUN_ID:-}" ]]; then
+  python3 - "$UU_STATUS_MODEL_FILE" "$UU_UPDATE_RUN_ID" <<'PY'
+import json, sys
+from datetime import datetime, timezone
+path, run_id = sys.argv[1:]
+stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+payload = {"schema_version": 1, "targets": [{
+    "id": "host:node1", "type": "host", "node": "node1", "transport": "local",
+    "reachable": True, "check_status": "ok", "updates": {"available": 1},
+    "package_checked_at": stamp, "package_data_invalidated": False,
+    "package_mutation_in_progress": False,
+    "last_update": {"status": "success", "timestamp": stamp, "exit_code": 0,
+                    "pending_before": 1, "run_id": run_id},
+}]}
+with open(path, "w", encoding="utf-8") as output:
+    json.dump(payload, output)
+PY
+fi
 exit 0
 EOF
 cat > "$WORK_DIR/check.sh" <<'EOF'
@@ -123,6 +141,7 @@ message=
 source=
 EOF
 POST_REFRESH_LOG="$WORK_DIR/log" UU_JOB_STATE_DIR="$WORK_DIR/jobs" \
+  UU_LOCAL_FILES="$WORK_DIR" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
   UU_CHECK_CLI="$WORK_DIR/check.sh" \
   "$ROOT_DIR/job-runner.sh" run-global "$unit" "$WORK_DIR/update.sh" >/dev/null
 grep -Fq 'CHECK_SCOPE= CHECK_ARGS=check' "$WORK_DIR/log"

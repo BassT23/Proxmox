@@ -75,9 +75,17 @@ for key in (
     "FREEBSD_UPDATES", "INCLUDE_PHASED_UPDATES", "VM_DIST_UPGRADE", "INCLUDE_FSTRIM",
     "FSTRIM_WITH_MOUNTPOINT", "PACMAN_ENVIRONMENT", "INCLUDE_HELPER_SCRIPTS",
     "EXTRA_GLOBAL", "IN_HEADLESS_MODE", "PIHOLE", "IOBROKER", "PTERODACTYL",
-    "OCTOPRINT", "DOCKER_COMPOSE", "UNIFI", "COMPOSE_PATH",
+    "OCTOPRINT", "DOCKER_COMPOSE", "DOCKER_CLEANUP", "DOCKER_CLEANUP_VOLUMES",
+    "UNIFI", "COMPOSE_PATH",
 ):
     assert key in server.CONFIG_KEYS, key
+assert "configLabels.DOCKER_CLEANUP='Docker Cleanup'" in page
+assert "configLabels.DOCKER_CLEANUP_VOLUMES='Include unused volumes in cleanup'" in page
+assert "Removes unused Docker resources globally on the target, not only resources belonging to updated Compose projects." in page
+assert "May permanently remove data stored in unused anonymous Docker volumes. Named volumes are not removed." in page
+assert "cleanup.disabled=!composeEnabled" in page
+assert "volumes.disabled=!cleanupEnabled" in page
+assert "form.querySelectorAll('[data-key]')" in page
 assert "Advanced settings" in page
 assert "Extra updates" in page
 assert "setLoginLoading(true)" in page

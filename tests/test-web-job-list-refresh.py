@@ -66,6 +66,13 @@ with tempfile.TemporaryDirectory(prefix="uu-web-job-list-") as temporary:
     rows = server.StatusHandler.jobs(handler, reconcile=False)
     assert rows[0]["status_refresh"] == "done"
 
+    remote_reference.write_text(
+        f"unit={remote_unit}\nstatus_refresh=retired\nstatus_refresh_reason=workspace_missing\n",
+        encoding="utf-8",
+    )
+    rows = server.StatusHandler.jobs(handler, reconcile=False)
+    assert rows[0]["status_refresh"] == "retired"
+
     remote_reference.unlink()
     remote_reference.symlink_to(runner.parent / "outside.ref")
     rows = server.StatusHandler.jobs(handler, reconcile=False)

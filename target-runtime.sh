@@ -20,6 +20,13 @@ PROXMOX_TASK_GUARD_ORIGINAL_STATE="unknown"
 PROXMOX_TASK_GUARD_ORIGINAL_BOOT_MARKER=""
 PROXMOX_TASK_GUARD_TARGET_KIND=""
 PROXMOX_TASK_LIST_FILE=""
+# Quote an arbitrary command string for one POSIX shell word. Keep the printf
+# format fixed: probe contents may contain percent sequences and newlines.
+UU_SHELL_QUOTE_POSIX() {
+  local value="$1" sq="'\\''"
+  printf "'%s'" "${value//\'/$sq}"
+}
+
 # Keep the caller-provided task context separate from the value this module
 # updates after each task. Otherwise a later target can inherit an earlier
 # task's operation ID from the same shell.
@@ -270,6 +277,7 @@ PROXMOX_TASK_GUARD_RECONCILE() {
   local owner="${4:-${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}}" marker="${5:-}"
   local path="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}/target-$target.json"
   local record state upid verb start_epoch exitstatus persisted_exitstatus guard_kind guard_target guard_owner guard_operation
+  local guard_verification="" guard_boot_marker=""
   local node operation_mismatch=false requested_operation=""
   local status_file="${UU_STATUS_MODEL_FILE:-${STATUS_MODEL_FILE:-${UU_LOCAL_FILES:-/etc/ultimate-updater}/status.json}}"
   local status_context_file="" status_validation_file="$status_file" validation_error=""
@@ -299,6 +307,7 @@ try:
     if not isinstance(record, dict) or any(key not in record for key in fields):
         raise ValueError("incomplete guard")
     values = [record[key] for key in fields]
+    values.extend((record.get("verification_state", ""), record.get("guest_boot_marker", "")))
     for value in values:
         if value is None: value = ""
         if not isinstance(value, (str, int)) or any(char in str(value) for char in ("\t", "\n", "\x1f")):
@@ -311,7 +320,8 @@ PY
     PROXMOX_TASK_LAST_DIAGNOSTIC=invalid_persisted_task_guard
     return 1
   }
-  IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus guard_original_state <<< "$record"
+  IFS=$'\x1f' read -r guard_kind guard_target guard_owner guard_operation state upid verb start_epoch exitstatus guard_original_state \
+    guard_verification guard_boot_marker <<< "$record"
   persisted_exitstatus="$exitstatus"
   [[ "$guard_kind" == "$kind" && "$guard_target" == "$target" &&
     "$guard_owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
@@ -353,10 +363,22 @@ PY
   fi
   if [[ -e "$status_validation_file" ]]; then
     validation_error=$(python3 - "$status_validation_file" "$target" "$kind" "$owner" \
-      "$guard_operation" "$requested_operation" "$operation_mismatch" 2>&1 <<'PY'
+      "$guard_operation" "$requested_operation" "$operation_mismatch" \
+      "$state" "$persisted_exitstatus" "$guard_verification" "$guard_boot_marker" 2>&1 <<'PY'
 import json, os, re, stat, sys
 from datetime import datetime
-path, target, kind, owner, guard_operation, requested_operation, operation_mismatch = sys.argv[1:]
+path, target, kind, owner, guard_operation, requested_operation, operation_mismatch, \
+    guard_state, guard_exitstatus, guard_verification, guard_boot_marker = sys.argv[1:]
+
+def valid_timestamp(value):
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return stamp.tzinfo is not None
+
 try:
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     metadata = os.fstat(fd)
@@ -364,6 +386,52 @@ try:
         raise ValueError("controller_snapshot_invalid")
     with os.fdopen(fd, encoding="utf-8") as source:
         payload=json.load(source)
+    if (isinstance(payload, dict) and payload.get("schema_version") == 1 and
+            payload.get("scope") == "remote-node-update"):
+        verified_guest_ready = guard_verification == "guest-ready"
+        verified_guest_stopped = (
+            guard_verification == "guest-stopped" and
+            guard_boot_marker == "stopped"
+        )
+        if (guard_state != "task-completed" or guard_exitstatus != "OK" or
+                not (verified_guest_ready or verified_guest_stopped)):
+            raise ValueError("task_guard_not_fully_verified")
+        if (payload.get("node") != owner or
+                payload.get("operation_id") != requested_operation):
+            raise ValueError("controller_node_operation_mismatch")
+        host = payload.get("host_reservation")
+        if (not isinstance(host, dict) or host.get("id") != f"host:{owner}" or
+                host.get("type") != "host" or host.get("node") != owner or
+                host.get("active") is not True or host.get("invalidated") is not True or
+                host.get("operation_id") != requested_operation or
+                type(host.get("generation")) is not int or host.get("generation") < 1 or
+                not valid_timestamp(host.get("invalidated_at"))):
+            raise ValueError("controller_node_reservation_invalid")
+        targets = payload.get("targets")
+        if not isinstance(targets, list):
+            raise ValueError("controller_snapshot_targets_invalid")
+        matches = [item for item in targets
+                   if isinstance(item, dict) and str(item.get("id")) == target]
+        if len(matches) != 1:
+            raise ValueError("controller_snapshot_target_missing_or_ambiguous")
+        record = matches[0]
+        if record.get("type") != kind or record.get("node") != owner:
+            raise ValueError("controller_snapshot_identity_mismatch")
+        if (record.get("generation_present") is not True or
+                type(record.get("generation")) is not int or record.get("generation") < 0):
+            raise ValueError("controller_snapshot_generation_invalid")
+        historical_operation = record.get("operation_id")
+        if (record.get("active_present") is not True or record.get("active") is not False or
+                record.get("invalidated_present") is not True or
+                record.get("invalidated") is not False or
+                (historical_operation not in (None, "") and
+                 (not isinstance(historical_operation, str) or
+                  not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", historical_operation) or
+                  historical_operation == requested_operation))):
+            raise ValueError("controller_snapshot_target_not_quiescent")
+        if not valid_timestamp(record.get("package_checked_at")):
+            raise ValueError("controller_snapshot_package_state_missing")
+        raise SystemExit(0)
     targets=payload.get("targets") if isinstance(payload,dict) else None
     if not isinstance(targets,list): raise ValueError("controller_snapshot_targets_invalid")
     matches=[item for item in targets if isinstance(item,dict) and str(item.get("id")) == target]
@@ -782,17 +850,30 @@ PY
 
 PROXMOX_TASK_TARGET_NO_COMPETING_TASKS() {
   local node="$1" target="$2" allowed_upid="${3:-}" row upid task_node task_status
+  local task_type task_id task_diagnostic_node
   PROXMOX_TASK_LIST_COLLECT "$node" "$target" active || return 1
   while IFS= read -r row; do
     [[ -n "$row" ]] || continue
-    IFS=$'\t' read -r upid task_node < <(python3 -c 'import json,sys; item=json.loads(sys.stdin.read()); print(item.get("upid", "") + "\t" + item.get("node", ""))' <<< "$row")
+    IFS=$'\t' read -r upid task_node task_type task_id < <(
+      python3 -c 'import json,sys; item=json.loads(sys.stdin.read()); print("\t".join((item.get("upid", ""), item.get("node") or "-", item.get("type", ""), str(item.get("id", "")))))' <<< "$row"
+    )
+    [[ "$task_node" != "-" ]] || task_node=""
     PROXMOX_TASK_EXTRACT_UPID "$upid" || { PROXMOX_TASK_LIST_ABORT invalid_active_task_upid; return 1; }
+    task_diagnostic_node="${task_node:-$PROXMOX_TASK_EXTRACTED_NODE}"
     [[ -z "$task_node" || "${task_node,,}" == "${node,,}" ]] || { PROXMOX_TASK_LIST_ABORT active_task_node_mismatch; return 1; }
     [[ "${PROXMOX_TASK_EXTRACTED_NODE,,}" == "${node,,}" ]] || { PROXMOX_TASK_LIST_ABORT active_task_upid_node_mismatch; return 1; }
     [[ "$upid" != "$allowed_upid" ]] || continue
     PROXMOX_TASK_STATUS_READ "$node" "$upid" || { PROXMOX_TASK_LIST_ABORT competing_task_status_unavailable; return 1; }
     task_status="$PROXMOX_TASK_STATUS_STATE"
     if [[ "$task_status" == running ]]; then
+      if [[ "$task_type" =~ ^[A-Za-z0-9_-]{1,32}$ && "$task_id" =~ ^[0-9]{1,9}$ &&
+        "$task_diagnostic_node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]]; then
+        printf 'PROXMOX_TASK_BLOCKED type=%s target=%s node=%s reason=competing_active_task_present\n' \
+          "$task_type" "$task_id" "$task_diagnostic_node" >&2
+      else
+        PROXMOX_TASK_LIST_ABORT competing_task_identity_unverified
+        return 1
+      fi
       PROXMOX_TASK_LIST_ABORT competing_active_task_present
       return 1
     fi
@@ -1227,6 +1308,88 @@ PY
   done
 }
 
+# Build a portable guest-side connectivity probe. The marker output lets the
+# caller distinguish a missing configured executable from a probe that ran and
+# failed, without forwarding arbitrary command output into status or logs.
+UU_CONNECTIVITY_PROBE_COMMAND() {
+  local executable="${1:-ping}" url="${2:-}" trap_hup="${3:-false}"
+  local executable_q url_q prefix=""
+  [[ -n "$executable" && -n "$url" ]] || return 2
+  declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || return 78
+  executable_q=$(UU_SHELL_QUOTE_POSIX "$executable") || return 78
+  url_q=$(UU_SHELL_QUOTE_POSIX "$url") || return 78
+  [[ "$trap_hup" == true ]] && prefix='trap "" HUP; '
+  printf -v UU_CONNECTIVITY_COMMAND \
+    '%sif ! command -v %s >/dev/null 2>&1; then printf "%%s\\n" "UU_CONNECTIVITY_PROBE|missing_program"; exit 127; fi; printf "%%s\\n" "UU_CONNECTIVITY_PROBE|started"; %s -q -c1 %s >/dev/null 2>&1; uu_probe_rc=$?; printf "UU_CONNECTIVITY_PROBE|finished|%%s\\n" "$uu_probe_rc"; exit "$uu_probe_rc"' \
+    "$prefix" "$executable_q" "$executable_q" "$url_q"
+  printf '%s\n' "$UU_CONNECTIVITY_COMMAND"
+}
+
+# Classify only facts established by the adapter result. A failed ping by
+# itself cannot distinguish DNS, ICMP filtering, routing, or another probe
+# failure, so those cases deliberately remain CONNECTIVITY_FAILED.
+UU_CONNECTIVITY_CLASSIFY_FAILURE() {
+  local transport="${1:-unknown}" command_rc="${2:-1}" output="${3:-}" qga_class="${4:-}"
+  local probe_finished=false probe_missing=false probe_started=false
+  UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_UNCLASSIFIED
+  UU_CONNECTIVITY_ERROR_MESSAGE='The connectivity probe failed for an undetermined reason.'
+  UU_CONNECTIVITY_REACHABLE=null
+  # shellcheck disable=SC2034 # consumed by check/update diagnostic callers
+  UU_CONNECTIVITY_ERROR_RC="$command_rc"
+  printf '%s\n' "$output" | grep -Eq '^UU_CONNECTIVITY_PROBE\|finished\|[0-9]+$' && probe_finished=true
+  printf '%s\n' "$output" | grep -Fqx 'UU_CONNECTIVITY_PROBE|missing_program' && probe_missing=true
+  printf '%s\n' "$output" | grep -Fqx 'UU_CONNECTIVITY_PROBE|started' && probe_started=true
+  if [[ "$probe_finished" == true ]]; then
+    # The marker proves the remote process ran, even if its chosen probe
+    # itself returned SSH's reserved-looking status 255.
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_FAILED
+    UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity probe returned failure; this alone does not establish that DNS or general Internet access is unavailable.'
+    # shellcheck disable=SC2034 # consumed by check-updates.sh to persist target reachability
+    UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$probe_missing" == true ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_PROBE_UNAVAILABLE
+    UU_CONNECTIVITY_ERROR_MESSAGE='The configured connectivity probe program is not available in the target.'
+    # shellcheck disable=SC2034 # consumed by check-updates.sh to persist target reachability
+    UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == ssh && "$command_rc" == 255 ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=SSH_TRANSPORT
+    UU_CONNECTIVITY_ERROR_MESSAGE='SSH transport failed while running the connectivity probe.'
+    UU_CONNECTIVITY_REACHABLE=false
+  elif [[ "$transport" == ssh && "$command_rc" == 124 ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    UU_CONNECTIVITY_ERROR_MESSAGE='The SSH connectivity probe timed out; its result is unknown.'
+    [[ "$probe_started" == true ]] && UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == pct && "$command_rc" == 124 ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    UU_CONNECTIVITY_ERROR_MESSAGE='The LXC connectivity probe timed out; its result is unknown.'
+    [[ "$probe_started" == true ]] && UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == qga && "$qga_class" == QGA_START_TIMEOUT ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    UU_CONNECTIVITY_ERROR_MESSAGE='The QEMU Guest Agent connectivity probe request timed out; its result is unknown.'
+  elif [[ "$transport" == qga && "$qga_class" == QGA_TIMEOUT ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    UU_CONNECTIVITY_ERROR_MESSAGE='The QEMU Guest Agent connectivity probe timed out; its result is unknown.'
+    # shellcheck disable=SC2034 # consumed by check-updates.sh to persist target reachability
+    UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == qga && ( "$qga_class" == QGA_GUEST_EXEC_STATUS || "$qga_class" == QGA_TRANSIENT ) ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=QGA_TRANSPORT
+    UU_CONNECTIVITY_ERROR_MESSAGE='QEMU Guest Agent transport failed while retrieving the connectivity probe result.'
+  elif [[ "$transport" == qga && ( "$qga_class" == QGA_GUEST_EXEC || "$qga_class" == QGA_INVALID_PID ) ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=QGA_GUEST_EXEC_FAILED
+    UU_CONNECTIVITY_ERROR_MESSAGE='QEMU Guest Agent could not execute the connectivity probe; the available evidence does not establish whether guest-exec is unsupported or another command error occurred.'
+    # shellcheck disable=SC2034 # consumed by check-updates.sh to persist target reachability
+    UU_CONNECTIVITY_REACHABLE=true
+  elif [[ "$transport" == qga && -n "$qga_class" ]]; then
+    UU_CONNECTIVITY_ERROR_CODE=QGA_TRANSPORT
+    UU_CONNECTIVITY_ERROR_MESSAGE='QEMU Guest Agent transport failed while running the connectivity probe.'
+  elif [[ "$command_rc" == 124 ]]; then
+    # shellcheck disable=SC2034 # consumed by the check/update transport callers
+    UU_CONNECTIVITY_ERROR_CODE=CONNECTIVITY_CHECK_TIMEOUT
+    # shellcheck disable=SC2034 # consumed by the check/update transport callers
+    UU_CONNECTIVITY_ERROR_MESSAGE='The connectivity probe timed out; its result is unknown.'
+  fi
+}
+
 # Retry one bounded, read-only guest probe once after a transient failure.
 # Callers retain responsibility for validating local probe configuration before
 # invoking this helper.  Keeping the retry here makes check and update paths
@@ -1264,6 +1427,239 @@ QGA_CONFIG_ENABLED() {
     1|enabled=1) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# Resolve an actually configured VM lifecycle transport.  SSH follows the
+# same precedence as update dispatch: an enabled Internal SSH entry overrides
+# the legacy VM profile; an explicit disablement is authoritative.  This
+# function only prepares transport data and never attempts a connection.
+PROXMOX_GUEST_LIFECYCLE_VM_SSH_CONFIG() {
+  local target="${1:-}" profile="${LOCAL_FILES:-/etc/ultimate-updater}/VMs/${1:-}" state=3
+  PROXMOX_LIFECYCLE_SSH_HOST=""
+  PROXMOX_LIFECYCLE_SSH_USER=root
+  PROXMOX_LIFECYCLE_SSH_PORT=22
+  if [[ -f "$profile" ]]; then
+    PROXMOX_LIFECYCLE_SSH_HOST=$(awk -F'"' '/^IP=/ {print $2; exit}' "$profile")
+    PROXMOX_LIFECYCLE_SSH_USER=$(awk -F'"' '/^USER=/ {print $2; exit}' "$profile")
+    PROXMOX_LIFECYCLE_SSH_PORT=$(awk -F'"' '/^SSH_VM_PORT=/ {print $2; exit}' "$profile")
+    PROXMOX_LIFECYCLE_SSH_USER="${PROXMOX_LIFECYCLE_SSH_USER:-root}"
+    PROXMOX_LIFECYCLE_SSH_PORT="${PROXMOX_LIFECYCLE_SSH_PORT:-22}"
+  fi
+  if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
+    if INTERNAL_SSH_TARGET_STATE vm "$target"; then state=0; else state=$?; fi
+    case "$state" in
+      0)
+        INTERNAL_SSH_RESOLVE_VM "$target" "$PROXMOX_LIFECYCLE_SSH_HOST" \
+          "$PROXMOX_LIFECYCLE_SSH_USER" "$PROXMOX_LIFECYCLE_SSH_PORT" || return 2
+        [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 3
+        PROXMOX_LIFECYCLE_SSH_HOST="${INTERNAL_SSH_HOST:-$PROXMOX_LIFECYCLE_SSH_HOST}"
+        PROXMOX_LIFECYCLE_SSH_USER="${INTERNAL_SSH_USER:-$PROXMOX_LIFECYCLE_SSH_USER}"
+        PROXMOX_LIFECYCLE_SSH_PORT="${INTERNAL_SSH_PORT:-$PROXMOX_LIFECYCLE_SSH_PORT}"
+        INTERNAL_SSH_USE_IDENTITY
+        ;;
+      1) return 3 ;;
+      2) return 2 ;;
+      3) ;;
+      *) return 2 ;;
+    esac
+  fi
+  if [[ "$state" == 3 && -n "$PROXMOX_LIFECYCLE_SSH_HOST" ]]; then
+    if declare -F INTERNAL_SSH_RESOLVE_VM >/dev/null 2>&1; then
+      INTERNAL_SSH_RESOLVE_VM "$target" "$PROXMOX_LIFECYCLE_SSH_HOST" \
+        "$PROXMOX_LIFECYCLE_SSH_USER" "$PROXMOX_LIFECYCLE_SSH_PORT" || return 2
+      [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 3
+      PROXMOX_LIFECYCLE_SSH_HOST="${INTERNAL_SSH_HOST:-$PROXMOX_LIFECYCLE_SSH_HOST}"
+      PROXMOX_LIFECYCLE_SSH_USER="${INTERNAL_SSH_USER:-$PROXMOX_LIFECYCLE_SSH_USER}"
+      PROXMOX_LIFECYCLE_SSH_PORT="${INTERNAL_SSH_PORT:-$PROXMOX_LIFECYCLE_SSH_PORT}"
+      INTERNAL_SSH_USE_IDENTITY
+    fi
+  fi
+  [[ -n "$PROXMOX_LIFECYCLE_SSH_HOST" ]] || return 3
+  return 0
+}
+
+PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT() {
+  local classification="$1" transport="$2" output="${3:-}"
+  printf 'UU_GUEST_PROBE_CLASS|%s\nUU_GUEST_TRANSPORT|%s\n' "$classification" "$transport"
+  if [[ "$classification" == ready ]]; then
+    printf '%s\n' "$output" | awk '
+      /^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|/ { ready=$0; next }
+      { print }
+      END { if (ready != "") print ready }
+    '
+  elif [[ -n "$output" ]]; then
+    printf '%s\n' "$output"
+  fi
+}
+
+PROXMOX_GUEST_LIFECYCLE_PROBE_ONE() {
+  local kind="$1" target="$2" transport="$3" script="$4" windows_command="$5"
+  local output="" rc=0 quoted encoded
+  PROXMOX_LIFECYCLE_PROBE_CLASS=unverified
+  PROXMOX_LIFECYCLE_PROBE_OUTPUT=""
+  PROXMOX_LIFECYCLE_PROBE_RC=44
+  if [[ "$transport" == pct ]]; then
+    output=$(timeout 15 pct exec "$target" -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c "$script" 2>&1) || rc=$?
+  elif [[ "$transport" == ssh ]]; then
+    if [[ "$windows_command" == true ]]; then
+      encoded="$script"
+      output=$(RUN_SSH_COMMAND "$PROXMOX_LIFECYCLE_SSH_HOST" "$PROXMOX_LIFECYCLE_SSH_PORT" \
+        "$PROXMOX_LIFECYCLE_SSH_USER" \
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded" 2>&1) || rc=$?
+    else
+      declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || { PROXMOX_LIFECYCLE_PROBE_CLASS=unverified; return 44; }
+      quoted=$(UU_SHELL_QUOTE_POSIX "$script") || { PROXMOX_LIFECYCLE_PROBE_CLASS=unverified; return 44; }
+      output=$(RUN_SSH_COMMAND "$PROXMOX_LIFECYCLE_SSH_HOST" "$PROXMOX_LIFECYCLE_SSH_PORT" \
+        "$PROXMOX_LIFECYCLE_SSH_USER" "sh -c $quoted" 2>&1) || rc=$?
+    fi
+  elif [[ "$transport" == qga ]]; then
+    if ! timeout 5 qm agent "$target" ping >/dev/null 2>&1; then
+      PROXMOX_LIFECYCLE_PROBE_CLASS=transport
+      PROXMOX_LIFECYCLE_PROBE_RC=44
+      return 44
+    fi
+    if [[ "$windows_command" == true ]]; then
+      QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- powershell.exe -NoLogo -NoProfile \
+        -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$script"
+    else
+      QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- sh -c "$script"
+    fi
+    if [[ "${QEMU_EXEC_TRANSPORT_RC:-1}" != 0 ]]; then
+      PROXMOX_LIFECYCLE_PROBE_CLASS=transport
+      PROXMOX_LIFECYCLE_PROBE_OUTPUT="${QEMU_EXEC_OUTPUT:-QGA guest-exec transport failed}"
+      PROXMOX_LIFECYCLE_PROBE_RC=44
+      return 44
+    fi
+    output="${QEMU_EXEC_STDOUT:-}${QEMU_EXEC_STDERR:+$'\n'$QEMU_EXEC_STDERR}"
+    rc="${QEMU_EXEC_EXITCODE:-1}"
+  else
+    return 44
+  fi
+  PROXMOX_LIFECYCLE_PROBE_OUTPUT="$output"
+  PROXMOX_LIFECYCLE_PROBE_RC=44
+  if grep -q '^UU_GUEST_UNSAFE|' <<< "$output"; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=unsafe
+    PROXMOX_LIFECYCLE_PROBE_RC=41
+    return 41
+  fi
+  if grep -q '^UU_GUEST_UNKNOWN|' <<< "$output"; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=unverified
+    return 44
+  fi
+  if [[ "$rc" == 0 ]] && grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output"; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=ready
+    PROXMOX_LIFECYCLE_PROBE_RC=0
+    return 0
+  fi
+  if [[ "$transport" == ssh && ( "$rc" == 124 || "$rc" == 255 ) ]]; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=transport
+  elif [[ "$transport" == pct && ( "$rc" == 124 || "$rc" == 255 ) ]]; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=transport
+  else
+    PROXMOX_LIFECYCLE_PROBE_CLASS=unverified
+  fi
+  return 44
+}
+
+# Shared by check and update lifecycle paths.  Alternatives are tried only
+# after a positively identified transport failure; an unsafe or unknown guest
+# observation and all task-guard decisions are terminal for this probe.
+PROXMOX_GUEST_LIFECYCLE_PROBE() {
+  local kind="${1:-}" target="${2:-}" required_transport="${3:-auto}"
+  local script status is_windows=false powershell_probe encoded ssh_state=3 qga_enabled=false preference=ssh
+  local -a transports=()
+  local transport rc=44 classification=unverified output="" last_transport=pve
+  if [[ "$required_transport" == auto:qga ]]; then
+    required_transport=auto
+    preference=qga
+  elif [[ "$required_transport" == auto:ssh ]]; then
+    required_transport=auto
+  fi
+  case "$kind" in lxc|vm) ;; *) PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve "UU_GUEST_UNKNOWN|target|invalid-kind"; return 44 ;; esac
+  if [[ "$kind" == vm ]]; then
+    status=$(qm status "$target" 2>/dev/null) || {
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve 'UU_GUEST_UNKNOWN|proxmox|status-unavailable'; return 44;
+    }
+  else
+    status=$(pct status "$target" 2>/dev/null) || {
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve 'UU_GUEST_UNKNOWN|proxmox|status-unavailable'; return 44;
+    }
+  fi
+  if [[ "$status" != 'status: running' ]]; then
+    case "$status" in
+      'status: stopped'|'status: paused'|'status: stopping'|'status: suspended')
+        PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unsafe pve "UU_GUEST_UNSAFE|proxmox|$status"
+        return 41
+        ;;
+      *)
+        PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve "UU_GUEST_UNKNOWN|proxmox|${status:-status-unavailable}"
+        return 44
+        ;;
+    esac
+  fi
+  script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || {
+    PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve 'UU_GUEST_UNKNOWN|probe|script-unavailable'; return 44;
+  }
+  if [[ "$kind" == lxc ]]; then
+    [[ "$required_transport" == auto || "$required_transport" == pct ]] || {
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT transport_unavailable "$required_transport" 'UU_GUEST_UNKNOWN|transport|not-applicable'; return 44;
+    }
+    transports=(pct)
+  else
+    if declare -F VM_IS_WINDOWS >/dev/null 2>&1 && VM_IS_WINDOWS "$target"; then
+      is_windows=true
+      powershell_probe='$ErrorActionPreference="Stop"; $os=Get-CimInstance Win32_OperatingSystem; if (-not $os) { exit 44 }; $boot=$os.LastBootUpTime.ToUniversalTime().Ticks; try { $event=Get-WinEvent -FilterHashtable @{LogName="System"; Id=1074; StartTime=$os.LastBootUpTime} -MaxEvents 1 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound") { $event=$null } else { exit 44 } }; if ($event) { Write-Output "UU_GUEST_UNSAFE|windows|shutdown-requested"; exit 41 }; Write-Output "UU_GUEST_READY|windows|$boot"'
+      encoded=$(printf '%s' "$powershell_probe" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())') || {
+        PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve 'UU_GUEST_UNKNOWN|windows|probe-encoding-failed'; return 44;
+      }
+    fi
+    PROXMOX_GUEST_LIFECYCLE_VM_SSH_CONFIG "$target"
+    ssh_state=$?
+    case "$ssh_state" in
+      0) ;;
+      3) ;;
+      *) PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified config 'UU_GUEST_UNKNOWN|ssh-config|invalid'; return 44 ;;
+    esac
+    if [[ "$required_transport" == auto || "$required_transport" == qga ]]; then
+      if QGA_CONFIG_ENABLED "$target"; then qga_enabled=true; fi
+    fi
+    if [[ "$preference" == qga ]]; then
+      [[ "$qga_enabled" == true ]] && transports+=(qga)
+      [[ ( "$required_transport" == auto || "$required_transport" == ssh ) && "$ssh_state" == 0 ]] && transports+=(ssh)
+    else
+      [[ ( "$required_transport" == auto || "$required_transport" == ssh ) && "$ssh_state" == 0 ]] && transports+=(ssh)
+      [[ "$qga_enabled" == true ]] && transports+=(qga)
+    fi
+    if [[ "$required_transport" != auto && ${#transports[@]} -eq 0 ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT transport_unavailable "$required_transport" 'UU_GUEST_UNKNOWN|transport|not-configured'; return 44
+    fi
+  fi
+  if [[ ${#transports[@]} -eq 0 ]]; then
+    PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT transport_unavailable none 'UU_GUEST_UNKNOWN|transport|no-configured-lifecycle-transport'
+    return 44
+  fi
+  for transport in "${transports[@]}"; do
+    last_transport="$transport"
+    if [[ "$transport" == ssh && "$is_windows" == true ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_ONE "$kind" "$target" "$transport" "$encoded" true || rc=$?
+    elif [[ "$transport" == qga && "$is_windows" == true ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_ONE "$kind" "$target" "$transport" "$encoded" true || rc=$?
+    else
+      PROXMOX_GUEST_LIFECYCLE_PROBE_ONE "$kind" "$target" "$transport" "$script" false || rc=$?
+    fi
+    classification="$PROXMOX_LIFECYCLE_PROBE_CLASS"
+    output="$PROXMOX_LIFECYCLE_PROBE_OUTPUT"
+    if [[ "$classification" == ready ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT ready "$transport" "$output"
+      return 0
+    fi
+    if [[ "$classification" != transport ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT "$classification" "$transport" "$output"
+      return "$PROXMOX_LIFECYCLE_PROBE_RC"
+    fi
+  done
+  PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT transport_unavailable "$last_transport" "$output"
+  return 44
 }
 
 RUN_LOCAL_COMMAND() {
@@ -1367,9 +1763,10 @@ UU_GUEST_LIFECYCLE_PROBE
 # Unsafe lifecycle states are terminal immediately; only an unverified probe
 # (including transient QGA/guest-agent timeouts) is retried.
 PROXMOX_GUEST_WAIT_READY() {
-  local probe_function="$1" kind="$2" target="$3" max_attempts=90 attempt=1 rc=0 output=""
+  local probe_function="$1" kind="$2" target="$3" required_transport="${4:-auto}"
+  local max_attempts=90 attempt=1 rc=0 output=""
   while (( attempt <= max_attempts )); do
-    if output=$("$probe_function" "$kind" "$target"); then
+    if output=$("$probe_function" "$kind" "$target" "$required_transport"); then
       printf '%s\n' "$output"
       return 0
     else
@@ -1389,14 +1786,14 @@ PROXMOX_GUEST_WAIT_READY() {
 REFRESH_APT_PACKAGE_LISTS() {
   local refresh_output refresh_rc
   refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
-    env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1)
+    env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y 2>&1)
   refresh_rc=$?
   if [[ "$refresh_rc" -ne 0 ]]; then
     SECURITY_APT_UPDATES=null
     NORMAL_APT_UPDATES=null
     APT_COUNTS_TOTAL=null
-    [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
-      printf '%s\n' "$refresh_output"
+    printf 'UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh exit_code=%s\n' "$refresh_rc" >&2
+    [[ -z "$refresh_output" ]] || printf '%s\n' "$refresh_output" >&2
     return "$refresh_rc"
   fi
   [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
@@ -1532,7 +1929,7 @@ APT_COUNT_REMOTE_COMMAND() {
     # non-root SSH users fail-closed unless their existing non-interactive
     # sudo policy explicitly permits apt-get update.
     # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-    refresh_command='if [ "$(id -u)" -eq 0 ]; then if refresh_output=$(DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; elif command -v sudo >/dev/null 2>&1; then if refresh_output=$(sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; else refresh_rc=126; refresh_output="non-root check requires non-interactive sudo for apt-get update"; fi; if [ "$refresh_rc" -ne 0 ]; then printf "UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh rc=%s\\n%s\\n" "$refresh_rc" "$refresh_output" >&2; exit "$refresh_rc"; fi'
+    refresh_command='if [ "$(id -u)" -eq 0 ]; then if refresh_output=$(timeout 120 env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; elif command -v sudo >/dev/null 2>&1; then if refresh_output=$(timeout 120 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; else refresh_rc=126; refresh_output="non-root check requires non-interactive sudo for apt-get update"; fi; if [ "$refresh_rc" -ne 0 ]; then printf "UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh rc=%s\\n%s\\n" "$refresh_rc" "$refresh_output" >&2; exit "$refresh_rc"; fi'
   fi
   if [[ ! -f "$shell_script" ]]; then
     python_encoded=$(base64 -w0 "$python_script") || return 1
