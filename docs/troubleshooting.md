@@ -106,6 +106,11 @@ mutation reservation manually after a failed backup or lifecycle transition.
 Jobs are server-side. Inspect `ultimate-updater status`, the retained job log,
 and `journalctl` for the relevant unit. A browser/SSH disconnect does not
 cancel a started job; a host shutdown/reboot is reported as interrupted.
+After a terminal result and required logs have been persisted and verified, a
+failed transient updater unit may be cleared individually. The stored job
+status and retained output do not depend on that unit remaining loaded; an
+absent unit is not evidence that the job succeeded or that its result is
+missing. Do not run a global `systemctl reset-failed` to clean up updater jobs.
 
 For a running job, open **Live terminal** for an interactive Update or
 **Live output** for a Check/non-interactive job. Reopen or reconnect the view
@@ -140,6 +145,17 @@ fails. Review `DOCKER_COMPOSE`, `COMPOSE_PATH`, and `DOCKER_CLEANUP` before
 retrying. Cleanup is global to the Docker target; `DOCKER_CLEANUP_VOLUMES=true`
 additionally allows pruning unused anonymous volumes when cleanup is enabled.
 This option does not request named-volume cleanup.
+
+## APT lock or cleanup failed
+
+APT package operations use a bounded native dpkg-lock wait where supported;
+metadata refresh also has its own command timeout because the dpkg-lock option
+does not cover every APT index lock. Read the reported phase, exit code, and
+original package-manager output to distinguish a refresh, package-count,
+upgrade, autoremove, or autoclean failure. A successful package upgrade is
+followed by a safe status refresh even if later cleanup fails, but that refresh
+does not turn the failed target into a successful update. Never delete APT
+lock files or terminate another package-manager process to clear a lock.
 
 ## Need more diagnostics
 

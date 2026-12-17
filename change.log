@@ -104,13 +104,16 @@ Fixed:
   current backend status without releasing unresolved reservations.
 
 Documentation:
-- Reconciled the 5.2 README, release and upgrade notes, API, cluster, package,
-  backup, lifecycle, Web UI, and troubleshooting guidance with Beta 5 behavior.
-- Documented the `BACKUP_LXC_MP` retirement, optional Web UI service, scoped
-  API permissions, task recovery boundaries, and check-after-reboot requirement.
-- Marked lab inventory and reachability as dated historical observations,
-  translated the remaining image label, and clarified the English bug-report
-  template.
+- Updated the README to distinguish the published Beta 5 from the unpublished
+  Beta 6 preparation. Added separate Beta 6 draft release notes while
+  preserving the published Beta 5 notes and release history.
+- Clarified Docker cleanup defaults and migration, APT lock/cleaning outcomes,
+  connectivity diagnostics, remote-reference recovery, VM lifecycle transport
+  classification, and safe cleanup of terminal systemd job units.
+- Recorded that automated source verification and targeted historical live
+  acceptance are different evidence, and retained the remaining broad lab
+  acceptance limits without presenting them as validated.
+- Added acknowledgment for bwernli's issue #427 reports and diagnostics.
 
 **v5.2-beta.5** (13.12.2026)
 
