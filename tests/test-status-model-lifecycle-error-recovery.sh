@@ -32,6 +32,38 @@ apply_success() {
     bash -c 'source "$1/status-model.sh"; STATUS_MODEL_UPDATE_RESULT 110 success 0 "" "" "" 4' _ "$ROOT_DIR"
 }
 
+apply_lifecycle_failure() {
+  local path="$1" code="$2"
+  LOCAL_FILES="$WORK_DIR" STATUS_MODEL_FILE="$path" UU_UPDATE_RUN_ID=ultimate-updater-update-lifecycle-fixture \
+    bash -c 'source "$1/status-model.sh"; STATUS_MODEL_UPDATE_RESULT 110 failed 1 "" "" "" "" "$2" "fixture diagnostic"' \
+      _ "$ROOT_DIR" "$code"
+}
+
+for lifecycle_code in LIFECYCLE_UNSAFE_STATE LIFECYCLE_STATE_UNVERIFIED \
+  LIFECYCLE_TRANSPORT_UNAVAILABLE LIFECYCLE_TASK_GUARD_BLOCKED; do
+  lifecycle_file="$WORK_DIR/$lifecycle_code.json"
+  write_record "$lifecycle_file" "$lifecycle_code"
+  apply_lifecycle_failure "$lifecycle_file" "$lifecycle_code"
+  python3 - "$lifecycle_file" "$lifecycle_code" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    target = json.load(source)["targets"][0]
+assert target["last_update"]["error"]["code"] == sys.argv[2]
+assert target["last_update"]["lifecycle_error"]["code"] == sys.argv[2]
+assert target["error"]["code"] == sys.argv[2]
+assert target["check_status"] == "error"
+PY
+  apply_success "$lifecycle_file"
+  python3 - "$lifecycle_file" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    target = json.load(source)["targets"][0]
+assert target["error"] is None
+assert target["check_status"] == "not_checked"
+assert target["last_update"]["status"] == "success"
+PY
+done
+
 write_record "$WORK_DIR/lifecycle.json" LIFECYCLE_UNSAFE_STATE
 apply_success "$WORK_DIR/lifecycle.json"
 python3 - "$WORK_DIR/lifecycle.json" <<'PY'

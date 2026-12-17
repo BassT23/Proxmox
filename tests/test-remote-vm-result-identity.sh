@@ -110,6 +110,7 @@ UU_SELECTED_GUEST_TARGETS=191 UU_SELECTED_GUEST_KINDS=191:lxc \
     UPDATE_WARNING_RC=10 UPDATE_RESULT_RECORDED=false UPDATE_RESULT_TARGET=""
     UPDATE_PENDING_BEFORE_OPERATION_ID=()
     CAPTURE_UPDATE_PENDING_BEFORE() { :; }
+    GUEST_LIFECYCLE_FAILURE_CODE=LIFECYCLE_TASK_GUARD_BLOCKED
     UPDATE_SELECTED_GUEST_DISPATCH_ALLOWS() {
       [[ "$1" == 191 && "$2" == lxc && "${UU_SELECTED_GUEST_KINDS:-}" == 191:lxc ]]
     }
@@ -126,7 +127,7 @@ item = json.load(open(sys.argv[1], encoding="utf-8"))["targets"][0]
 assert (item["id"], item["type"], item["node"]) == ("191", "lxc", "node2")
 assert item["last_update"]["status"] == "failed"
 assert item["last_update"]["lifecycle_error"] == {
-    "code": "LIFECYCLE_UNSAFE_STATE",
+    "code": "LIFECYCLE_TASK_GUARD_BLOCKED",
     "message": "initial_proxmox_task_reconciliation_unverified",
 }
 PY

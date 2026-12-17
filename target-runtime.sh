@@ -1347,6 +1347,239 @@ QGA_CONFIG_ENABLED() {
   esac
 }
 
+# Resolve an actually configured VM lifecycle transport.  SSH follows the
+# same precedence as update dispatch: an enabled Internal SSH entry overrides
+# the legacy VM profile; an explicit disablement is authoritative.  This
+# function only prepares transport data and never attempts a connection.
+PROXMOX_GUEST_LIFECYCLE_VM_SSH_CONFIG() {
+  local target="${1:-}" profile="${LOCAL_FILES:-/etc/ultimate-updater}/VMs/${1:-}" state=3
+  PROXMOX_LIFECYCLE_SSH_HOST=""
+  PROXMOX_LIFECYCLE_SSH_USER=root
+  PROXMOX_LIFECYCLE_SSH_PORT=22
+  if [[ -f "$profile" ]]; then
+    PROXMOX_LIFECYCLE_SSH_HOST=$(awk -F'"' '/^IP=/ {print $2; exit}' "$profile")
+    PROXMOX_LIFECYCLE_SSH_USER=$(awk -F'"' '/^USER=/ {print $2; exit}' "$profile")
+    PROXMOX_LIFECYCLE_SSH_PORT=$(awk -F'"' '/^SSH_VM_PORT=/ {print $2; exit}' "$profile")
+    PROXMOX_LIFECYCLE_SSH_USER="${PROXMOX_LIFECYCLE_SSH_USER:-root}"
+    PROXMOX_LIFECYCLE_SSH_PORT="${PROXMOX_LIFECYCLE_SSH_PORT:-22}"
+  fi
+  if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
+    if INTERNAL_SSH_TARGET_STATE vm "$target"; then state=0; else state=$?; fi
+    case "$state" in
+      0)
+        INTERNAL_SSH_RESOLVE_VM "$target" "$PROXMOX_LIFECYCLE_SSH_HOST" \
+          "$PROXMOX_LIFECYCLE_SSH_USER" "$PROXMOX_LIFECYCLE_SSH_PORT" || return 2
+        [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 3
+        PROXMOX_LIFECYCLE_SSH_HOST="${INTERNAL_SSH_HOST:-$PROXMOX_LIFECYCLE_SSH_HOST}"
+        PROXMOX_LIFECYCLE_SSH_USER="${INTERNAL_SSH_USER:-$PROXMOX_LIFECYCLE_SSH_USER}"
+        PROXMOX_LIFECYCLE_SSH_PORT="${INTERNAL_SSH_PORT:-$PROXMOX_LIFECYCLE_SSH_PORT}"
+        INTERNAL_SSH_USE_IDENTITY
+        ;;
+      1) return 3 ;;
+      2) return 2 ;;
+      3) ;;
+      *) return 2 ;;
+    esac
+  fi
+  if [[ "$state" == 3 && -n "$PROXMOX_LIFECYCLE_SSH_HOST" ]]; then
+    if declare -F INTERNAL_SSH_RESOLVE_VM >/dev/null 2>&1; then
+      INTERNAL_SSH_RESOLVE_VM "$target" "$PROXMOX_LIFECYCLE_SSH_HOST" \
+        "$PROXMOX_LIFECYCLE_SSH_USER" "$PROXMOX_LIFECYCLE_SSH_PORT" || return 2
+      [[ "${INTERNAL_SSH_ENABLED:-true}" == true ]] || return 3
+      PROXMOX_LIFECYCLE_SSH_HOST="${INTERNAL_SSH_HOST:-$PROXMOX_LIFECYCLE_SSH_HOST}"
+      PROXMOX_LIFECYCLE_SSH_USER="${INTERNAL_SSH_USER:-$PROXMOX_LIFECYCLE_SSH_USER}"
+      PROXMOX_LIFECYCLE_SSH_PORT="${INTERNAL_SSH_PORT:-$PROXMOX_LIFECYCLE_SSH_PORT}"
+      INTERNAL_SSH_USE_IDENTITY
+    fi
+  fi
+  [[ -n "$PROXMOX_LIFECYCLE_SSH_HOST" ]] || return 3
+  return 0
+}
+
+PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT() {
+  local classification="$1" transport="$2" output="${3:-}"
+  printf 'UU_GUEST_PROBE_CLASS|%s\nUU_GUEST_TRANSPORT|%s\n' "$classification" "$transport"
+  if [[ "$classification" == ready ]]; then
+    printf '%s\n' "$output" | awk '
+      /^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|/ { ready=$0; next }
+      { print }
+      END { if (ready != "") print ready }
+    '
+  elif [[ -n "$output" ]]; then
+    printf '%s\n' "$output"
+  fi
+}
+
+PROXMOX_GUEST_LIFECYCLE_PROBE_ONE() {
+  local kind="$1" target="$2" transport="$3" script="$4" windows_command="$5"
+  local output="" rc=0 quoted encoded
+  PROXMOX_LIFECYCLE_PROBE_CLASS=unverified
+  PROXMOX_LIFECYCLE_PROBE_OUTPUT=""
+  PROXMOX_LIFECYCLE_PROBE_RC=44
+  if [[ "$transport" == pct ]]; then
+    output=$(timeout 15 pct exec "$target" -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c "$script" 2>&1) || rc=$?
+  elif [[ "$transport" == ssh ]]; then
+    if [[ "$windows_command" == true ]]; then
+      encoded="$script"
+      output=$(RUN_SSH_COMMAND "$PROXMOX_LIFECYCLE_SSH_HOST" "$PROXMOX_LIFECYCLE_SSH_PORT" \
+        "$PROXMOX_LIFECYCLE_SSH_USER" \
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded" 2>&1) || rc=$?
+    else
+      declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || { PROXMOX_LIFECYCLE_PROBE_CLASS=unverified; return 44; }
+      quoted=$(UU_SHELL_QUOTE_POSIX "$script") || { PROXMOX_LIFECYCLE_PROBE_CLASS=unverified; return 44; }
+      output=$(RUN_SSH_COMMAND "$PROXMOX_LIFECYCLE_SSH_HOST" "$PROXMOX_LIFECYCLE_SSH_PORT" \
+        "$PROXMOX_LIFECYCLE_SSH_USER" "sh -c $quoted" 2>&1) || rc=$?
+    fi
+  elif [[ "$transport" == qga ]]; then
+    if ! timeout 5 qm agent "$target" ping >/dev/null 2>&1; then
+      PROXMOX_LIFECYCLE_PROBE_CLASS=transport
+      PROXMOX_LIFECYCLE_PROBE_RC=44
+      return 44
+    fi
+    if [[ "$windows_command" == true ]]; then
+      QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- powershell.exe -NoLogo -NoProfile \
+        -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$script"
+    else
+      QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- sh -c "$script"
+    fi
+    if [[ "${QEMU_EXEC_TRANSPORT_RC:-1}" != 0 ]]; then
+      PROXMOX_LIFECYCLE_PROBE_CLASS=transport
+      PROXMOX_LIFECYCLE_PROBE_OUTPUT="${QEMU_EXEC_OUTPUT:-QGA guest-exec transport failed}"
+      PROXMOX_LIFECYCLE_PROBE_RC=44
+      return 44
+    fi
+    output="${QEMU_EXEC_STDOUT:-}${QEMU_EXEC_STDERR:+$'\n'$QEMU_EXEC_STDERR}"
+    rc="${QEMU_EXEC_EXITCODE:-1}"
+  else
+    return 44
+  fi
+  PROXMOX_LIFECYCLE_PROBE_OUTPUT="$output"
+  PROXMOX_LIFECYCLE_PROBE_RC=44
+  if grep -q '^UU_GUEST_UNSAFE|' <<< "$output"; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=unsafe
+    PROXMOX_LIFECYCLE_PROBE_RC=41
+    return 41
+  fi
+  if grep -q '^UU_GUEST_UNKNOWN|' <<< "$output"; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=unverified
+    return 44
+  fi
+  if [[ "$rc" == 0 ]] && grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output"; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=ready
+    PROXMOX_LIFECYCLE_PROBE_RC=0
+    return 0
+  fi
+  if [[ "$transport" == ssh && ( "$rc" == 124 || "$rc" == 255 ) ]]; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=transport
+  elif [[ "$transport" == pct && ( "$rc" == 124 || "$rc" == 255 ) ]]; then
+    PROXMOX_LIFECYCLE_PROBE_CLASS=transport
+  else
+    PROXMOX_LIFECYCLE_PROBE_CLASS=unverified
+  fi
+  return 44
+}
+
+# Shared by check and update lifecycle paths.  Alternatives are tried only
+# after a positively identified transport failure; an unsafe or unknown guest
+# observation and all task-guard decisions are terminal for this probe.
+PROXMOX_GUEST_LIFECYCLE_PROBE() {
+  local kind="${1:-}" target="${2:-}" required_transport="${3:-auto}"
+  local script status is_windows=false powershell_probe encoded ssh_state=3 qga_enabled=false preference=ssh
+  local -a transports=()
+  local transport rc=44 classification=unverified output="" last_transport=pve
+  if [[ "$required_transport" == auto:qga ]]; then
+    required_transport=auto
+    preference=qga
+  elif [[ "$required_transport" == auto:ssh ]]; then
+    required_transport=auto
+  fi
+  case "$kind" in lxc|vm) ;; *) PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve "UU_GUEST_UNKNOWN|target|invalid-kind"; return 44 ;; esac
+  if [[ "$kind" == vm ]]; then
+    status=$(qm status "$target" 2>/dev/null) || {
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve 'UU_GUEST_UNKNOWN|proxmox|status-unavailable'; return 44;
+    }
+  else
+    status=$(pct status "$target" 2>/dev/null) || {
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve 'UU_GUEST_UNKNOWN|proxmox|status-unavailable'; return 44;
+    }
+  fi
+  if [[ "$status" != 'status: running' ]]; then
+    case "$status" in
+      'status: stopped'|'status: paused'|'status: stopping'|'status: suspended')
+        PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unsafe pve "UU_GUEST_UNSAFE|proxmox|$status"
+        return 41
+        ;;
+      *)
+        PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve "UU_GUEST_UNKNOWN|proxmox|${status:-status-unavailable}"
+        return 44
+        ;;
+    esac
+  fi
+  script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || {
+    PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve 'UU_GUEST_UNKNOWN|probe|script-unavailable'; return 44;
+  }
+  if [[ "$kind" == lxc ]]; then
+    [[ "$required_transport" == auto || "$required_transport" == pct ]] || {
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT transport_unavailable "$required_transport" 'UU_GUEST_UNKNOWN|transport|not-applicable'; return 44;
+    }
+    transports=(pct)
+  else
+    if declare -F VM_IS_WINDOWS >/dev/null 2>&1 && VM_IS_WINDOWS "$target"; then
+      is_windows=true
+      powershell_probe='$ErrorActionPreference="Stop"; $os=Get-CimInstance Win32_OperatingSystem; if (-not $os) { exit 44 }; $boot=$os.LastBootUpTime.ToUniversalTime().Ticks; try { $event=Get-WinEvent -FilterHashtable @{LogName="System"; Id=1074; StartTime=$os.LastBootUpTime} -MaxEvents 1 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound") { $event=$null } else { exit 44 } }; if ($event) { Write-Output "UU_GUEST_UNSAFE|windows|shutdown-requested"; exit 41 }; Write-Output "UU_GUEST_READY|windows|$boot"'
+      encoded=$(printf '%s' "$powershell_probe" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())') || {
+        PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified pve 'UU_GUEST_UNKNOWN|windows|probe-encoding-failed'; return 44;
+      }
+    fi
+    PROXMOX_GUEST_LIFECYCLE_VM_SSH_CONFIG "$target"
+    ssh_state=$?
+    case "$ssh_state" in
+      0) ;;
+      3) ;;
+      *) PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT unverified config 'UU_GUEST_UNKNOWN|ssh-config|invalid'; return 44 ;;
+    esac
+    if [[ "$required_transport" == auto || "$required_transport" == qga ]]; then
+      if QGA_CONFIG_ENABLED "$target"; then qga_enabled=true; fi
+    fi
+    if [[ "$preference" == qga ]]; then
+      [[ "$qga_enabled" == true ]] && transports+=(qga)
+      [[ ( "$required_transport" == auto || "$required_transport" == ssh ) && "$ssh_state" == 0 ]] && transports+=(ssh)
+    else
+      [[ ( "$required_transport" == auto || "$required_transport" == ssh ) && "$ssh_state" == 0 ]] && transports+=(ssh)
+      [[ "$qga_enabled" == true ]] && transports+=(qga)
+    fi
+    if [[ "$required_transport" != auto && ${#transports[@]} -eq 0 ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT transport_unavailable "$required_transport" 'UU_GUEST_UNKNOWN|transport|not-configured'; return 44
+    fi
+  fi
+  if [[ ${#transports[@]} -eq 0 ]]; then
+    PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT transport_unavailable none 'UU_GUEST_UNKNOWN|transport|no-configured-lifecycle-transport'
+    return 44
+  fi
+  for transport in "${transports[@]}"; do
+    last_transport="$transport"
+    if [[ "$transport" == ssh && "$is_windows" == true ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_ONE "$kind" "$target" "$transport" "$encoded" true || rc=$?
+    elif [[ "$transport" == qga && "$is_windows" == true ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_ONE "$kind" "$target" "$transport" "$encoded" true || rc=$?
+    else
+      PROXMOX_GUEST_LIFECYCLE_PROBE_ONE "$kind" "$target" "$transport" "$script" false || rc=$?
+    fi
+    classification="$PROXMOX_LIFECYCLE_PROBE_CLASS"
+    output="$PROXMOX_LIFECYCLE_PROBE_OUTPUT"
+    if [[ "$classification" == ready ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT ready "$transport" "$output"
+      return 0
+    fi
+    if [[ "$classification" != transport ]]; then
+      PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT "$classification" "$transport" "$output"
+      return "$PROXMOX_LIFECYCLE_PROBE_RC"
+    fi
+  done
+  PROXMOX_GUEST_LIFECYCLE_PROBE_RESULT transport_unavailable "$last_transport" "$output"
+  return 44
+}
+
 RUN_LOCAL_COMMAND() {
   "$@"
 }
@@ -1448,9 +1681,10 @@ UU_GUEST_LIFECYCLE_PROBE
 # Unsafe lifecycle states are terminal immediately; only an unverified probe
 # (including transient QGA/guest-agent timeouts) is retried.
 PROXMOX_GUEST_WAIT_READY() {
-  local probe_function="$1" kind="$2" target="$3" max_attempts=90 attempt=1 rc=0 output=""
+  local probe_function="$1" kind="$2" target="$3" required_transport="${4:-auto}"
+  local max_attempts=90 attempt=1 rc=0 output=""
   while (( attempt <= max_attempts )); do
-    if output=$("$probe_function" "$kind" "$target"); then
+    if output=$("$probe_function" "$kind" "$target" "$required_transport"); then
       printf '%s\n' "$output"
       return 0
     else

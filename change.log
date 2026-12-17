@@ -4,6 +4,16 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Check and update VM lifecycle probes now share one transport selector and
+  the same guest-exec readiness contract. QGA ping alone is insufficient;
+  an alternate configured SSH/QGA path is considered only after a confirmed
+  transport failure, never after an unsafe or unverified guest observation or
+  a task-guard rejection. Package mutations are gated by the exact transport
+  they will use, with boot-marker continuity checked across transport changes.
+  Persisted lifecycle errors now distinguish unsafe guest state, unverified
+  state, transport unavailability, and blocking Proxmox task guards; a later
+  successful operation supersedes only the current lifecycle error while
+  retaining historical job results.
 - Terminal remote references are no longer reopened by later target
   mutations. A terminal worker whose canonical remote node positively reports
   its recorded workspace missing is retired as unavailable (not as a

@@ -45,6 +45,14 @@ source "$ROOT_DIR/target-runtime.sh"
     "$ROOT_DIR/update.sh"
   awk '/^GUEST_LIFECYCLE_PROBE_OBSERVATION\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
     "$ROOT_DIR/update.sh"
+  awk '/^GUEST_LIFECYCLE_PROBE_CLASSIFICATION\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^GUEST_LIFECYCLE_PROBE_TRANSPORT\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^GUEST_LIFECYCLE_PROBE_MARKER\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+    "$ROOT_DIR/update.sh"
+  awk '/^GUEST_LIFECYCLE_SET_FAILURE_CLASS\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
+    "$ROOT_DIR/update.sh"
   awk '/^GUEST_LIFECYCLE_TARGET_OPERATION_ID\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
     "$ROOT_DIR/update.sh"
   awk '/^GUEST_LIFECYCLE_ASSERT_OPERATIONAL\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \

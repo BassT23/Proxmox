@@ -133,6 +133,7 @@ source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
 
 timeout() {
+  while [[ "$1" == -* ]]; do shift; done
   shift
   "$@"
 }
@@ -168,6 +169,7 @@ QEMU_GUEST_EXEC() {
   fi
 }
 QEMU_GUEST_EXEC_READONLY() { QEMU_GUEST_EXEC "$@"; }
+CHECK_REMOTE_TARGET_PHASE() { :; }
 
 GUEST_INTERNET_PREFLIGHT_QGA() {
   return 0
@@ -257,6 +259,7 @@ START_CALLS=0
 STATUS_CALLS=0
 ERROR() { ERROR_COUNT=$((ERROR_COUNT + 1)); }
 STATUS_MODEL_UPDATE_RESULT() { STATUS_RESULT="$1|$2|$3|${4-}|${5-}|${6-}"; }
+GUEST_LIFECYCLE_MUTATION_GUARD() { [[ "${1:-}" == qga ]]; }
 WINDOWS_POWERSHELL_ENCODE() { printf '%s %s' "$1" "${2:-}"; }
 QEMU_GUEST_EXEC() {
   local command=''
@@ -284,6 +287,7 @@ QEMU_GUEST_EXEC() {
   fi
 }
 QEMU_GUEST_EXEC_READONLY() { QEMU_GUEST_EXEC "$@"; }
+CHECK_REMOTE_TARGET_PHASE() { :; }
 source "$PWD/windows-update-function.sh"
 UPDATE_VM_QEMU_WINDOWS || true
 [[ "$ERROR_COUNT" == 0 ]]

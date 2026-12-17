@@ -21,6 +21,11 @@ awk '/^RESTORE_STOPPED_VM\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
   "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
 awk '/^GUEST_LIFECYCLE_TARGET_OPERATION_ID\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
   "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
+for function_name in GUEST_LIFECYCLE_PROBE_OBSERVATION GUEST_LIFECYCLE_PROBE_CLASSIFICATION \
+  GUEST_LIFECYCLE_PROBE_TRANSPORT GUEST_LIFECYCLE_PROBE_MARKER GUEST_LIFECYCLE_SET_FAILURE_CLASS; do
+  awk -v name="$function_name" '$0 ~ ("^" name "\\(\\)[[:space:]]*\\{") {copy=1} copy{print} copy && /^}/ {exit}' \
+    "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
+done
 awk '/^GUEST_LIFECYCLE_BEGIN\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
   "$ROOT_DIR/update.sh" >> "$WORK_DIR/functions.sh"
 
@@ -135,7 +140,7 @@ timeout() {
   esac
 }
 GUEST_LIFECYCLE_PROBE() {
-  printf 'UU_GUEST_READY|fixture|%s\n' "${MOCK_BOOT_MARKER:-boot-after-start}"
+  printf 'UU_GUEST_READY|linux-non-systemd|%s\n' "${MOCK_BOOT_MARKER:-boot-after-start}"
 }
 PROXMOX_GUEST_WAIT_READY() {
   local probe="$1"

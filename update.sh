@@ -138,9 +138,11 @@ fi
 # again merely to obtain diagnostics.  Interactive runs keep native terminal
 # fds; headless runs capture and replay combined output for the job log.
 RUN_UPDATE_COMMAND() {
-  local rc command_text apt_phase
+  local rc command_text apt_phase required_transport=auto
+  if [[ "${CVM:-false}" == true && "${1:-}" == ssh ]]; then required_transport=ssh; fi
+  if [[ "${CCONTAINER:-false}" == true && "${1:-}" == pct ]]; then required_transport=pct; fi
   if declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 &&
-    ! GUEST_LIFECYCLE_MUTATION_GUARD; then
+    ! GUEST_LIFECYCLE_MUTATION_GUARD "$required_transport"; then
     return 41
   fi
   UPDATE_STEP_OUTPUT=""
@@ -681,6 +683,8 @@ GUEST_LIFECYCLE_BOOT_MARKER=""
 GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
 GUEST_LIFECYCLE_ERROR=""
 GUEST_LIFECYCLE_ABORTED_TARGET=""
+GUEST_LIFECYCLE_FAILURE_CODE=""
+GUEST_LIFECYCLE_VM_TRANSPORT=""
 
 GUEST_LIFECYCLE_VM_SSH_COMMAND() {
   local target="$1" command_text="$2" ssh_state=3 quoted_command windows_command="${3:-false}"
@@ -729,51 +733,7 @@ GUEST_LIFECYCLE_VM_SSH_COMMAND() {
 }
 
 GUEST_LIFECYCLE_PROBE() {
-  local kind="$1" target="$2" status="" output="" rc=0 script qga_rc=1 is_windows=false powershell_probe encoded
-  script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || return 44
-  case "$kind" in
-    lxc)
-      status=$(timeout 10 pct status "$target" 2>/dev/null) || return 44
-      [[ "$status" == "status: running" ]] || { printf 'UU_GUEST_UNSAFE|proxmox|%s\n' "${status:-status-unavailable}"; return 41; }
-      output=$(timeout 15 pct exec "$target" -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c "$script" 2>&1) || rc=$?
-      ;;
-    vm)
-      status=$(timeout 10 qm status "$target" 2>/dev/null) || return 44
-      [[ "$status" == "status: running" ]] || { printf 'UU_GUEST_UNSAFE|proxmox|%s\n' "${status:-status-unavailable}"; return 41; }
-      if VM_IS_WINDOWS "$target"; then
-        is_windows=true
-        powershell_probe='$ErrorActionPreference="Stop"; $os=Get-CimInstance Win32_OperatingSystem; if (-not $os) { exit 44 }; $boot=$os.LastBootUpTime.ToUniversalTime().Ticks; try { $event=Get-WinEvent -FilterHashtable @{LogName="System"; Id=1074; StartTime=$os.LastBootUpTime} -MaxEvents 1 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound") { $event=$null } else { exit 44 } }; if ($event) { Write-Output "UU_GUEST_UNSAFE|windows|shutdown-requested"; exit 41 }; Write-Output "UU_GUEST_READY|windows|$boot"'
-        encoded=$(printf '%s' "$powershell_probe" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())') || return 44
-      fi
-      timeout 5 qm agent "$target" ping >/dev/null 2>&1 && qga_rc=0
-      if [[ "$qga_rc" -eq 0 ]]; then
-        if [[ "$is_windows" == true ]]; then
-          QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- powershell.exe -NoLogo -NoProfile \
-            -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded"
-        else
-          QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- sh -c "$script"
-        fi
-        if [[ "$QEMU_EXEC_TRANSPORT_RC" == 0 ]]; then
-          output="$QEMU_EXEC_STDOUT${QEMU_EXEC_STDERR:+$'\n'$QEMU_EXEC_STDERR}"
-          rc="${QEMU_EXEC_EXITCODE:-1}"
-        else
-          output="$QEMU_EXEC_OUTPUT"; rc="$QEMU_EXEC_TRANSPORT_RC"
-        fi
-      elif [[ "$is_windows" == true ]]; then
-        output=$(GUEST_LIFECYCLE_VM_SSH_COMMAND "$target" "$encoded" true) || rc=$?
-      else
-        output=$(GUEST_LIFECYCLE_VM_SSH_COMMAND "$target" "$script") || rc=$?
-      fi
-      ;;
-    *) return 2 ;;
-  esac
-  [[ -n "$output" ]] && printf '%s\n' "$output"
-  if [[ "$rc" -ne 0 ]]; then
-    [[ "$rc" == 41 ]] && return 41
-    return 44
-  fi
-  grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
-  return 0
+  PROXMOX_GUEST_LIFECYCLE_PROBE "$@"
 }
 
 GUEST_LIFECYCLE_TARGET_OPERATION_ID() {
@@ -811,7 +771,8 @@ GUEST_LIFECYCLE_TARGET_OPERATION_ID() {
 }
 
 GUEST_LIFECYCLE_BEGIN() {
-  local kind="$1" target="$2" original_state="${3:-running}" started_by_job="${4:-false}" probe rc
+  local kind="$1" target="$2" original_state="${3:-running}" started_by_job="${4:-false}"
+  local probe rc classification transport
   GUEST_LIFECYCLE_TARGET="$target"
   GUEST_LIFECYCLE_KIND="$kind"
   GUEST_LIFECYCLE_ORIGINAL_STATE="$original_state"
@@ -820,6 +781,8 @@ GUEST_LIFECYCLE_BEGIN() {
   GUEST_LIFECYCLE_BOOT_MARKER=""
   GUEST_LIFECYCLE_ERROR=""
   GUEST_LIFECYCLE_ABORTED_TARGET=""
+  GUEST_LIFECYCLE_FAILURE_CODE=""
+  GUEST_LIFECYCLE_VM_TRANSPORT=""
   if [[ "$started_by_job" == true ]]; then
     probe=$(PROXMOX_GUEST_WAIT_READY GUEST_LIFECYCLE_PROBE "$kind" "$target") || rc=$?
   else
@@ -827,12 +790,17 @@ GUEST_LIFECYCLE_BEGIN() {
   fi
   if [[ "${rc:-0}" != 0 ]]; then
     local observation
+    classification=$(GUEST_LIFECYCLE_PROBE_CLASSIFICATION "$probe")
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS "$classification"
     observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
     GUEST_LIFECYCLE_ERROR="initial_probe_failed:$rc;original=$original_state;observed=$observation"
     return "$rc"
   fi
-  GUEST_LIFECYCLE_BOOT_MARKER="${probe##*|}"
+  GUEST_LIFECYCLE_BOOT_MARKER=$(GUEST_LIFECYCLE_PROBE_MARKER "$probe")
   [[ -n "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]] || { GUEST_LIFECYCLE_ERROR=boot_marker_missing; return 44; }
+  transport=$(GUEST_LIFECYCLE_PROBE_TRANSPORT "$probe")
+  [[ "$kind" != vm || -z "$transport" || "$transport" == config || "$transport" == none ]] ||
+    GUEST_LIFECYCLE_VM_TRANSPORT="$transport"
   # A previous worker may have died after PVE accepted a lifecycle task. Once
   # this probe proves the guest is ready, reconcile that exact persisted task
   # before taking a package baseline or starting any new PVE operation. The
@@ -841,12 +809,14 @@ GUEST_LIFECYCLE_BEGIN() {
   if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
     GUEST_LIFECYCLE_TARGET_OPERATION_ID "$target" "$kind" || {
       GUEST_LIFECYCLE_ERROR=package_mutation_operation_ambiguous
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
       return 44
     }
     if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" "$GUEST_LIFECYCLE_OPERATION_ID" \
       "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}}" \
       "$GUEST_LIFECYCLE_BOOT_MARKER"; then
       GUEST_LIFECYCLE_ERROR="initial_proxmox_task_reconciliation_unverified:${PROXMOX_TASK_LAST_DIAGNOSTIC:-unspecified}"
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
       return 44
     fi
   fi
@@ -868,18 +838,53 @@ GUEST_LIFECYCLE_PROBE_OBSERVATION() {
   printf '%s' "${observation:-unverified}"
 }
 
+GUEST_LIFECYCLE_PROBE_CLASSIFICATION() {
+  local probe_output="${1:-}" classification
+  classification=$(awk -F'|' '/^UU_GUEST_PROBE_CLASS\|/ {print $2; exit}' <<< "$probe_output")
+  if [[ -z "$classification" ]]; then
+    if grep -q '^UU_GUEST_UNSAFE|' <<< "$probe_output"; then classification=unsafe
+    elif grep -q '^UU_GUEST_UNKNOWN|' <<< "$probe_output"; then classification=unverified
+    elif grep -q '^UU_GUEST_READY|' <<< "$probe_output"; then classification=ready
+    else classification=unverified
+    fi
+  fi
+  printf '%s' "$classification"
+}
+
+GUEST_LIFECYCLE_PROBE_TRANSPORT() {
+  awk -F'|' '/^UU_GUEST_TRANSPORT\|/ {print $2; exit}' <<< "${1:-}"
+}
+
+GUEST_LIFECYCLE_PROBE_MARKER() {
+  awk -F'|' '/^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|/ {marker=$3} END {print marker}' <<< "${1:-}"
+}
+
+GUEST_LIFECYCLE_SET_FAILURE_CLASS() {
+  local classification="${1:-unverified}"
+  case "$classification" in
+    unsafe) GUEST_LIFECYCLE_FAILURE_CODE=LIFECYCLE_UNSAFE_STATE ;;
+    transport|transport_unavailable) GUEST_LIFECYCLE_FAILURE_CODE=LIFECYCLE_TRANSPORT_UNAVAILABLE ;;
+    task_guard) GUEST_LIFECYCLE_FAILURE_CODE=LIFECYCLE_TASK_GUARD_BLOCKED ;;
+    *) GUEST_LIFECYCLE_FAILURE_CODE=LIFECYCLE_STATE_UNVERIFIED ;;
+  esac
+}
+
 GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
-  local kind="$1" target="$2" stage="${3:-update}" probe rc marker observation
+  local kind="$1" target="$2" stage="${3:-update}" required_transport="${4:-auto}"
+  local probe rc marker observation classification transport
   if declare -F PROXMOX_TASK_TARGET_UNVERIFIED >/dev/null 2>&1 &&
     PROXMOX_TASK_TARGET_UNVERIFIED "$kind" "$target"; then
     GUEST_LIFECYCLE_ERROR="${stage}_proxmox_task_unverified:${PROXMOX_TASK_UNVERIFIED_TARGETS[$kind:$target]}"
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
     printf '❌ Proxmox task completion is unverified for %s %s; refusing further guest operations.\n' \
       "${kind^^}" "$target" >&2
     return 44
   fi
   if [[ "${GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART:-false}" == true ]]; then
-    probe=$(PROXMOX_GUEST_WAIT_READY GUEST_LIFECYCLE_PROBE "$kind" "$target") || {
+    probe=$(PROXMOX_GUEST_WAIT_READY GUEST_LIFECYCLE_PROBE "$kind" "$target" "$required_transport") || {
       rc=$?
+      classification=$(GUEST_LIFECYCLE_PROBE_CLASSIFICATION "$probe")
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS "$classification"
       observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
       GUEST_LIFECYCLE_ERROR="${stage}_probe_failed:$rc;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=$observation"
       printf '❌ Guest operational state could not be verified for %s %s (%s).\n' \
@@ -887,15 +892,25 @@ GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
       return "$rc"
     }
   else
-    probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target") || {
+    probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target" "$required_transport") || {
     rc=$?
+    classification=$(GUEST_LIFECYCLE_PROBE_CLASSIFICATION "$probe")
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS "$classification"
     observation=$(GUEST_LIFECYCLE_PROBE_OBSERVATION "$probe")
     GUEST_LIFECYCLE_ERROR="${stage}_probe_failed:$rc;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=$observation"
     printf '❌ Guest operational state could not be verified for %s %s (%s).\n' "${kind^^}" "$target" "$GUEST_LIFECYCLE_ERROR" >&2
     return "$rc"
     }
   fi
-  marker="${probe##*|}"
+  marker=$(GUEST_LIFECYCLE_PROBE_MARKER "$probe")
+  transport=$(GUEST_LIFECYCLE_PROBE_TRANSPORT "$probe")
+  [[ "$kind" != vm || -z "$transport" || "$transport" == config || "$transport" == none ]] ||
+    GUEST_LIFECYCLE_VM_TRANSPORT="$transport"
+  [[ -n "$marker" ]] || {
+    GUEST_LIFECYCLE_ERROR="${stage}_boot_marker_unavailable"
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS unverified
+    return 44
+  }
   if [[ "$marker" != "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]]; then
     if [[ "${GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART:-false}" == true &&
       "${BACKUP:-false}" == true && "${BACKUP_MODE:-snapshot}" == stop ]]; then
@@ -906,6 +921,7 @@ GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
       GUEST_LIFECYCLE_EXPECT_BACKUP_RESTART=false
     else
       GUEST_LIFECYCLE_ERROR="${stage}_boot_identity_changed;original=${GUEST_LIFECYCLE_ORIGINAL_STATE:-unknown};observed=ready_with_new_boot_identity"
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS unsafe
       printf '❌ Guest lifecycle changed during %s for %s %s; refusing package mutation.\n' \
         "$stage" "${kind^^}" "$target" >&2
       return 41
@@ -916,12 +932,14 @@ GUEST_LIFECYCLE_ASSERT_OPERATIONAL() {
   if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1; then
     GUEST_LIFECYCLE_TARGET_OPERATION_ID "$target" "$kind" || {
       GUEST_LIFECYCLE_ERROR="${stage}_package_mutation_operation_ambiguous"
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
       return 44
     }
     if ! PROXMOX_TASK_GUARD_RECONCILE "$kind" "$target" \
       "$GUEST_LIFECYCLE_OPERATION_ID" \
       "${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" "$marker"; then
       GUEST_LIFECYCLE_ERROR="${stage}_proxmox_task_reconciliation_unverified:${PROXMOX_TASK_LAST_DIAGNOSTIC:-unspecified}"
+      GUEST_LIFECYCLE_SET_FAILURE_CLASS task_guard
       printf '❌ A previous Proxmox task for %s %s is not fully reconciled; refusing further guest operations.\n' \
         "${kind^^}" "$target" >&2
       return 44
@@ -943,7 +961,8 @@ GUEST_LIFECYCLE_ABORT_UPDATE() {
   NAME="${display_kind} $target"
   ERROR_MSG="Critical guest lifecycle failure: $detail. No further guest mutation was allowed. Manual intervention is required to verify or restore the guest."
   printf '🛑 Update aborted for safety reasons: %s\n' "$ERROR_MSG" >&2
-  RECORD_UPDATE_RESULT "$target" failed 1 "" "" "" LIFECYCLE_UNSAFE_STATE \
+  GUEST_LIFECYCLE_FAILURE_CODE="${GUEST_LIFECYCLE_FAILURE_CODE:-LIFECYCLE_STATE_UNVERIFIED}"
+  RECORD_UPDATE_RESULT "$target" failed 1 "" "" "" "$GUEST_LIFECYCLE_FAILURE_CODE" \
     "$GUEST_LIFECYCLE_ERROR" "$kind" \
     "${UU_API_EXPECTED_TARGET_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}" || true
   ERROR
@@ -951,7 +970,7 @@ GUEST_LIFECYCLE_ABORT_UPDATE() {
 }
 
 GUEST_LIFECYCLE_MUTATION_GUARD() {
-  local kind target
+  local kind target required_transport="${1:-auto}"
   if [[ "${CCONTAINER:-false}" == true && "${CONTAINER:-}" =~ ^[0-9]+$ ]]; then
     kind=lxc; target="$CONTAINER"
   elif [[ "${CVM:-false}" == true && "${VM:-}" =~ ^[0-9]+$ ]]; then
@@ -966,7 +985,10 @@ GUEST_LIFECYCLE_MUTATION_GUARD() {
       GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR"
       return 1
     }
-  GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$kind" "$target" before_mutation || {
+  if [[ "$required_transport" == auto && "$kind" == vm && -n "${GUEST_LIFECYCLE_VM_TRANSPORT:-}" ]]; then
+    required_transport="$GUEST_LIFECYCLE_VM_TRANSPORT"
+  fi
+  GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$kind" "$target" before_mutation "$required_transport" || {
     GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR"
     return 1
   }
@@ -981,7 +1003,7 @@ GUEST_LIFECYCLE_MAY_RESTORE_STOPPED() {
       return 1
     }
   probe=$(GUEST_LIFECYCLE_PROBE "$kind" "$target") || { rc=$?; GUEST_LIFECYCLE_ERROR="restore_probe_failed:$rc"; return 1; }
-  marker="${probe##*|}"
+  marker=$(GUEST_LIFECYCLE_PROBE_MARKER "$probe")
   [[ "$marker" == "${GUEST_LIFECYCLE_BOOT_MARKER:-}" ]] || {
     GUEST_LIFECYCLE_ERROR=restore_boot_identity_changed
     return 1
@@ -3487,7 +3509,7 @@ EXTRAS () {
 # targets are attempted and the overall run remains failed when disabled.
 RUN_GUEST_EXTRA_UPDATES() {
   local target="$1" extra_rc
-  GUEST_LIFECYCLE_MUTATION_GUARD || return 41
+  GUEST_LIFECYCLE_MUTATION_GUARD "${GUEST_LIFECYCLE_VM_TRANSPORT:-auto}" || return 41
   if EXTRAS; then
     return 0
   else
@@ -3872,7 +3894,7 @@ fi
 # A non-zero transport status is returned unchanged.
 RUN_QEMU_COMMAND () {
   if declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 &&
-    ! GUEST_LIFECYCLE_MUTATION_GUARD; then
+    ! GUEST_LIFECYCLE_MUTATION_GUARD qga; then
     return 41
   fi
   QEMU_GUEST_EXEC "$@"
@@ -3891,7 +3913,7 @@ RUN_QEMU_COMMAND () {
 RUN_QEMU_DURABLE () {
   local active_key="" previous_active_key=""
   if declare -F GUEST_LIFECYCLE_MUTATION_GUARD >/dev/null 2>&1 &&
-    ! GUEST_LIFECYCLE_MUTATION_GUARD; then
+    ! GUEST_LIFECYCLE_MUTATION_GUARD qga; then
     return 41
   fi
   if [[ "${VM:-}" =~ ^[0-9]+$ ]]; then
@@ -5337,6 +5359,10 @@ UPDATE_VM () {
         ;;
     esac
   fi
+  if [[ "${GUEST_LIFECYCLE_VM_TRANSPORT:-}" == qga ]]; then
+    UPDATE_VM_QEMU
+    return $?
+  fi
   if [[ "$ssh_profile_configured" == true ]]; then
     if ! INTERNAL_SSH_RESOLVE_VM "$VM" "${IP:-}" "${USER:-root}" "${SSH_VM_PORT:-22}"; then
       echo -e "${RD:-}  ❌ Could not resolve SSH configuration for VM $VM: ${INTERNAL_SSH_ERROR:-unknown error}${CL:-}" >&2
@@ -5356,8 +5382,12 @@ UPDATE_VM () {
       echo -e "ℹ ${OR:-} $SSH_START_DELAY_TIME seconds is set for sleep between tryouts in SSH-VM config file${CL:-}\n"
       if ! WAIT_FOR_BOOTUP_SSH; then
         START_WAITING=false
-        UPDATE_VM_QEMU
-        return
+        if GUEST_LIFECYCLE_ASSERT_OPERATIONAL vm "$VM" transport_fallback qga; then
+          UPDATE_VM_QEMU
+          return $?
+        fi
+        GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+        return 1
       fi
     fi
     if ! RUN_SSH_COMMAND "$IP" "$SSH_VM_PORT" "$USER" exit >/dev/null 2>&1; then
@@ -5366,7 +5396,12 @@ UPDATE_VM () {
   Infos can be found here:<https://github.com/BassT23/Proxmox/blob/${INSTALLED_BRANCH:-master}/ssh.md>
   Try to use QEMU insead\n"
       START_WAITING=false
-      UPDATE_VM_QEMU
+      if GUEST_LIFECYCLE_ASSERT_OPERATIONAL vm "$VM" transport_fallback qga; then
+        UPDATE_VM_QEMU
+      else
+        GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+        return 1
+      fi
     else
       # Run the selected VM transport for the complete operation.  Windows
       # uses its existing PowerShell/WUA commands through OpenSSH; QGA is only
@@ -5539,6 +5574,18 @@ UPDATE_VM_SSH_WINDOWS () {
 # shellcheck disable=SC2015
 UPDATE_VM_QEMU () {
   local qga_ready=false
+  if [[ "${GUEST_LIFECYCLE_VM_TRANSPORT:-}" != qga ]]; then
+    GUEST_LIFECYCLE_ERROR=qga_mutation_transport_not_preflighted
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS transport
+    GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+    return 44
+  fi
+  if ! QGA_CONFIG_ENABLED "$VM"; then
+    GUEST_LIFECYCLE_ERROR=qga_mutation_transport_not_configured
+    GUEST_LIFECYCLE_SET_FAILURE_CLASS transport
+    GUEST_LIFECYCLE_ABORT_UPDATE vm "$VM" "$GUEST_LIFECYCLE_ERROR"
+    return 44
+  fi
   echo -e " ▶${GN:-} Try to connect via QEMU${CL:-}"
   QGA_ERROR=""
   if WAIT_FOR_QGA; then
@@ -5681,7 +5728,7 @@ UPDATE_VM_QEMU_WINDOWS () {
   local windows_transport="${WINDOWS_UPDATE_TRANSPORT:-qga}"
 
   if [[ "${WINDOWS_UPDATE_STATUS_ONLY:-false}" != true ]]; then
-    GUEST_LIFECYCLE_MUTATION_GUARD || return 41
+    GUEST_LIFECYCLE_MUTATION_GUARD "$windows_transport" || return 41
   fi
 
   WINDOWS_UPDATE_EXEC() {

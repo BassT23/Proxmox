@@ -3453,9 +3453,15 @@ if baseline_error:
     last_update["message"] = f"{error_code}: {error_message}"
 elif result_code not in ("", "null"):
     last_update["result_code"] = int(result_code)
-if effective_status == "failed" and skip_reason_code == "LIFECYCLE_UNSAFE_STATE":
+LIFECYCLE_ERROR_CODES = {
+    "LIFECYCLE_UNSAFE_STATE",
+    "LIFECYCLE_STATE_UNVERIFIED",
+    "LIFECYCLE_TRANSPORT_UNAVAILABLE",
+    "LIFECYCLE_TASK_GUARD_BLOCKED",
+}
+if effective_status == "failed" and skip_reason_code in LIFECYCLE_ERROR_CODES:
     lifecycle_message = skip_reason_message[:512].replace("\n", " ").replace("\r", " ")
-    lifecycle_error = {"code": "LIFECYCLE_UNSAFE_STATE", "message": lifecycle_message}
+    lifecycle_error = {"code": skip_reason_code, "message": lifecycle_message}
     last_update["error"] = lifecycle_error
     last_update["lifecycle_error"] = lifecycle_error
     previous_package_status = previous_last_update.get("package_status")
@@ -3475,7 +3481,7 @@ if not baseline_error and processed not in ("", "null"):
 record["last_update"] = last_update
 if (not baseline_error and effective_status in {"success", "completed", "completed_with_warnings"} and
         isinstance(record.get("error"), dict) and
-        record["error"].get("code") == "LIFECYCLE_UNSAFE_STATE"):
+        record["error"].get("code") in LIFECYCLE_ERROR_CODES):
     # This field describes the current lifecycle observation, not an archive
     # of historical failures. A later successful, baseline-validated update
     # proves that the target completed a usable lifecycle and supersedes only
@@ -4956,7 +4962,9 @@ if run_type == "update":
             _, message = update_line(target)
             lines.extend([f"❌ {target_icon(target)} {target_name(target)}", f"   {message}"])
         lifecycle_error = update_result(target).get("lifecycle_error")
-        if isinstance(lifecycle_error, dict) and lifecycle_error.get("code") == "LIFECYCLE_UNSAFE_STATE":
+        if isinstance(lifecycle_error, dict) and lifecycle_error.get("code") in {
+                "LIFECYCLE_UNSAFE_STATE", "LIFECYCLE_STATE_UNVERIFIED",
+                "LIFECYCLE_TRANSPORT_UNAVAILABLE", "LIFECYCLE_TASK_GUARD_BLOCKED"}:
             detail = str(lifecycle_error.get("message") or "").replace("\n", " ").replace("\r", " ").strip()
             if detail:
                 lines.append(f"   {detail}")

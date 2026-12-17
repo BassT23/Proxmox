@@ -1909,67 +1909,24 @@ CHECK_GUEST_LIFECYCLE_SSH_PROBE() {
 }
 
 CHECK_GUEST_LIFECYCLE_PROBE() {
-  local kind="$1" target="$2" status="" output="" rc=0 script powershell_probe encoded qga_rc=1
-  local is_windows=false ssh_configured=false ssh_state=1
-  script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || return 44
-  if [[ "$kind" == lxc ]]; then
-    status=$(timeout 10 pct status "$target" 2>/dev/null) || return 44
-    [[ "$status" == 'status: running' ]] || return 41
-    output=$(timeout 15 pct exec "$target" -- env UU_GUEST_LIFECYCLE_CONTAINER=true sh -c "$script" 2>&1) || rc=$?
-  elif [[ "$kind" == vm ]]; then
-    status=$(timeout 10 qm status "$target" 2>/dev/null) || return 44
-    [[ "$status" == 'status: running' ]] || return 41
-    if VM_IS_WINDOWS "$target"; then
-      is_windows=true
-      powershell_probe='$ErrorActionPreference="Stop"; $os=Get-CimInstance Win32_OperatingSystem; if (-not $os) { exit 44 }; $boot=$os.LastBootUpTime.ToUniversalTime().Ticks; try { $event=Get-WinEvent -FilterHashtable @{LogName="System"; Id=1074; StartTime=$os.LastBootUpTime} -MaxEvents 1 -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -match "NoMatchingEventsFound") { $event=$null } else { exit 44 } }; if ($event) { Write-Output "UU_GUEST_UNSAFE|windows|shutdown-requested"; exit 41 }; Write-Output "UU_GUEST_READY|windows|$boot"'
-      encoded=$(printf '%s' "$powershell_probe" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())') || return 44
-    fi
-    [[ -f "$LOCAL_FILES/VMs/$target" ]] && ssh_configured=true
-    if declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1; then
-      if INTERNAL_SSH_TARGET_STATE vm "$target"; then
-        ssh_state=0
-        ssh_configured=true
-      else
-        ssh_state=$?
-        case "$ssh_state" in
-          1) ssh_configured=false ;;
-          3) ;;
-          *) return 44 ;;
-        esac
-      fi
-    fi
-    if [[ "$ssh_configured" == true ]]; then
-      if [[ "${is_windows:-false}" == true ]]; then
-        output=$(CHECK_GUEST_LIFECYCLE_SSH_PROBE "$target" "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded") || rc=$?
-      else
-        output=$(CHECK_GUEST_LIFECYCLE_SSH_PROBE "$target" "$script") || rc=$?
-      fi
-    else
-      timeout 5 qm agent "$target" ping >/dev/null 2>&1 && qga_rc=0
-      [[ "$qga_rc" -eq 0 ]] || return 44
-      if [[ "${is_windows:-false}" == true ]]; then
-        QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- powershell.exe -NoLogo -NoProfile \
-          -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded"
-      else
-        QEMU_GUEST_EXEC_READONLY "$target" --timeout 15 -- sh -c "$script"
-      fi
-      if [[ "$QEMU_EXEC_TRANSPORT_RC" == 0 ]]; then
-        output="$QEMU_EXEC_STDOUT${QEMU_EXEC_STDERR:+$'\n'$QEMU_EXEC_STDERR}"
-        rc="${QEMU_EXEC_EXITCODE:-1}"
-      else
-        output="$QEMU_EXEC_OUTPUT"; rc="$QEMU_EXEC_TRANSPORT_RC"
-      fi
-    fi
+  local kind="$1" target="$2" required_transport="${3:-auto}" output rc=44 marker transport
+  if output=$(PROXMOX_GUEST_LIFECYCLE_PROBE "$kind" "$target" "$required_transport"); then
+    rc=0
   else
-    return 2
+    rc=$?
   fi
-  [[ -n "$output" ]] && printf '%s\n' "$output"
-  [[ "$rc" -eq 0 ]] || { [[ "$rc" == 41 ]] && return 41; return 44; }
-  grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
+  [[ "$rc" == 0 ]] || { printf '%s\n' "$output"; return "$rc"; }
+  marker=$(awk -F'|' '/^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|/ {value=$3} END {print value}' <<< "$output")
+  transport=$(awk -F'|' '/^UU_GUEST_TRANSPORT\|/ {print $2; exit}' <<< "$output")
+  [[ -n "$marker" ]] || { printf '%s\n' "$output"; return 44; }
   if declare -F PROXMOX_TASK_GUARD_RECONCILE >/dev/null 2>&1 &&
     [[ "${CHECK_SKIP_TASK_GUARD_RECONCILE:-false}" != true ]]; then
-    CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD "$kind" "$target" "${output##*|}" || return 44
+    if ! CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD "$kind" "$target" "$marker"; then
+      printf 'UU_GUEST_PROBE_CLASS|task_guard\nUU_GUEST_TRANSPORT|%s\n%s\n' "$transport" "$output"
+      return 44
+    fi
   fi
+  printf '%s\n' "$output"
   return 0
 }
 

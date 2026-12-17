@@ -36,6 +36,10 @@ extract_function RECORD_UPDATE_RESULT "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_TARGET_OPERATION_ID "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_BEGIN "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_PROBE_OBSERVATION "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_PROBE_CLASSIFICATION "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_PROBE_TRANSPORT "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_PROBE_MARKER "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_LIFECYCLE_SET_FAILURE_CLASS "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_ABORT_UPDATE "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_MUTATION_GUARD "$ROOT_DIR/update.sh" "$FUNCTIONS"
@@ -191,7 +195,8 @@ ERROR() {
   printf 'error code=%s message=%s\n' "$ERROR_CODE" "$ERROR_MSG" >> "$EVENTS"
   if [[ -n "${ID:-}" && "${GUEST_LIFECYCLE_ABORTED_TARGET:-}" == "${ID:-}" ]]; then
     RECORD_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" "" "" "" \
-      LIFECYCLE_UNSAFE_STATE "${GUEST_LIFECYCLE_ERROR:-lifecycle_unverified}" || true
+      "${GUEST_LIFECYCLE_FAILURE_CODE:-LIFECYCLE_STATE_UNVERIFIED}" \
+      "${GUEST_LIFECYCLE_ERROR:-lifecycle_unverified}" || true
   elif [[ -n "${ID:-}" ]]; then
     RECORD_UPDATE_RESULT "$ID" failed "${ERROR_CODE:-1}" || true
   fi
@@ -200,16 +205,21 @@ ERROR() {
 GUEST_LIFECYCLE_PROBE() {
   local kind=$1 target=$2 state=${FIXTURE_LIFECYCLE_STATE:-ready}
   if [[ "$state" == unsafe ]]; then
-    printf 'UU_GUEST_UNSAFE|systemd|shutdown.target-active\n'
+    printf 'UU_GUEST_PROBE_CLASS|unsafe\nUU_GUEST_TRANSPORT|%s\nUU_GUEST_UNSAFE|systemd|shutdown.target-active\n' \
+      "$([[ "$kind" == vm ]] && printf qga || printf pct)"
     return 41
   elif [[ "$state" == probe-failed ]]; then
-    printf 'UU_GUEST_UNKNOWN|systemd|probe_unavailable\n'
+    printf 'UU_GUEST_PROBE_CLASS|unverified\nUU_GUEST_TRANSPORT|%s\nUU_GUEST_UNKNOWN|systemd|probe_unavailable\n' \
+      "$([[ "$kind" == vm ]] && printf qga || printf pct)"
     return 44
   elif [[ "$state" == marker-missing ]]; then
-    printf 'UU_GUEST_READY|systemd|\n'
+    printf 'UU_GUEST_PROBE_CLASS|ready\nUU_GUEST_TRANSPORT|%s\nUU_GUEST_READY|systemd|\n' \
+      "$([[ "$kind" == vm ]] && printf qga || printf pct)"
     return 0
   fi
-  printf 'UU_GUEST_READY|systemd|%s\n' "${FIXTURE_BOOT_MARKER:-fixture-boot}"
+  printf 'UU_GUEST_PROBE_CLASS|ready\nUU_GUEST_TRANSPORT|%s\nUU_GUEST_READY|systemd|%s\n' \
+    "$([[ "$kind" == vm ]] && printf '%s' "${VM_TRANSPORT:-qga}" || printf pct)" \
+    "${FIXTURE_BOOT_MARKER:-fixture-boot}"
 }
 PROXMOX_TASK_GUARD_RECONCILE() {
   printf 'task-guard-reconcile kind=%s target=%s operation=%s owner=%s marker=%s\n' \
