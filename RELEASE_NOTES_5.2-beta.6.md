@@ -8,10 +8,9 @@ stable line remains 5.1.3 on `master`.
 
 This draft summarizes the 14 commits on `develop` at the start of this review,
 after the published `v5.2-beta.5` tag and through
-`bf0ad17bc2ee01197ba394b8af949aff36c332d0`. Two later release-preparation
-commits contain documentation only and add no product-code changes; they are
-not included in this 14-commit content summary. The current range from the
-Beta 5 tag is 16 commits including those two documentation-only commits. The
+`bf0ad17bc2ee01197ba394b8af949aff36c332d0`. The current `develop` head also
+includes later documentation-only release-preparation commits; they add no
+product-code changes and are not part of this 14-commit content summary. The
 reviewed changes focus on
 preserving valid partial results, recovering remote job references safely,
 clarifying VM lifecycle and connectivity failures, and making package cleanup
