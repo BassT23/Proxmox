@@ -3,6 +3,15 @@ Changelog:
 
 **Unreleased**
 
+Changed:
+- Docker Compose cleanup is independently configurable with `DOCKER_CLEANUP`
+  (default `true`) and `DOCKER_CLEANUP_VOLUMES` (default `false`). Existing
+  installations receive these defaults only when the settings are absent;
+  explicit values are preserved. Cleanup now uses one global `docker system
+  prune -a` command after successful project updates, with `--volumes` added
+  only when both cleanup settings authorize it. Docker only prunes unused
+  anonymous volumes through this option; named-volume cleanup is not added.
+
 Fixed:
 - Failed transient systemd job units are now cleared individually only after
   their exact updater unit is confirmed terminal, the persisted job result

@@ -29,7 +29,7 @@ fi
 case "$*" in
   'compose pull') step=pull ;;
   'compose up -d') step=up ;;
-  'container prune -f'|'system prune -a -f'|'image prune -f'|'system prune --volumes -f')
+  'system prune -a -f'|'system prune -a --volumes -f')
     step=clean
     if [[ "${CLEAN_FAIL_ARGS:-}" == "$*" ]]; then exit "${FAIL_RC:-44}"; fi
     exit 0
@@ -75,6 +75,8 @@ IN_HEADLESS_MODE="false"
 EXIT_ON_ERROR="$2"
 DEBUG="$3"
 EOF
+  if [[ ${4+x} ]]; then printf 'DOCKER_CLEANUP="%s"\n' "$4" >> "$LOCAL_DIR/update.conf"; fi
+  if [[ ${5+x} ]]; then printf 'DOCKER_CLEANUP_VOLUMES="%s"\n' "$5" >> "$LOCAL_DIR/update.conf"; fi
 }
 
 run_extras() {
@@ -121,10 +123,9 @@ run_extras 0 V2_VERSION_MODE=good V1_VERSION_MODE=good
 [[ "$(grep -c '^docker|.*|compose pull$' "$CALLS")" -eq 3 ]]
 [[ "$(grep -c '^docker|.*|compose up -d$' "$CALLS")" -eq 3 ]]
 [[ "$(grep -c '^v1|.*|pull$' "$CALLS" || true)" -eq 0 ]]
-[[ "$(grep -c '^docker|.*|container prune -f$' "$CALLS")" -eq 1 ]]
 [[ "$(grep -c '^docker|.*|system prune -a -f$' "$CALLS")" -eq 1 ]]
-[[ "$(grep -c '^docker|.*|image prune -f$' "$CALLS")" -eq 1 ]]
-[[ "$(grep -c '^docker|.*|system prune --volumes -f$' "$CALLS")" -eq 1 ]]
+[[ "$(grep -c '^docker|.*|system prune -a --volumes -f$' "$CALLS" || true)" -eq 0 ]]
+! grep -Eq '^docker\|.*\|(container prune|image prune)' "$CALLS"
 [[ "$(grep -c 'alpha one' "$CALLS")" -eq 2 ]]
 grep -Fq 'All Docker Compose projects have been updated.' "$OUTPUT"
 grep -Fq '✅ Project updated successfully.' "$OUTPUT"
@@ -137,6 +138,27 @@ run_extras 0 V2_VERSION_MODE=good V1_VERSION_MODE=permission
 [[ "$(grep -c '^v1|.*|pull$' "$CALLS" || true)" -eq 0 ]]
 grep -Fq 'Docker Compose debug: Compose v1 version check failed' "$OUTPUT"
 
+# Existing installations without the new keys retain cleanup by default, but
+# volume cleanup defaults off. Explicit false cleanup leaves deployment active.
+write_config true false false
+run_extras 0 V2_VERSION_MODE=good V1_VERSION_MODE=good
+[[ "$(grep -c '^docker|.*|system prune -a -f$' "$CALLS")" -eq 1 ]]
+[[ "$(grep -c '^docker|.*|system prune -a --volumes -f$' "$CALLS" || true)" -eq 0 ]]
+write_config true false false false true
+run_extras 0 V2_VERSION_MODE=good V1_VERSION_MODE=good
+[[ "$(grep -c '^docker|.*|compose pull$' "$CALLS")" -eq 3 ]]
+assert_no_clean_calls
+
+# Volume cleanup is gated by both switches and uses only Docker's anonymous-
+# volume option; no named-volume-specific command is introduced.
+write_config true false false true true
+run_extras 0 V2_VERSION_MODE=good V1_VERSION_MODE=good
+[[ "$(grep -c '^docker|.*|system prune -a --volumes -f$' "$CALLS")" -eq 1 ]]
+! grep -Eq '^docker\|.*\|(volume prune|volume rm)' "$CALLS"
+write_config false false false true true
+run_extras 0 V2_VERSION_MODE=good V1_VERSION_MODE=good
+[[ ! -s "$CALLS" ]]
+
 # v1 remains the fallback if v2 is unavailable. Preserve its pull, build/up,
 # and restart lifecycle, but invoke it only once per project.
 write_config true false false
@@ -145,7 +167,7 @@ run_extras 0 V2_VERSION_MODE=bad V2_VERSION_RC=127 V1_VERSION_MODE=good
 [[ "$(grep -c '^v1|.*|up --force-recreate --build -d$' "$CALLS")" -eq 3 ]]
 [[ "$(grep -c '^v1|.*|restart$' "$CALLS")" -eq 3 ]]
 [[ "$(grep -c '^docker|.*|compose pull$' "$CALLS" || true)" -eq 0 ]]
-[[ "$(grep -c '^docker|.*|container prune -f$' "$CALLS")" -eq 1 ]]
+[[ "$(grep -c '^docker|.*|system prune -a -f$' "$CALLS")" -eq 1 ]]
 grep -Fq 'Updating Docker Compose (legacy v1)' "$OUTPUT"
 
 # Exit-zero but malformed v2 version output is not considered functional.
@@ -203,17 +225,17 @@ run_extras 33 V2_VERSION_MODE=bad V1_VERSION_MODE=good FAIL_STEP=restart FAIL_RC
 [[ "$(grep -c '^v1|.*|restart$' "$CALLS")" -eq 1 ]]
 assert_no_clean_calls
 
-# Cleaning is attempted once only after all projects succeed, and stops at its
-# first error so later destructive prune operations are not run.
+# Cleaning is attempted once only after all projects succeed. A cleaning error
+# remains visible and is returned regardless of Continue after errors.
 write_config true true false
-run_extras 44 V2_VERSION_MODE=good CLEAN_FAIL_ARGS='image prune -f' FAIL_RC=44
+run_extras 44 V2_VERSION_MODE=good CLEAN_FAIL_ARGS='system prune -a -f' FAIL_RC=44
 [[ "$(grep -c '^docker|.*|compose pull$' "$CALLS")" -eq 3 ]]
-[[ "$(grep -c '^docker|.*|container prune -f$' "$CALLS")" -eq 1 ]]
 [[ "$(grep -c '^docker|.*|system prune -a -f$' "$CALLS")" -eq 1 ]]
-[[ "$(grep -c '^docker|.*|image prune -f$' "$CALLS")" -eq 1 ]]
-[[ "$(grep -c '^docker|.*|system prune --volumes -f$' "$CALLS" || true)" -eq 0 ]]
 ! grep -Fq 'All Docker Compose projects have been updated.' "$OUTPUT"
 grep -Fq 'Docker cleaning failed' "$OUTPUT"
+write_config true false false
+run_extras 44 V2_VERSION_MODE=good CLEAN_FAIL_ARGS='system prune -a -f' FAIL_RC=44
+! grep -Fq 'All Docker Compose projects have been updated.' "$OUTPUT"
 
 # No working v1/v2 version means no project or prune command is executed.
 write_config true false false
@@ -329,5 +351,13 @@ fi
 awk '/^UPDATE_VM_QEMU \(\)/ {copy=1} /^UPDATE_VM_QEMU_WINDOWS \(\)/ {if(copy) exit} copy' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/qga-update.sh"
 ! grep -Fq 'RUN_GUEST_EXTRA_UPDATES' "$WORK_DIR/qga-update.sh"
+
+# The complete central update.conf, including Docker cleanup choices, is
+# staged unchanged to LXC, SSH VM, and remote-node worker paths. External APT
+# targets and local host updates do not gain an optional Compose execution path.
+grep -Fq 'pct push "$CONTAINER" -- "$LOCAL_FILES/update.conf" "$LOCAL_FILES/update.conf"' "$ROOT_DIR/update.sh"
+grep -Fq 'scp $LOCAL_FILES/update.conf "$IP":$LOCAL_FILES/update.conf' "$ROOT_DIR/update.sh"
+grep -Fq 'scp "$LOCAL_FILES/update.conf" "$HOST:$remote_workspace/update.conf"' "$ROOT_DIR/update.sh"
+! grep -Fq 'RUN_GUEST_EXTRA_UPDATES' "$ROOT_DIR/external-apt.sh"
 
 echo 'Docker Compose update and propagation tests: PASS'

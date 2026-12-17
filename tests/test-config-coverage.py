@@ -39,6 +39,22 @@ assert 'VERSION_CHECK="false"' in updated
 assert 'CUSTOM_USER_KEY="keep this value"' in updated
 assert 'INCLUDE_KERNEL="false"' in updated
 
+# The cleanup choices are additive booleans. Old configs receive safe API/UI
+# defaults before migration, and explicit choices survive config writes.
+legacy_api_config = server.config_value_map('DOCKER_COMPOSE="true"\n')
+assert legacy_api_config["DOCKER_CLEANUP"] is True
+assert legacy_api_config["DOCKER_CLEANUP_VOLUMES"] is False
+assert server.validate_config_values({
+    "DOCKER_CLEANUP": False,
+    "DOCKER_CLEANUP_VOLUMES": True,
+}) == {"DOCKER_CLEANUP": "false", "DOCKER_CLEANUP_VOLUMES": "true"}
+explicit = server.update_config_text(
+    'DOCKER_CLEANUP="true"\nDOCKER_CLEANUP_VOLUMES="false"\n',
+    {"DOCKER_CLEANUP": "false", "DOCKER_CLEANUP_VOLUMES": "true"},
+)
+assert 'DOCKER_CLEANUP="false"' in explicit
+assert 'DOCKER_CLEANUP_VOLUMES="true"' in explicit
+
 work = ROOT / "tests/.config-coverage-work"
 if work.exists():
     raise AssertionError(f"unexpected test directory exists: {work}")
@@ -67,6 +83,27 @@ try:
     assert 'ONLY_UPDATE_CHECK=""' in defaults
     assert 'EXCLUDE_UPDATE_CHECK=""' in defaults
     assert 'USE_INTERNAL_TARGET_SELECTION="false"' in defaults
+    assert 'DOCKER_CLEANUP="true"' in defaults
+    assert 'DOCKER_CLEANUP_VOLUMES="false"' in defaults
+    assert 'DOCKER_CLEANUP="true"' in merged
+    assert 'DOCKER_CLEANUP_VOLUMES="false"' in merged
+
+    explicit_user = work / "explicit-update.conf"
+    explicit_user.write_text(
+        legacy + 'DOCKER_CLEANUP="false"\nDOCKER_CLEANUP_VOLUMES="true"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["bash", str(ROOT / "config-merge.sh"), str(explicit_user), str(ROOT / "update.conf.dist"), "beta"],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    preserved = explicit_user.read_text(encoding="utf-8")
+    assert preserved.count("DOCKER_CLEANUP=") == 1
+    assert preserved.count("DOCKER_CLEANUP_VOLUMES=") == 1
+    assert 'DOCKER_CLEANUP="false"' in preserved
+    assert 'DOCKER_CLEANUP_VOLUMES="true"' in preserved
     print("config coverage, migration and save-safety tests: PASS")
 finally:
     for path in sorted(work.glob("*"), reverse=True):

@@ -129,10 +129,26 @@ paths with spaces. A working Compose v2 plugin is preferred. A validated
 Compose v1 executable is used only when v2 is unavailable or fails its
 capability check; a deployment failure does not trigger a second v1 attempt.
 For each project the updater checks command results and stops at the failed
-step. Cleaning runs only after all discovered project deployments succeed; a
-deployment failure skips cleaning to retain possible recovery resources.
-Compose is not installed, repaired, or migrated automatically. Review the
-project list and Docker cleanup behavior before enabling this mutating option.
+step. A deployment failure skips cleaning to retain possible recovery
+resources. Compose is not installed, repaired, or migrated automatically.
+
+`DOCKER_CLEANUP` defaults to `true` and independently controls cleanup after
+all discovered Compose projects update successfully. Cleanup uses one
+`docker system prune -a` operation across the entire Docker target: it can
+remove stopped containers, unused networks and images, and unused build cache,
+including resources unrelated to the projects just updated. Setting it to
+`false` leaves Compose project updates enabled but runs no prune command.
+
+`DOCKER_CLEANUP_VOLUMES` defaults to `false` and only takes effect when both
+`DOCKER_COMPOSE` and `DOCKER_CLEANUP` are `true`. Enabling it adds Docker's
+`--volumes` option, which prunes unused anonymous volumes; it does not select
+named volumes. Data in an unused anonymous volume may be permanently removed.
+Existing installations receive the same missing-value defaults (`true` and
+`false`) during configuration merge, while any explicitly stored values are
+preserved. The Web UI disables dependent controls without clearing their saved
+values. Review the global cleanup scope before enabling it. See the [Docker
+system prune reference](https://docs.docker.com/reference/cli/docker/system/prune/)
+for the engine's documented behavior.
 
 ## Web UI settings
 

@@ -109,7 +109,10 @@ and prefers working v2. A failed v2 deployment is not retried through v1
 because a partial deployment may already have changed services. Read the
 failed project and step in the job log; enable `DEBUG=true` temporarily for
 version-detection details. Docker cleaning is skipped when a project update
-fails. Review `DOCKER_COMPOSE` and `COMPOSE_PATH` before retrying.
+fails. Review `DOCKER_COMPOSE`, `COMPOSE_PATH`, and `DOCKER_CLEANUP` before
+retrying. Cleanup is global to the Docker target; `DOCKER_CLEANUP_VOLUMES=true`
+additionally allows pruning unused anonymous volumes when cleanup is enabled.
+This option does not request named-volume cleanup.
 
 ## Need more diagnostics
 
