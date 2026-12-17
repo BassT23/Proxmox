@@ -5337,7 +5337,7 @@ class StatusHandler(BaseHTTPRequestHandler):
                       if line.startswith("status_refresh=")]
         except (OSError, UnicodeError):
             return None
-        if len(values) != 1 or values[0] not in {"pending", "done"}:
+        if len(values) != 1 or values[0] not in {"pending", "done", "retired"}:
             return None
         return values[0]
 

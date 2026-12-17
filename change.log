@@ -4,6 +4,14 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Terminal remote references are no longer reopened by later target
+  mutations. A terminal worker whose canonical remote node positively reports
+  its recorded workspace missing is retired as unavailable (not as a
+  successful handback); one ordinary target check may recover package status
+  through the existing provenance and quiescence gates. Offline nodes,
+  permission/probe failures, active workers, and malformed existing artifacts
+  remain retryable and fail-closed. Aged pending references are pruned only
+  after the worker is verified terminal. Reported by bwernli in issue #427.
 - APT package upgrades and cleaning now preserve the package mutation result
   separately from autoremove/autoclean failures. A completed upgrade still
   receives its safe post-update status refresh, while a cleaning failure

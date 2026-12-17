@@ -579,6 +579,107 @@ mark_remote_status_refresh() {
   mv -f -- "$temp" "$file"
 }
 
+mark_remote_status_refresh_retired() {
+  local unit="$1" reason="$2" file temp retired_at
+  case "$reason" in
+    workspace_missing|superseded_operation) ;;
+    *) return 2 ;;
+  esac
+  file=$(remote_ref_file "$unit")
+  [[ -f "$file" ]] || return 1
+  temp="$file.tmp.$$"
+  retired_at=$(now)
+  awk -F= -v reason="$reason" -v retired_at="$retired_at" \
+    '$1 !~ /^(status_refresh|status_refresh_reason|status_refresh_at)$/ { print }
+     END {
+       print "status_refresh=retired"
+       print "status_refresh_reason=" reason
+       print "status_refresh_at=" retired_at
+     }' "$file" > "$temp" || return 1
+  chmod 0644 "$temp" || return 1
+  mv -f -- "$temp" "$file"
+}
+
+# Probe only after the reference's canonical owner identity has been validated.
+# Return 0 for an existing directory, 1 only for a positively absent path, and
+# 2 for transport, permission, interpreter, or malformed-response failures.
+remote_workspace_probe() {
+  local owner_node="$1" owner_host="$2" port="$3" workspace="$4"
+  local remote_command output
+  [[ "$workspace" =~ ^/tmp/ultimate-updater-update-node-[0-9]+-[0-9]+-[0-9]+$ ]] || return 2
+  remote_command="python3 -c 'import os,stat,sys
+try:
+ st=os.lstat(sys.argv[1])
+except FileNotFoundError:
+ print(\"missing\")
+except OSError:
+ print(\"unknown\")
+else:
+ print(\"present\" if stat.S_ISDIR(st.st_mode) else \"invalid\")' $workspace"
+  output=$(remote_node_ssh "$owner_node" "$owner_host" "$port" "$remote_command" 2>/dev/null) || return 2
+  case "$output" in
+    present) return 0 ;;
+    missing) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+# A pending reference is obsolete only when the controller has a well-formed
+# operation identity for the same canonical target and that operation's
+# generated timestamp is strictly newer than the reference's. Unknown or legacy
+# IDs are not ordered by guesswork and remain fail-closed.
+remote_ref_superseded_by_newer_operation() {
+  local ref_file="$1" target="$2" owner_node="$3" operation_id result
+  operation_id=$(state_value "$ref_file" operation_id 2>/dev/null || printf '')
+  [[ "$operation_id" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ]] || return 1
+  result=$(python3 - "$STATUS_MODEL_FILE" "$target" "$owner_node" "$operation_id" <<'PY'
+import json
+import re
+import sys
+
+status_path, target, owner_node, ref_operation = sys.argv[1:]
+if target.startswith("node-"):
+    node = target[5:]
+    target_id, expected_type = f"host:{node}", "host"
+    if node != owner_node:
+        raise SystemExit(1)
+else:
+    target_id, expected_type = target, None
+try:
+    with open(status_path, encoding="utf-8") as source:
+        targets = json.load(source).get("targets")
+except (OSError, UnicodeError, ValueError, TypeError, AttributeError):
+    raise SystemExit(1)
+if not isinstance(targets, list):
+    raise SystemExit(1)
+matches = [item for item in targets
+           if isinstance(item, dict) and str(item.get("id")) == target_id]
+if len(matches) != 1:
+    raise SystemExit(1)
+record = matches[0]
+if expected_type:
+    if record.get("type") != expected_type or record.get("node") != owner_node:
+        raise SystemExit(1)
+elif (record.get("type") not in {"lxc", "vm"} or record.get("node") != owner_node):
+    raise SystemExit(1)
+if (type(record.get("package_mutation_generation")) is not int or
+        record["package_mutation_generation"] < 0 or
+        type(record.get("package_mutation_in_progress")) is not bool or
+        type(record.get("package_data_invalidated")) is not bool):
+    raise SystemExit(1)
+current_operation = record.get("package_mutation_operation_id")
+pattern = re.compile(r"^uu-op-([0-9]{8}T[0-9]{15})-")
+old_match = pattern.match(ref_operation)
+new_match = pattern.match(current_operation) if isinstance(current_operation, str) else None
+if (not old_match or not new_match or current_operation == ref_operation or
+        new_match.group(1) <= old_match.group(1)):
+    raise SystemExit(1)
+print("superseded_operation")
+PY
+) || return 1
+  [[ "$result" == superseded_operation ]]
+}
+
 remote_target_package_refresh_needed() {
   local target="$1" target_id target_node="" target_type=""
   if [[ "$target" == node-* ]]; then
@@ -992,7 +1093,7 @@ remote_status_log() {
 
 refresh_remote_target_status() {
   local unit="$1" owner_node="$2" target="$3" remote_state="${4:-}" remote_started="${5:-}"
-  local refresh_state refresh_rc=0 lock refresh_failure_reason=""
+  local refresh_state refresh_rc=0 lock refresh_failure_reason="" workspace_probe_rc=0 fresh_check_rc=127
   local ref_file workspace local_status_file remote_status_file filtered_status_file prune_lock owner_host port
   local expected_status_target="$target" expected_node="" operation_id="" status_summary=""
   local status_scope=host selected_targets="" selected_guest_handoff=false
@@ -1003,21 +1104,12 @@ refresh_remote_target_status() {
     completed|completed_with_warnings|skipped|failed|interrupted) : ;;
     *) return 0 ;;
   esac
-  # A failed refresh is retryable.  It may only mean that the remote host or
-  # its workspace was temporarily unavailable; it must not become a stale
-  # terminal state that hides a later completed remote job.
-  if [[ "$refresh_state" == "done" ]]; then
-    if remote_ref_package_refresh_needed "$unit" "$target"; then
-      : # stale package markers: retry the handback
-    else
-      refresh_rc=$?
-      if [[ "$refresh_rc" -eq 1 ]]; then
-        return 0 # explicit, valid inactive state
-      fi
-      # An unknown/malformed controller record must remain fail-closed and
-      # retryable rather than being treated as an already-finished handback.
-    fi
-  fi
+  # A completed or deliberately retired reference is immutable. In
+  # particular, a later mutation of the same target must not reopen an old
+  # workspace and let its artifact participate in the new operation.
+  case "$refresh_state" in
+    done|retired) return 0 ;;
+  esac
   # Coordinate with cleanup_remote_refs: either reconciliation or pruning owns
   # this lock while it decides what to do with the reference and workspace.
   prune_lock="$ref_file.prune.lock"
@@ -1043,13 +1135,73 @@ refresh_remote_target_status() {
   status_scope="$REMOTE_CONTEXT_STATUS_SCOPE"
   selected_targets="$REMOTE_CONTEXT_SELECTED_TARGETS"
   [[ "$status_scope" == selected-guests ]] && selected_guest_handoff=true
+  if remote_ref_superseded_by_newer_operation "$ref_file" "$target" "$owner_node"; then
+    if mark_remote_status_refresh_retired "$unit" superseded_operation; then
+      remote_status_log "REMOTE_STATUS_REF_RETIRED target=$target unit=$unit reason=superseded_operation"
+      rmdir "$lock" 2>/dev/null || true
+      rmdir "$prune_lock" 2>/dev/null || true
+      return 0
+    fi
+    refresh_rc=1
+    refresh_failure_reason=retirement_record_failed
+  fi
   if [[ "$target" == node-* && "$status_scope" == host && -z "$operation_id" ]]; then
     # Older refs predate operation_id persistence. Recover it only from the
     # controller's exact active canonical host reservation; never infer it
     # from a worker-local label or an unrelated target record.
     operation_id=$(controller_host_reservation_operation "$target") || operation_id=""
   fi
-  if [[ ( "$target" =~ ^[0-9]+$ || "$target" == node-* ) && -n "$workspace" && -x "$CHECK_CLI" ]]; then
+  if [[ "$refresh_rc" -eq 0 && -n "$workspace" ]]; then
+    if remote_workspace_probe "$owner_node" "$owner_host" "$port" "$workspace"; then
+      workspace_probe_rc=0
+    else
+      workspace_probe_rc=$?
+    fi
+    case "$workspace_probe_rc" in
+      1)
+        # This is not a successful status handback and does not complete or
+        # release any package mutation. The exact owner answered the probe,
+        # the worker is already terminal, and the workspace path is positively
+        # absent, so its status artifact can never be recovered. Retire only
+        # this reference, then make one ordinary target check attempt through
+        # the existing provenance/quiescence gates.
+        if mark_remote_status_refresh_retired "$unit" workspace_missing; then
+          if [[ -x "$CHECK_CLI" ]]; then
+            if [[ "$target" == node-* ]]; then
+              if UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
+                "$CHECK_CLI" check-node "$owner_node" </dev/null; then
+                fresh_check_rc=0
+              else
+                fresh_check_rc=$?
+              fi
+            else
+              if UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
+                "$CHECK_CLI" check "$target" </dev/null; then
+                fresh_check_rc=0
+              else
+                fresh_check_rc=$?
+              fi
+            fi
+          fi
+          remote_status_log "REMOTE_STATUS_REF_RETIRED target=$target unit=$unit reason=workspace_missing fresh_check_rc=$fresh_check_rc"
+          rmdir "$lock" 2>/dev/null || true
+          rmdir "$prune_lock" 2>/dev/null || true
+          return 0
+        fi
+        refresh_rc=1
+        refresh_failure_reason=workspace_retirement_record_failed
+        ;;
+      2)
+        # SSH failures, permission errors, missing probe tooling, and malformed
+        # responses are not proof of absence. Leave the reference retryable.
+        refresh_rc=1
+        refresh_failure_reason=workspace_probe_unverified
+        ;;
+      0) : ;;
+    esac
+  fi
+  if [[ "$refresh_rc" -eq 0 && ( "$target" =~ ^[0-9]+$ || "$target" == node-* ) &&
+        -n "$workspace" && -x "$CHECK_CLI" ]]; then
     local_status_file=$(mktemp)
     remote_status_file="$workspace/status.json"
     expected_status_target="$target"
@@ -1181,6 +1333,8 @@ PY
     fi
     rm -f -- "$local_status_file"
     [[ -z "$filtered_status_file" ]] || rm -f -- "$filtered_status_file"
+  elif [[ "$refresh_rc" -ne 0 ]]; then
+    : # Keep an unverified workspace probe fail-closed and retryable.
   elif [[ -x "$CHECK_CLI" ]]; then
     if [[ "$target" == node-* ]]; then
       UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true "$CHECK_CLI" check-node "$owner_node" </dev/null || refresh_rc=$?
@@ -1881,7 +2035,9 @@ cleanup_remote_ref() {
   (
     trap 'rmdir -- "$prune_lock" 2>/dev/null || true' EXIT
     local done_days="${UU_REMOTE_REF_DONE_DAYS:-7}" pending_days="${UU_REMOTE_REF_PENDING_DAYS:-14}"
-    local unit refresh registered epoch now_epoch owner_node owner_host port workspace
+    local unit refresh registered epoch now_epoch owner_node owner_host port workspace retired_at
+    local remote_state_line_value remote_target remote_status remote_started remote_finished remote_exit
+    local workspace_probe_rc
     [[ "$done_days" =~ ^[0-9]+$ ]] || done_days=7
     [[ "$pending_days" =~ ^[0-9]+$ ]] || pending_days=14
     [[ -f "$file" ]] || exit 0
@@ -1890,16 +2046,54 @@ cleanup_remote_ref() {
     [[ -f "$JOB_STATE_DIR/$unit.state" ]] && exit 0
     # Reconciliation takes the same prune lock before it creates this lock.
     [[ -d "$file.refresh.lock" ]] && exit 0
-    registered=$(state_value "$file" registered_at 2>/dev/null || printf '')
-    epoch=$(date -u -d "$registered" +%s 2>/dev/null || true)
-    [[ "$epoch" =~ ^[0-9]+$ ]] || exit 0
     now_epoch=$(date -u +%s)
     refresh=$(state_value "$file" status_refresh 2>/dev/null || printf '')
     case "$refresh" in
       done)
+        registered=$(state_value "$file" registered_at 2>/dev/null || printf '')
+        epoch=$(date -u -d "$registered" +%s 2>/dev/null || true)
+        [[ "$epoch" =~ ^[0-9]+$ ]] || exit 0
         (( now_epoch - epoch > done_days * 86400 )) || exit 0
         ;;
+      retired)
+        # Retired references have no remaining status work. Start their normal
+        # terminal retention period when retirement was recorded, not when the
+        # old operation was registered.
+        retired_at=$(state_value "$file" status_refresh_at 2>/dev/null || printf '')
+        epoch=$(date -u -d "$retired_at" +%s 2>/dev/null || true)
+        [[ "$epoch" =~ ^[0-9]+$ ]] || exit 0
+        (( now_epoch - epoch > done_days * 86400 )) || exit 0
+        if [[ "$(state_value "$file" status_refresh_reason 2>/dev/null || printf '')" == superseded_operation ]]; then
+          remote_reconciliation_context_valid "$file" || exit 0
+          workspace="$REMOTE_CONTEXT_WORKSPACE"
+          [[ -n "$workspace" ]] || exit 0
+          owner_node="$REMOTE_CONTEXT_OWNER_NODE"
+          owner_host="$REMOTE_CONTEXT_OWNER_HOST"
+          port="$REMOTE_CONTEXT_PORT"
+          remote_state_line_value=$(remote_state_line "$unit" \
+            "$(state_value "$file" target 2>/dev/null || printf '')" \
+            "$owner_node" "$owner_host" "$port") || exit 0
+          IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ \
+            <<< "$remote_state_line_value"
+          case "$remote_status" in
+            completed|completed_with_warnings|skipped|failed|interrupted|cancelled) ;;
+            *) exit 0 ;;
+          esac
+          if remote_workspace_probe "$owner_node" "$owner_host" "$port" "$workspace"; then
+            remote_node_ssh "$owner_node" "$owner_host" "$port" \
+              "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || exit 0
+          else
+            workspace_probe_rc=$?
+            [[ "$workspace_probe_rc" -eq 1 ]] || exit 0
+          fi
+        fi
+        rm -f -- "$file" "$(remote_cache_file "$unit")" 2>/dev/null || true
+        exit 0
+        ;;
       pending)
+        registered=$(state_value "$file" registered_at 2>/dev/null || printf '')
+        epoch=$(date -u -d "$registered" +%s 2>/dev/null || true)
+        [[ "$epoch" =~ ^[0-9]+$ ]] || exit 0
         (( now_epoch - epoch > pending_days * 86400 )) || exit 0
         remote_reconciliation_context_valid "$file" || exit 0
         workspace="$REMOTE_CONTEXT_WORKSPACE"
@@ -1907,6 +2101,33 @@ cleanup_remote_ref() {
         owner_node="$REMOTE_CONTEXT_OWNER_NODE"
         owner_host="$REMOTE_CONTEXT_OWNER_HOST"
         port="$REMOTE_CONTEXT_PORT"
+        # Age alone is not evidence that the worker stopped. Query its
+        # persisted state (and systemd when it still says running) before
+        # deleting any workspace. Transport errors and malformed states keep
+        # both the reference and workspace intact.
+        remote_state_line_value=$(remote_state_line "$unit" \
+          "$(state_value "$file" target 2>/dev/null || printf '')" \
+          "$owner_node" "$owner_host" "$port") || exit 0
+        IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ \
+          <<< "$remote_state_line_value"
+        case "$remote_status" in
+          completed|completed_with_warnings|skipped|failed|interrupted|cancelled) ;;
+          *) exit 0 ;;
+        esac
+        if remote_workspace_probe "$owner_node" "$owner_host" "$port" "$workspace"; then
+          workspace_probe_rc=0
+        else
+          workspace_probe_rc=$?
+        fi
+        case "$workspace_probe_rc" in
+          0) ;;
+          1) workspace="" ;; # Positively absent; there is nothing to remove remotely.
+          *) exit 0 ;;
+        esac
+        [[ -z "$workspace" ]] && {
+          rm -f -- "$file" "$(remote_cache_file "$unit")" 2>/dev/null || true
+          exit 0
+        }
         remote_node_ssh "$owner_node" "$owner_host" "$port" \
           "rm -rf -- $(printf '%q' "$workspace")" >/dev/null 2>&1 || exit 0
         ;;
@@ -3629,7 +3850,7 @@ list_jobs() {
       # single-flight operation; leave older references untouched.
       continue
     fi
-    if [[ "$refresh_state" == "done" ]]; then
+    if [[ "$refresh_state" == "done" || "$refresh_state" == "retired" ]]; then
       # Use the controller reference's logical target, not the worker-local
       # label. A temporary host worker records target=host while the
       # controller reference is node-nodeX.
@@ -3744,7 +3965,7 @@ reconcile_remote_job() {
   ref_line=$(remote_ref_line "$unit") || return 1
   IFS=$'\t' read -r unit target owner_node owner_host port <<< "$ref_line"
   refresh_state=$(state_value "$(remote_ref_file "$unit")" status_refresh 2>/dev/null || printf '')
-  [[ "$refresh_state" == "done" ]] && return 0
+  [[ "$refresh_state" == "done" || "$refresh_state" == "retired" ]] && return 0
   remote_state=$(remote_state_line "$unit" "$target" "$owner_node" "$owner_host" "$port") || return 1
   printf '%s\n' "$remote_state"
   local remote_target remote_status remote_started remote_finished remote_exit
