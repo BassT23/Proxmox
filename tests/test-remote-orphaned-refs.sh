@@ -99,6 +99,7 @@ export PATH="$WORK_DIR/bin:$PATH"
 export UU_LOCAL_FILES="$WORK_DIR"
 export UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh"
 export UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf"
+export UU_CLUSTER_RESOURCES_JSON='[{"type":"lxc","vmid":113,"node":"test-node2"},{"type":"qemu","vmid":114,"node":"test-node2"},{"type":"lxc","vmid":115,"node":"test-node2"},{"type":"qemu","vmid":116,"node":"test-node2"}]'
 export UU_INTERNAL_SSH_CONFIG_FILE="$WORK_DIR/internal-ssh.conf"
 export REMOTE_COMMAND_LOG="$WORK_DIR/remote-commands.log"
 export CHECK_LOG="$WORK_DIR/check.log"
@@ -144,6 +145,46 @@ with open(path, "w", encoding="utf-8") as output:
 PY
 }
 
+write_selected_controller_status() {
+  local host_operation="$1" guest113_operation="$2" guest113_invalidated="$3" guest113_active="$4"
+  local guest114_operation="$5" guest114_invalidated="$6" guest114_active="$7"
+  local guest116_operation="$8" guest116_invalidated="$9" guest116_active="${10}"
+  python3 - "$STATUS_FILE" "$host_operation" "$guest113_operation" \
+    "$guest113_invalidated" "$guest113_active" "$guest114_operation" \
+    "$guest114_invalidated" "$guest114_active" "$guest116_operation" \
+    "$guest116_invalidated" "$guest116_active" <<'PY'
+import json
+import sys
+
+path, host_operation, op113, invalid113, active113, op114, invalid114, active114, op116, invalid116, active116 = sys.argv[1:]
+def as_bool(value):
+    return value == "true"
+
+def record(target_id, kind, operation, invalidated, active, available):
+    return {
+        "id": target_id, "type": kind, "node": "test-node2", "name": f"fixture-{target_id}",
+        "reachable": True, "check_status": "ok", "updates": {"available": available},
+        "package_checked_at": "2026-12-17T11:00:00Z",
+        "package_data_invalidated": as_bool(invalidated),
+        "package_mutation_in_progress": as_bool(active),
+        "package_mutation_generation": 10,
+        "package_mutation_operation_id": operation,
+        "last_update": {"status": "completed", "timestamp": "2026-12-17T11:00:00Z", "exit_code": 0},
+    }
+
+targets = [
+    record("host:test-node2", "host", host_operation, "false", "false", 7),
+    record("113", "lxc", op113, invalid113, active113, 1),
+    record("114", "vm", op114, invalid114, active114, 0),
+    record("115", "lxc", "uu-op-20261217T130000000000000-500-1", "false", "false", 99),
+    record("116", "vm", op116, invalid116, active116, 3),
+]
+with open(path, "w", encoding="utf-8") as output:
+    json.dump({"schema_version": 1, "targets": targets}, output, sort_keys=True)
+    output.write("\n")
+PY
+}
+
 make_ref() {
   local name="$1" refresh="$2" workspace_mode="$3" ref_operation="${4:-}" worker_state="${5:-completed}"
   local unit workspace=""
@@ -171,6 +212,18 @@ make_ref() {
     "$unit" "$worker_state" > "$REFS/$unit.cache"
   REF_UNIT="$unit"
   REF_WORKSPACE="$workspace"
+}
+
+make_selected_ref() {
+  local name="$1" workspace_mode="$2" ref_operation="$3" selected_targets="$4"
+  make_ref "$name" pending "$workspace_mode" "$ref_operation"
+  sed -i \
+    -e 's/^target=113$/target=node-test-node2/' \
+    -e 's/^status_scope=single$/status_scope=selected-guests/' \
+    -e "/^status_scope=/a selected_targets=$selected_targets" \
+    "$REFS/$REF_UNIT.ref"
+  sed -i 's/^target=113$/target=node-test-node2/' "$REMOTE_JOBS/$REF_UNIT.state"
+  sed -i 's/^113\t/node-test-node2\t/' "$REFS/$REF_UNIT.cache"
 }
 
 runner() {
@@ -357,6 +410,71 @@ cp "$STATUS_FILE" "$CASE_DIR/status.before"
 runner list >/dev/null 2> "$CASE_DIR/runner.err"
 [[ "$(ref_value "$done_unit" status_refresh)" == 'done' ]]
 [[ ! -s "$REMOTE_COMMAND_LOG" ]]
+assert_status_unchanged
+
+# A selected-guests ref is compared against every selected guest, never the
+# host record. Here the host has a newer operation, one selected guest still
+# carries the reference operation with an active reservation, another has a
+# newer completed result, and a third selected guest has unresolved invalidated
+# data. Missing-workspace recovery checks exactly the selected IDs and preserves
+# every controller result/marker; guest 115 is deliberately excluded.
+setup_case selected-guest-provenance
+selected_ref_operation=uu-op-20261214T160522000000000-100-1
+selected_newer_operation=uu-op-20261217T110000000000000-200-2
+write_selected_controller_status \
+  uu-op-20261217T120000000000000-300-1 \
+  "$selected_ref_operation" true true \
+  "$selected_newer_operation" false false \
+  "$selected_ref_operation" true false
+make_selected_ref selected-mixed missing "$selected_ref_operation" 113,114,116
+selected_unit=$REF_UNIT
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+FRESH_CHECK_RC=46 runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$selected_unit" status_refresh)" == retired ]]
+[[ "$(ref_value "$selected_unit" status_refresh_reason)" == workspace_missing ]]
+[[ "$(grep -c '^fresh-check ' "$CHECK_LOG")" -eq 3 ]]
+grep -Fq 'fresh-check check 113' "$CHECK_LOG"
+grep -Fq 'fresh-check check 114' "$CHECK_LOG"
+grep -Fq 'fresh-check check 116' "$CHECK_LOG"
+! grep -Fq 'check-node' "$CHECK_LOG"
+! grep -Fq 'check 115' "$CHECK_LOG"
+grep -Fq 'selected_targets=113,114,116 fresh_check_rc=46' "$LOGGER_LOG"
+assert_status_unchanged
+
+# If every selected guest independently has a strictly newer, canonical
+# operation, the old handback is superseded even if the host record is also
+# newer. No check or import may replace those newer results.
+setup_case selected-all-guests-newer
+write_selected_controller_status \
+  uu-op-20261217T120000000000000-300-1 \
+  "$selected_newer_operation" false false \
+  uu-op-20261217T110100000000000-201-1 false false \
+  uu-op-20261217T110200000000000-202-1 false false
+make_selected_ref selected-newer missing "$selected_ref_operation" 113,114
+selected_newer_unit=$REF_UNIT
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$selected_newer_unit" status_refresh)" == retired ]]
+[[ "$(ref_value "$selected_newer_unit" status_refresh_reason)" == superseded_operation ]]
+! grep -Fq 'fresh-check ' "$CHECK_LOG"
+assert_status_unchanged
+
+# An inventory ambiguity must fail closed before any selected check is
+# launched; it must not fall back to a node-wide check.
+setup_case selected-inventory-ambiguous
+write_selected_controller_status \
+  uu-op-20261217T120000000000000-300-1 \
+  "$selected_ref_operation" true true \
+  "$selected_ref_operation" true false \
+  "$selected_ref_operation" true false
+make_selected_ref selected-ambiguous missing "$selected_ref_operation" 113,114
+ambiguous_unit=$REF_UNIT
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+UU_CLUSTER_RESOURCES_JSON='[{"type":"lxc","vmid":113,"node":"test-node2"},{"type":"lxc","vmid":114,"node":"test-node2"},{"type":"qemu","vmid":114,"node":"test-node2"}]' \
+  runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$ambiguous_unit" status_refresh_reason)" == workspace_missing ]]
+[[ ! -s "$CHECK_LOG" ]]
+grep -Fq 'selected_targets=113,114 fresh_check_rc=46' "$LOGGER_LOG"
 assert_status_unchanged
 
 echo 'remote orphaned reference safety: PASS'

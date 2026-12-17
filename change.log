@@ -11,7 +11,11 @@ Fixed:
   through the existing provenance and quiescence gates. Offline nodes,
   permission/probe failures, active workers, and malformed existing artifacts
   remain retryable and fail-closed. Aged pending references are pruned only
-  after the worker is verified terminal. Reported by bwernli in issue #427.
+  after the worker is verified terminal. Selected-guest references are
+  superseded only when every selected guest independently has newer canonical
+  operation provenance; missing-workspace recovery validates the entire guest
+  selection and checks only those guests, never the node-wide inventory.
+  Reported by bwernli in issue #427.
 - APT package upgrades and cleaning now preserve the package mutation result
   separately from autoremove/autoclean failures. A completed upgrade still
   receives its safe post-update status refresh, while a cleaning failure

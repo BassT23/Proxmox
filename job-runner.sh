@@ -630,21 +630,34 @@ else:
 # IDs are not ordered by guesswork and remain fail-closed.
 remote_ref_superseded_by_newer_operation() {
   local ref_file="$1" target="$2" owner_node="$3" operation_id result
+  local status_scope selected_targets
   operation_id=$(state_value "$ref_file" operation_id 2>/dev/null || printf '')
   [[ "$operation_id" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ]] || return 1
-  result=$(python3 - "$STATUS_MODEL_FILE" "$target" "$owner_node" "$operation_id" <<'PY'
+  status_scope=$(state_value "$ref_file" status_scope 2>/dev/null || true)
+  selected_targets=$(state_value "$ref_file" selected_targets 2>/dev/null || true)
+  result=$(python3 - "$STATUS_MODEL_FILE" "$target" "$owner_node" "$operation_id" \
+    "$status_scope" "$selected_targets" <<'PY'
 import json
 import re
 import sys
 
-status_path, target, owner_node, ref_operation = sys.argv[1:]
-if target.startswith("node-"):
+status_path, target, owner_node, ref_operation, scope, raw_selected = sys.argv[1:]
+if scope == "selected-guests":
+    if not target.startswith("node-") or target[5:] != owner_node:
+        raise SystemExit(1)
+    selected = raw_selected.split(",")
+    if (not selected or len(set(selected)) != len(selected) or
+            any(not re.fullmatch(r"[0-9]+", item) for item in selected)):
+        raise SystemExit(1)
+    target_ids = [(item, {"lxc", "vm"}) for item in selected]
+elif target.startswith("node-"):
     node = target[5:]
     target_id, expected_type = f"host:{node}", "host"
     if node != owner_node:
         raise SystemExit(1)
+    target_ids = [(target_id, {expected_type})]
 else:
-    target_id, expected_type = target, None
+    target_ids = [(target, {"lxc", "vm"})]
 try:
     with open(status_path, encoding="utf-8") as source:
         targets = json.load(source).get("targets")
@@ -652,32 +665,126 @@ except (OSError, UnicodeError, ValueError, TypeError, AttributeError):
     raise SystemExit(1)
 if not isinstance(targets, list):
     raise SystemExit(1)
-matches = [item for item in targets
-           if isinstance(item, dict) and str(item.get("id")) == target_id]
-if len(matches) != 1:
+pattern = re.compile(r"uu-op-([0-9]{8}T[0-9]{15})-[A-Za-z0-9_.:-]+")
+old_match = pattern.fullmatch(ref_operation)
+if not old_match:
     raise SystemExit(1)
-record = matches[0]
-if expected_type:
-    if record.get("type") != expected_type or record.get("node") != owner_node:
+for target_id, allowed_types in target_ids:
+    matches = [item for item in targets
+               if isinstance(item, dict) and str(item.get("id")) == target_id]
+    if len(matches) != 1:
         raise SystemExit(1)
-elif (record.get("type") not in {"lxc", "vm"} or record.get("node") != owner_node):
-    raise SystemExit(1)
-if (type(record.get("package_mutation_generation")) is not int or
-        record["package_mutation_generation"] < 0 or
-        type(record.get("package_mutation_in_progress")) is not bool or
-        type(record.get("package_data_invalidated")) is not bool):
-    raise SystemExit(1)
-current_operation = record.get("package_mutation_operation_id")
-pattern = re.compile(r"^uu-op-([0-9]{8}T[0-9]{15})-")
-old_match = pattern.match(ref_operation)
-new_match = pattern.match(current_operation) if isinstance(current_operation, str) else None
-if (not old_match or not new_match or current_operation == ref_operation or
-        new_match.group(1) <= old_match.group(1)):
-    raise SystemExit(1)
+    record = matches[0]
+    if (record.get("type") not in allowed_types or record.get("node") != owner_node or
+            type(record.get("package_mutation_generation")) is not int or
+            record["package_mutation_generation"] < 0 or
+            type(record.get("package_mutation_in_progress")) is not bool or
+            type(record.get("package_data_invalidated")) is not bool):
+        raise SystemExit(1)
+    current_operation = record.get("package_mutation_operation_id")
+    new_match = pattern.fullmatch(current_operation) if isinstance(current_operation, str) else None
+    # A selected-guests reference is superseded only when every selected guest
+    # independently proves a strictly newer operation. A host operation, a
+    # missing guest record, an old/matching operation, or incomplete provenance
+    # cannot retire any still-relevant guest handback.
+    if (not new_match or current_operation == ref_operation or
+            new_match.group(1) <= old_match.group(1)):
+        raise SystemExit(1)
 print("superseded_operation")
 PY
 ) || return 1
   [[ "$result" == superseded_operation ]]
+}
+
+remote_selected_targets_match_owner() {
+  local owner_node="$1" selected_targets="$2" resources inventory_file rc=0
+  declare -F cluster_target_resources_json >/dev/null 2>&1 || return 1
+  resources=$(cluster_target_resources_json) || return 1
+  inventory_file=$(mktemp) || return 1
+  if ! printf '%s\n' "$resources" > "$inventory_file"; then
+    rm -f -- "$inventory_file"
+    return 1
+  fi
+  python3 - "$inventory_file" "$STATUS_MODEL_FILE" "$owner_node" "$selected_targets" <<'PY' || rc=$?
+import json
+import re
+import sys
+
+inventory_path, status_path, owner_node, raw_selected = sys.argv[1:]
+selected = raw_selected.split(",")
+if (not selected or len(set(selected)) != len(selected) or
+        any(not re.fullmatch(r"[0-9]+", item) for item in selected)):
+    raise SystemExit(1)
+try:
+    with open(inventory_path, encoding="utf-8") as source:
+        inventory = json.load(source)
+    with open(status_path, encoding="utf-8") as source:
+        status = json.load(source)
+except (OSError, UnicodeError, ValueError, TypeError):
+    raise SystemExit(1)
+if not isinstance(inventory, list) or not isinstance(status, dict):
+    raise SystemExit(1)
+status_targets = status.get("targets")
+if not isinstance(status_targets, list):
+    raise SystemExit(1)
+
+wanted = set(selected)
+owners = {item: [] for item in selected}
+records = {item: [] for item in selected}
+for item in inventory:
+    if not isinstance(item, dict) or item.get("type") not in {"lxc", "qemu"}:
+        continue
+    raw_id = item.get("vmid", item.get("id"))
+    if isinstance(raw_id, str) and "/" in raw_id:
+        raw_id = raw_id.rsplit("/", 1)[-1]
+    guest_id = str(raw_id or "")
+    if guest_id in wanted:
+        owners[guest_id].append((item.get("node"), item.get("type")))
+for item in status_targets:
+    if isinstance(item, dict) and str(item.get("id")) in wanted:
+        records[str(item.get("id"))].append(item)
+for guest_id in selected:
+    claims = owners[guest_id]
+    status_claims = records[guest_id]
+    if (len(claims) != 1 or claims[0][0] != owner_node or
+            len(status_claims) != 1 or status_claims[0].get("node") != owner_node or
+            status_claims[0].get("type") not in {"lxc", "vm"} or
+            ("lxc" if claims[0][1] == "lxc" else "vm") != status_claims[0].get("type")):
+        raise SystemExit(1)
+PY
+  rm -f -- "$inventory_file"
+  return "$rc"
+}
+
+remote_missing_workspace_fresh_check() {
+  local target="$1" owner_node="$2" status_scope="$3" selected_targets="$4"
+  local guest_id rc result=0
+  [[ -x "$CHECK_CLI" ]] || return 127
+  if [[ "$status_scope" == selected-guests ]]; then
+    # Validate the entire selection before launching any checks. This ensures
+    # a missing, moved, or ambiguous guest cannot cause a partial or broadened
+    # recovery run. Each accepted check names only a selected ID.
+    remote_selected_targets_match_owner "$owner_node" "$selected_targets" || return 46
+    local -a guest_ids=()
+    IFS=',' read -r -a guest_ids <<< "$selected_targets"
+    for guest_id in "${guest_ids[@]}"; do
+      if UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
+        "$CHECK_CLI" check "$guest_id" </dev/null; then
+        rc=0
+      else
+        rc=$?
+      fi
+      (( rc == 0 )) || result="$rc"
+    done
+    return "$result"
+  fi
+  if [[ "$target" == node-* ]]; then
+    UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
+      "$CHECK_CLI" check-node "$owner_node" </dev/null
+  else
+    UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
+      "$CHECK_CLI" check "$target" </dev/null
+  fi
 }
 
 remote_target_package_refresh_needed() {
@@ -1166,24 +1273,17 @@ refresh_remote_target_status() {
         # this reference, then make one ordinary target check attempt through
         # the existing provenance/quiescence gates.
         if mark_remote_status_refresh_retired "$unit" workspace_missing; then
-          if [[ -x "$CHECK_CLI" ]]; then
-            if [[ "$target" == node-* ]]; then
-              if UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
-                "$CHECK_CLI" check-node "$owner_node" </dev/null; then
-                fresh_check_rc=0
-              else
-                fresh_check_rc=$?
-              fi
-            else
-              if UU_CHECK_JOB_EXECUTION=true UU_DEFER_NOTIFICATION=true \
-                "$CHECK_CLI" check "$target" </dev/null; then
-                fresh_check_rc=0
-              else
-                fresh_check_rc=$?
-              fi
-            fi
+          if remote_missing_workspace_fresh_check "$target" "$owner_node" \
+            "$status_scope" "$selected_targets"; then
+            fresh_check_rc=0
+          else
+            fresh_check_rc=$?
           fi
-          remote_status_log "REMOTE_STATUS_REF_RETIRED target=$target unit=$unit reason=workspace_missing fresh_check_rc=$fresh_check_rc"
+          if [[ "$status_scope" == selected-guests ]]; then
+            remote_status_log "REMOTE_STATUS_REF_RETIRED target=$target unit=$unit reason=workspace_missing scope=$status_scope selected_targets=$selected_targets fresh_check_rc=$fresh_check_rc"
+          else
+            remote_status_log "REMOTE_STATUS_REF_RETIRED target=$target unit=$unit reason=workspace_missing fresh_check_rc=$fresh_check_rc"
+          fi
           rmdir "$lock" 2>/dev/null || true
           rmdir "$prune_lock" 2>/dev/null || true
           return 0
