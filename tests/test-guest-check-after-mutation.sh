@@ -40,6 +40,10 @@ extract_function GUEST_LIFECYCLE_ASSERT_OPERATIONAL "$ROOT_DIR/update.sh" "$FUNC
 extract_function GUEST_LIFECYCLE_ABORT_UPDATE "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_MUTATION_GUARD "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function GUEST_LIFECYCLE_MAY_RESTORE_STOPPED "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function RUN_APT_MUTATION "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function GUEST_APT_MUTATION_COMPLETION_UNVERIFIED "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function APT_CLEANING_FAILED "$ROOT_DIR/update.sh" "$FUNCTIONS"
+extract_function RUN_APT_CLEANING_STEP "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_range 'CAPTURE_POST_UPDATE_STATUS() {' 'CONTAINER_BACKUP () {' "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function UPDATE_CHECK "$ROOT_DIR/update.sh" "$FUNCTIONS"
 extract_function PROXMOX_GUEST_WAIT_READY "$ROOT_DIR/target-runtime.sh" "$FUNCTIONS"
@@ -130,12 +134,18 @@ WELCOME_SCREEN=${WELCOME_SCREEN:-true}
 WILL_STOP=false START_WAITING=false CHECK_DIST=false
 SNAPSHOT=false BACKUP=false BACKUP_LXC_MP=false
 INCLUDE_PHASED_UPDATES=false DPKG_OPTIONS_STRING="" UNIFI=""
+APT_DPKG_LOCK_TIMEOUT=60 APT_INDEX_REFRESH_TIMEOUT=120
 FREEBSD_UPDATES=false WINDOWS_UPDATE_ENABLED=false
 EXTRA_GLOBAL=false EXTRA_IN_HEADLESS=false
 PIHOLE=false IOBROKER=false PTERODACTYL=false OCTOPRINT=false DOCKER_COMPOSE=false
 INCLUDE_HELPER_SCRIPTS=false PACMAN_ENVIRONMENT=""
 IP=fixture.invalid USER=root SSH_VM_PORT=22 UPDATE_USER=""
 VM_DIST_UPGRADE=false
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_STEP=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_RC=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_MESSAGE=()
+declare -A UPDATE_TARGET_APT_MUTATION_UNVERIFIED=()
+UPDATE_ACTIVE_APT_MUTATION_KEY=""
 export LOCAL_FILES TEMP_STATE_DIR STATUS_MODEL_SCRIPT STATUS_MODEL_FILE
 export STATUS_MODEL_RECORD_FILE STATUS_MODEL_GENERATION_FILE STATUS_MODEL_DIAGNOSTICS_FILE
 export STATUS_MODEL_NODE CHECK_LOG EVENTS CHECK_SCRIPT CHECK_RC
@@ -491,7 +501,11 @@ set -e
 }
 [[ "$UPDATE_FAILURE" == true ]]
 grep -Fq 'PACKAGE_STATUS_REJECTED target=110 reason=' "$WORK_DIR/legacy-output"
-grep -Fxq 'check target=110 kind=ccontainer mutation_active=true' "$CHECK_LOG"
+grep -Fxq 'check target=110 kind=ccontainer mutation_active=true' "$CHECK_LOG" || {
+  cat "$WORK_DIR/legacy-output" >&2
+  cat "$CHECK_LOG" >&2
+  exit 1
+}
 LEGACY
 chmod 750 "$WORK_DIR/legacy-repro.sh"
 cp "$WORK_DIR/check-updates.sh" "$WORK_DIR/local/check-updates.sh"
@@ -588,6 +602,11 @@ BACKUP_FAILURE_RETURN=1 run_case lxc running true 0 false qga update true true
 # guest, package manager, or status file outside this temporary directory.
 cat > "$WORK_DIR/finalizer-guard.sh" <<'GUARD'
 set -euo pipefail
+declare -A UPDATE_TARGET_APT_MUTATION_UNVERIFIED=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_STEP=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_RC=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_MESSAGE=()
+UPDATE_ACTIVE_APT_MUTATION_KEY=""
 source "$1"
 UPDATE_POST_CHECK_PENDING_TARGET=110
 UPDATE_FAILURE=false

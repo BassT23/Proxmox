@@ -13,6 +13,12 @@ awk '/^CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE\(\) \{/{copy=1} /^# All updat
   "$ROOT_DIR/update.sh" > "$WORK_DIR/baseline-functions.sh"
 awk '/^UPDATE_CONTAINER \(\) \{/{copy=1} /^# VM Update Start/{if(copy) exit} copy' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/update-container.sh"
+awk '/^RUN_APT_MUTATION\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" > "$WORK_DIR/apt-mutation-functions.sh"
+awk '/^APT_CLEANING_FAILED\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/apt-mutation-functions.sh"
+awk '/^RUN_APT_CLEANING_STEP\(\) \{/{copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/apt-mutation-functions.sh"
 awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
   "$ROOT_DIR/target-runtime.sh" > "$WORK_DIR/retry-functions.sh"
 awk '/^UPDATE_GUEST_INTERNET_COMMAND\(\) \{/{copy=1} /^ARGUMENTS \(\) \{/{if(copy) exit} copy' \
@@ -86,7 +92,8 @@ BACKUP_LXC_MP=false
 CHECK_URL_EXE=ping
 CHECK_URL=example.invalid
 INCLUDE_PHASED_UPDATES=false
-DPKG_OPTIONS_STRING=""
+DPKG_OPTIONS_STRING="-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=60"
+APT_DPKG_LOCK_TIMEOUT=60 APT_INDEX_REFRESH_TIMEOUT=120
 APT_FRONTEND_PREFIX=""
 UNIFI=""
 EFFECTIVE_HEADLESS() { return 0; }
@@ -145,6 +152,11 @@ pct() {
 
 declare -A UPDATE_PENDING_BEFORE=([928]=0)
 declare -A UPDATE_PENDING_BEFORE_OPERATION_ID=() PACKAGE_MUTATION_OPERATIONS=()
+declare -A UPDATE_TARGET_APT_MUTATION_UNVERIFIED=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_STEP=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_RC=()
+declare -A UPDATE_TARGET_APT_CLEANING_FAILURE_MESSAGE=()
+UPDATE_ACTIVE_APT_MUTATION_KEY=""
 UU_UPDATE_PENDING_BEFORE_TARGET=928
 UU_UPDATE_PENDING_BEFORE=0
 
@@ -152,6 +164,7 @@ source "$ROOT_DIR/status-model.sh"
 source "$SOURCE_DIR/baseline-functions.sh"
 source "$SOURCE_DIR/retry-functions.sh"
 source "$SOURCE_DIR/guest-internet-functions.sh"
+source "$SOURCE_DIR/apt-mutation-functions.sh"
 source "$SOURCE_DIR/update-container.sh"
 GUEST_LIFECYCLE_PROBE() { printf 'UU_GUEST_READY|linux-non-systemd|fixture-boot\n'; }
 
@@ -165,7 +178,7 @@ UPDATE_CONTAINER 928
 ! grep -Fq 'post-check' "$EVENTS"
 [[ -z "$RESULT_STATUS" ]]
 
-apt_line=$(grep -n 'apt-get update' "$EVENTS" | head -n1 | cut -d: -f1)
+apt_line=$(grep -nE 'timeout 120 apt-get -o DPkg::Lock::Timeout=60 update' "$EVENTS" | head -n1 | cut -d: -f1)
 repair_line=$(grep -n '^repair$' "$EVENTS" | head -n1 | cut -d: -f1)
 upgrade_line=$(grep -n 'apt-get.*dist-upgrade' "$EVENTS" | head -n1 | cut -d: -f1)
 [[ -n "$apt_line" && -n "$repair_line" && -n "$upgrade_line" ]]
@@ -175,4 +188,16 @@ echo 'APT baseline refresh before positive mutation: PASS'
 HARNESS
 chmod 750 "$WORK_DIR/harness.sh"
 
-"$WORK_DIR/harness.sh" "$ROOT_DIR" "$WORK_DIR/case"
+if [[ "${DEBUG_TEST:-false}" == true ]]; then
+  if ! bash -x "$WORK_DIR/harness.sh" "$ROOT_DIR" "$WORK_DIR/case"; then
+    [[ ! -f "$WORK_DIR/case/events" ]] || cat "$WORK_DIR/case/events" >&2
+    [[ ! -f "$WORK_DIR/case/check.log" ]] || cat "$WORK_DIR/case/check.log" >&2
+    [[ ! -f "$WORK_DIR/case/status.json" ]] || cat "$WORK_DIR/case/status.json" >&2
+    exit 1
+  fi
+elif ! "$WORK_DIR/harness.sh" "$ROOT_DIR" "$WORK_DIR/case"; then
+  [[ ! -f "$WORK_DIR/case/events" ]] || cat "$WORK_DIR/case/events" >&2
+  [[ ! -f "$WORK_DIR/case/check.log" ]] || cat "$WORK_DIR/case/check.log" >&2
+  [[ ! -f "$WORK_DIR/case/status.json" ]] || cat "$WORK_DIR/case/status.json" >&2
+  exit 1
+fi

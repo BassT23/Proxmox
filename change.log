@@ -4,6 +4,18 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- APT package upgrades and cleaning now preserve the package mutation result
+  separately from autoremove/autoclean failures. A completed upgrade still
+  receives its safe post-update status refresh, while a cleaning failure
+  remains a failed target with the original exit code; the refresh cannot
+  convert it to success. Host `pveupdate` failures retain their diagnostics and
+  are treated as warnings only when a separate fresh host baseline succeeds.
+  APT operations use a bounded 60-second `DPkg::Lock::Timeout` where supported;
+  index refreshes have a separate 120-second command bound because the dpkg
+  timeout does not cover the APT lists lock. Lock failures retain their native
+  output and phase/exit diagnostics, with no lock deletion, process termination,
+  or mutation retry. External APT helpers follow the same cleaning and
+  diagnostic semantics.
 - Full and partial Proxmox check finalization now retains registered External
   status records without refreshing their historical package observations.
   Records are pruned only when a present, valid target inventory confirms that

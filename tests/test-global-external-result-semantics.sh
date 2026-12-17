@@ -56,8 +56,26 @@ RUN_SSH_COMMAND() {
     return 0
   fi
   printf 'update:%s\n' "$host" >>"$UU_TEST_REMOTE_LOG"
-  if [[ "$host" == "${UU_TEST_UPDATE_FAIL_HOST:-}" ]]; then printf 'mock update failed\n'; return 7; fi
+  if [[ "${UU_TEST_TIMEOUT_BEFORE_COMPLETE:-false}" == true ]]; then
+    printf 'remote update process may still be running\n'
+    return 124
+  fi
+  if [[ "$host" == "${UU_TEST_CLEANING_FAIL_HOST:-}" ]]; then
+    printf 'UU_APT_FAILURE phase=%s exit_code=53\nmock cleaning failure after completed package upgrade\n' \
+      "${UU_TEST_CLEANING_FAIL_PHASE:-autoremove}"
+    printf '%s|53\n' "$UU_EXTERNAL_UPDATE_COMPLETION_MARKER"
+    return 53
+  fi
+  if [[ "$host" == "${UU_TEST_UPDATE_FAIL_HOST:-}" ]]; then
+    printf 'mock update failed\n%s|7\n' "$UU_EXTERNAL_UPDATE_COMPLETION_MARKER"
+    return 7
+  fi
   printf 'mock update completed\n'
+  if [[ "${UU_TEST_REMOTE_EXIT:-0}" != 0 ]]; then
+    printf '%s|%s\n' "$UU_EXTERNAL_UPDATE_COMPLETION_MARKER" "$UU_TEST_REMOTE_EXIT"
+    return "$UU_TEST_REMOTE_EXIT"
+  fi
+  printf '%s|0\n' "$UU_EXTERNAL_UPDATE_COMPLETION_MARKER"
 }
 RUNTIME
   chmod 755 "$dir/local"/*.sh
@@ -170,6 +188,43 @@ print(json.dumps(target.get("last_update", {}), sort_keys=True))
 PY
 }
 assert_state() { [[ "$(job_state "$1")" == "$2" ]] || { cat "$1/output" >&2; return 1; }; }
+
+single_external() {
+  local count="$1" expected="$2" rc=0
+  local -a child_env=(env
+    UU_LOCAL_FILES="$dir/local" LOCAL_FILES="$dir/local"
+    UU_STATUS_MODEL_FILE="$dir/local/status.json" STATUS_MODEL_FILE="$dir/local/status.json"
+    STATUS_MODEL_SCRIPT="$dir/local/status-model.sh"
+    STATUS_MODEL_RECORD_FILE="$dir/local/status.records"
+    STATUS_MODEL_GENERATION_FILE="$dir/local/status.generations"
+    TARGET_INVENTORY_SCRIPT="$dir/local/target-inventory.sh"
+    TARGET_INVENTORY_FILE="$dir/local/targets.conf" TARGET_RUNTIME_SCRIPT="$dir/local/fake-runtime.sh"
+    EXTERNAL_SAFETY_SCRIPT="$dir/local/external-backup-safety.sh"
+    UU_UPDATE_RUN_ID=ultimate-updater-update-single-fixture
+    UU_UPDATE_RUN_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    UU_TEST_COUNT_A="$count" UU_TEST_COUNT_B=0 UU_TEST_REMOTE_MODE=normal
+    UU_TEST_REMOTE_LOG="$dir/remote.log" UU_TEST_SAFETY_LOG="$dir/safety.log")
+  set +e
+  "${child_env[@]}" bash "$dir/local/external-apt.sh" ext-a >"$dir/single.out" 2>&1
+  rc=$?
+  set -e
+  [[ "$rc" -eq "$expected" ]] || { cat "$dir/single.out" >&2; return 1; }
+}
+
+# An unconfirmed remote SSH timeout must leave the exact mutation reservation
+# active after the real single-target External entry point returns.
+dir=$(new_case external-timeout-unverified)
+UU_TEST_COUNT_A=2 UU_TEST_COUNT_B=0 UU_TEST_TIMEOUT_BEFORE_COMPLETE=true \
+  single_external 2 124
+python3 - "$dir/local/status.json" <<'PY'
+import json, sys
+target=json.load(open(sys.argv[1], encoding="utf-8"))["targets"]
+target=next(item for item in target if item["id"] == "ext-a")
+assert target["last_update"]["status"] == "failed", target
+assert target["last_update"]["exit_code"] == 124, target
+assert target["package_mutation_in_progress"] is True, target
+assert target["package_data_invalidated"] is True, target
+PY
 
 # A. A successful Proxmox update remains successful with an External no-op.
 dir=$(new_case a)
@@ -296,31 +351,52 @@ assert_state "$dir" skipped
 # L. The production single-target External path keeps 10 for a fresh no-op
 # and 0 for an update; cached controller counts are not used as a baseline.
 dir=$(new_case l)
-single_external() {
-  local count="$1" expected="$2" rc=0
-  set +e
-  UU_LOCAL_FILES="$dir/local" LOCAL_FILES="$dir/local" \
-    UU_STATUS_MODEL_FILE="$dir/local/status.json" STATUS_MODEL_FILE="$dir/local/status.json" \
-    STATUS_MODEL_SCRIPT="$dir/local/status-model.sh" \
-    STATUS_MODEL_RECORD_FILE="$dir/local/status.records" \
-    STATUS_MODEL_GENERATION_FILE="$dir/local/status.generations" \
-    TARGET_INVENTORY_SCRIPT="$dir/local/target-inventory.sh" \
-    TARGET_INVENTORY_FILE="$dir/local/targets.conf" TARGET_RUNTIME_SCRIPT="$dir/local/fake-runtime.sh" \
-    EXTERNAL_SAFETY_SCRIPT="$dir/local/external-backup-safety.sh" \
-    UU_UPDATE_RUN_ID=ultimate-updater-update-single-fixture \
-    UU_UPDATE_RUN_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
-    UU_TEST_COUNT_A="$count" UU_TEST_COUNT_B=0 UU_TEST_REMOTE_MODE=normal \
-    UU_TEST_REMOTE_LOG="$dir/remote.log" UU_TEST_SAFETY_LOG="$dir/safety.log" \
-    bash "$dir/local/external-apt.sh" ext-a >"$dir/single.out" 2>&1
-  rc=$?
-  set -e
-  [[ "$rc" -eq "$expected" ]] || { cat "$dir/single.out" >&2; return 1; }
-}
 single_external 0 10
 grep -q '"code": "NO_UPDATES_AVAILABLE"' <<<"$(target_result "$dir" ext-a)"
 single_external 2 0
 grep -q '"status": "success"' <<<"$(target_result "$dir" ext-a)"
 grep -q '"pending_before": 2' <<<"$(target_result "$dir" ext-a)"
+
+# O. A remote package upgrade that succeeds before cleaning fails must still
+# refresh the remote package observation, retain the original failure, and
+# persist a failed result rather than letting the successful check mask it.
+for cleaning_phase in autoremove autoclean; do
+  dir=$(new_case "o-$cleaning_phase")
+  UU_TEST_COUNT_A=2 UU_TEST_COUNT_B=0 UU_TEST_CLEANING_FAIL_HOST=ext-a.example \
+    UU_TEST_CLEANING_FAIL_PHASE="$cleaning_phase" single_external 2 53
+  record=$(target_result "$dir" ext-a)
+  grep -q '"status": "failed"' <<<"$record"
+  grep -q '"exit_code": 53' <<<"$record"
+  grep -q '"pending_before": 2' <<<"$record"
+  ! grep -q '"result_code"' <<<"$record"
+  python3 - "$dir/local/status.json" <<'PY'
+import json, sys
+target=json.load(open(sys.argv[1], encoding="utf-8"))["targets"]
+target=next(item for item in target if item["id"] == "ext-a")
+assert target["package_mutation_in_progress"] is False, target
+assert target["package_data_invalidated"] is False, target
+assert target.get("package_checked_at"), target
+assert target["last_update"]["status"] == "failed", target
+PY
+  grep -Fxq 'update:ext-a.example' "$dir/remote.log"
+  grep -q "UU_APT_FAILURE phase=$cleaning_phase exit_code=53" "$dir/single.out"
+done
+
+# A local SSH timeout without the operation-scoped completion marker cannot
+# release the reservation. A remote command that itself exits 124 but returns
+# the marker is known to have ended and may be checked/reconciled normally.
+dir=$(new_case o-remote-exit-124)
+UU_TEST_COUNT_A=2 UU_TEST_COUNT_B=0 UU_TEST_REMOTE_EXIT=124 \
+  single_external 2 124
+python3 - "$dir/local/status.json" <<'PY'
+import json, sys
+target=json.load(open(sys.argv[1], encoding="utf-8"))["targets"]
+target=next(item for item in target if item["id"] == "ext-a")
+assert target["last_update"]["status"] == "failed", target
+assert target["last_update"]["exit_code"] == 124, target
+assert target["package_mutation_in_progress"] is False, target
+assert target["package_data_invalidated"] is False, target
+PY
 
 # M. Explicit filter and unsupported results are distinct from a fresh no-op.
 for remote_mode in filtered unsupported; do
@@ -351,4 +427,4 @@ UU_TEST_EXTERNAL_SCRIPT="$dir/local/warning-external.sh" run_global "$dir" noop 
 assert_state "$dir" completed_with_warnings
 grep -q '"status": "completed_with_warnings"' <<<"$(target_result "$dir" ext-a)"
 
-echo 'global External result semantics: PASS (A-N)'
+echo 'global External result semantics: PASS (A-O)'

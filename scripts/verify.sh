@@ -97,6 +97,9 @@ shell_tests=(
   tests/test-job-list-cache.sh
   tests/test-global-remote-vm-ssh-staging.sh
   tests/test-apt-check-refresh.sh
+  tests/test-apt-lock-timeouts.sh
+  tests/test-external-helper.sh
+  tests/test-external-apt-readonly.sh
   tests/test-output-ux.sh
   tests/test-node-identity-routing.sh
   tests/test-apt-count-structured.sh

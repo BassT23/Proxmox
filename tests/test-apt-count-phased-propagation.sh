@@ -9,7 +9,10 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 mkdir "$WORK_DIR/fake-bin"
 cat > "$WORK_DIR/fake-bin/apt-get" <<'SH'
 #!/usr/bin/env bash
-[[ "${1:-}" == update ]] || exit 64
+for argument in "$@"; do
+  [[ "$argument" == update ]] && exit 0
+done
+exit 64
 SH
 cat > "$WORK_DIR/fake-bin/id" <<'SH'
 #!/usr/bin/env bash

@@ -20,14 +20,20 @@ for function_name in \
   CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE \
   GUEST_UPDATE_PENDING_BASELINE_FAILURE \
   REQUIRE_EXISTING_GUEST_UPDATE_BASELINE \
+  VM_REFRESH_PENDING_BEFORE \
   CAPTURE_GUEST_UPDATE_BASELINE \
   REFRESH_GUEST_PACKAGE_BASELINE \
+  APT_FRONTEND_PREFIX \
+  APT_CLEANING_FAILED RUN_APT_CLEANING_STEP FINALIZE_GUEST_POST_UPDATE_STATUS \
+  RUN_APT_MUTATION GUEST_APT_MUTATION_COMPLETION_UNVERIFIED \
   QUEUE_GUEST_POST_UPDATE_CHECK \
   GUEST_LIFECYCLE_TARGET_OPERATION_ID \
   GUEST_LIFECYCLE_BEGIN GUEST_LIFECYCLE_ASSERT_OPERATIONAL \
   GUEST_LIFECYCLE_ABORT_UPDATE GUEST_LIFECYCLE_MUTATION_GUARD \
   GUEST_LIFECYCLE_MAY_RESTORE_STOPPED \
   CONTAINER_UPDATE_START \
+  RUN_QEMU_DURABLE \
+  VM_APT_UPGRADE_VERB \
   UPDATE_CONTAINER UPDATE_VM UPDATE_VM_QEMU; do
   extract_function "$function_name"
 done
@@ -76,7 +82,7 @@ source "$ROOT_DIR/status-model.sh"
 source "$FUNCTIONS"
 
 run_case() {
-  local kind=$1 transport=$2 manager=$3 target_node=$4 fresh_count=${5:-2} failure=${6:-none} stopped=${7:-false}
+  local kind=$1 transport=$2 manager=$3 target_node=$4 fresh_count=${5:-2} failure=${6:-none} stopped=${7:-false} exit_on_error=${8:-true}
   local case_name="${kind}-${transport}-${manager}-${target_node}-${fresh_count}-${failure}-${stopped}"
   local case_dir="$WORK_DIR/$case_name" expected_refresh='' baseline_line install_line refresh_line
   mkdir -p "$case_dir/local/VMs" "$case_dir/temp"
@@ -110,10 +116,16 @@ run_case() {
   SNAPSHOT=false BACKUP=false BACKUP_LXC_MP=false FREEBSD_UPDATES=true
   RUNNING_CONTAINER=true STOPPED_CONTAINER=true RUNNING_VM=true STOPPED_VM=true
   INCLUDE_PHASED_UPDATES=false DPKG_OPTIONS_STRING='' APT_FRONTEND_PREFIX=''
-  UPDATE_FAILURE=false UPDATE_WARNING=false UPDATE_RESULT_RECORDED=false
+  UPDATE_FAILURE=false UPDATE_WARNING=false UPDATE_RESULT_RECORDED=false UPDATE_WARNING_REAL=false
+  UPDATE_ABORT_AFTER_CURRENT_TARGET=false SAFETY_FAILURE=false EXIT_ON_ERROR="$exit_on_error"
   UPDATE_RESULT_TARGET='' UPDATE_POST_CHECK_PENDING_TARGET='' ERROR_CODE='' ERROR_MSG='' RESULT_MESSAGE=''
   SAFETY_FAILURE=false WILL_STOP=false START_WAITING=false START_WAITING=false
   UPDATE_STEP_OUTPUT='' QEMU_EXEC_OUTPUT='' CHECK_URL_EXE=ping CHECK_URL=example.invalid
+  POST_UPDATE_STATUS_CAPTURE_RC=0 UU_POST_UPDATE_STATUS_CAPTURE=true
+  UPDATE_ACTIVE_APT_MUTATION_KEY=""
+  declare -gA UPDATE_TARGET_APT_CLEANING_FAILURE_STEP=() UPDATE_TARGET_APT_CLEANING_FAILURE_RC=()
+  declare -gA UPDATE_TARGET_APT_CLEANING_FAILURE_MESSAGE=() UPDATE_TARGET_APT_MUTATION_UNVERIFIED=()
+  APT_DPKG_LOCK_TIMEOUT=60 APT_INDEX_REFRESH_TIMEOUT=120
   PACMAN_ENVIRONMENT='' UPDATE_USER='' SSH_CONNECTION=''
   WELCOME_SCREEN=true
   SINGLE_UPDATE=true ONLY=1200 EXCLUDED='' SINGLE_TARGET_EXECUTED=false
@@ -136,8 +148,10 @@ run_case() {
   }
   WAIT_FOR_BOOTUP_LXC() { return 0; }
   RESTORE_STOPPED_LXC() { LXC_STATE='status: stopped'; return 0; }
-  FINALIZE_GUEST_POST_UPDATE_STATUS() {
-    [[ "$3" == true && "$1" == 1200 && "$2" == ccontainer ]]
+  CAPTURE_POST_UPDATE_STATUS() {
+    printf 'post-check %s %s\n' "$1" "$2" >> "$EVENTS"
+    POST_UPDATE_STATUS_CAPTURE_RC="${POST_CHECK_RC:-0}"
+    return 0
   }
   UPDATE_GUEST_INTERNET_RETRY() { return 0; }
   GUEST_LIFECYCLE_PROBE() { printf 'UU_GUEST_READY|linux-non-systemd|fixture-boot\n'; }
@@ -148,7 +162,7 @@ run_case() {
   RUN_GUEST_EXTRA_UPDATES() { EXTRAS; }
   TRIM_FILESYSTEM() { return 0; }
   AUTO_REBOOT_GUEST() { return 0; }
-  RECORD_UPDATE_RESULT() { RESULT_STATUS=$2; RESULT_RC=${3:-0}; return 0; }
+  RECORD_UPDATE_RESULT() { RESULT_STATUS=$2; RESULT_RC=${3:-0}; RESULT_CODE=${4:-}; RESULT_TARGET=$1; return 0; }
   ERROR() { UPDATE_FAILURE=true; RESULT_STATUS=failed; RESULT_RC="${ERROR_CODE:-1}"; RESULT_MESSAGE="$ERROR_MSG"; return 0; }
   RUN_SSH_COMMAND() { return 0; }
   INTERNAL_SSH_TARGET_STATE() { [[ "$transport" == ssh ]]; }
@@ -169,9 +183,29 @@ run_case() {
       UPDATE_STEP_OUTPUT='mock index refresh failure'
       return 41
     fi
-    if [[ "$FAIL_MODE" == install && "$command" =~ (apk[[:space:]]upgrade|dnf[[:space:]].*upgrade|yum[[:space:]].*update|pacman[[:space:]]-Su|pkg[[:space:]]upgrade) ]]; then
+    if [[ "$FAIL_MODE" == autoremove || "$FAIL_MODE" == autoremove-check ]] && [[ "$command" == *autoremove* ]]; then
+      UPDATE_STEP_OUTPUT='mock autoremove failed after the package upgrade'
+      return 53
+    fi
+    if [[ "$FAIL_MODE" == autoclean || "$FAIL_MODE" == autoclean-check ]] && [[ "$command" == *autoclean* ]]; then
+      UPDATE_STEP_OUTPUT='mock autoclean failed after the package upgrade'
+      return 54
+    fi
+    if [[ "$FAIL_MODE" == install && "$command" =~ (apt-get.*[[:space:]]upgrade|apk[[:space:]]upgrade|dnf[[:space:]].*upgrade|yum[[:space:]].*update|pacman[[:space:]]-Su|pkg[[:space:]]upgrade) ]]; then
       UPDATE_STEP_OUTPUT='mock package installation failure'
       return 42
+    fi
+    if [[ "$FAIL_MODE" == mutation-timeout && "$command" =~ apt-get.*upgrade ]]; then
+      UPDATE_STEP_OUTPUT='mock APT command timed out while completion remained unknown'
+      return 124
+    fi
+    if [[ "$FAIL_MODE" == mutation-ssh-loss && "$command" =~ apt-get.*upgrade ]]; then
+      UPDATE_STEP_OUTPUT='mock SSH transport was lost during APT mutation'
+      return 255
+    fi
+    if [[ "$FAIL_MODE" == mutation-interrupted && "$command" =~ apt-get.*upgrade ]]; then
+      UPDATE_STEP_OUTPUT='mock APT mutation was interrupted before completion was confirmed'
+      return 143
     fi
     return 0
   }
@@ -183,10 +217,45 @@ run_case() {
       QEMU_EXEC_OUTPUT='mock index refresh failure'
       return 41
     fi
-    if [[ "$FAIL_MODE" == install && "$command" =~ (apk[[:space:]]upgrade|dnf[[:space:]].*upgrade|yum[[:space:]].*update|pacman[[:space:]]-Su|pkg[[:space:]]upgrade) ]]; then
+    if [[ "$FAIL_MODE" == autoremove || "$FAIL_MODE" == autoremove-check ]] && [[ "$command" == *autoremove* ]]; then
+      QEMU_EXEC_OUTPUT='mock autoremove failed after the package upgrade'
+      return 53
+    fi
+    if [[ "$FAIL_MODE" == autoclean || "$FAIL_MODE" == autoclean-check ]] && [[ "$command" == *autoclean* ]]; then
+      QEMU_EXEC_OUTPUT='mock autoclean failed after the package upgrade'
+      return 54
+    fi
+    if [[ "$FAIL_MODE" == install && "$command" =~ (apt-get.*[[:space:]]upgrade|apk[[:space:]]upgrade|dnf[[:space:]].*upgrade|yum[[:space:]].*update|pacman[[:space:]]-Su|pkg[[:space:]]upgrade) ]]; then
       QEMU_EXEC_OUTPUT='mock package installation failure'
       return 42
     fi
+    if [[ "$FAIL_MODE" == mutation-timeout && "$command" =~ apt-get.*upgrade ]]; then
+      QEMU_EXEC_OUTPUT='mock QGA APT command timed out while completion remained unknown'
+      return 124
+    fi
+    if [[ "$FAIL_MODE" == mutation-interrupted && "$command" =~ apt-get.*upgrade ]]; then
+      QEMU_EXEC_OUTPUT='mock QGA APT mutation was interrupted before completion was confirmed'
+      return 143
+    fi
+    return 0
+  }
+  QEMU_GUEST_EXEC_DURABLE() {
+    local command="$*" guest_rc=0
+    QEMU_EXEC_STDOUT=''
+    QEMU_EXEC_STDERR=''
+    QEMU_EXEC_OUTPUT=''
+    QEMU_EXEC_EXITCODE=0
+    QEMU_EXEC_TRANSPORT_RC=0
+    QEMU_EXEC_ERROR_CLASS=''
+    if [[ "$FAIL_MODE" == mutation-qga-timeout && "$command" =~ apt-get.*upgrade ]]; then
+      QEMU_EXEC_TRANSPORT_RC=1
+      QEMU_EXEC_ERROR_CLASS=QGA_TIMEOUT
+      QEMU_EXEC_OUTPUT='mock QGA timeout while guest APT command state remained unknown'
+      return 0
+    fi
+    RUN_QEMU_COMMAND "$@" || guest_rc=$?
+    QEMU_EXEC_OUTPUT="${QEMU_EXEC_OUTPUT:-}"
+    QEMU_EXEC_EXITCODE="$guest_rc"
     return 0
   }
   pct() {
@@ -226,6 +295,7 @@ run_case() {
   : > "$CHECK_LOG"
   printf '{"schema_version":1,"targets":[]}\n' > "$STATUS_MODEL_FILE"
   case "$manager" in
+    apt) GUEST_OS='Debian GNU/Linux'; expected_refresh='apt-get -o DPkg::Lock::Timeout=60 update' ;;
     apk) GUEST_OS=Alpine; expected_refresh='apk update' ;;
     dnf) GUEST_OS=Fedora; expected_refresh='makecache --refresh' ;;
     yum) GUEST_OS=CentOS; expected_refresh='makecache' ;;
@@ -287,7 +357,7 @@ run_case() {
     if [[ "$failure" == refresh && "${RESULT_RC:-0}" -ne 41 ]]; then
       echo "$case_name: package-index refresh exit code was not preserved" >&2; return 1;
     fi
-    if grep -Eq 'apk upgrade|dnf -y upgrade|yum -y update|pacman -Su|pkg upgrade' "$EVENTS"; then
+    if grep -Eq 'apt-get.*(dist-upgrade|upgrade)|apk upgrade|dnf -y upgrade|yum -y update|pacman -Su|pkg upgrade' "$EVENTS"; then
       echo "$case_name: package mutation ran without a validated baseline" >&2; return 1
     fi
     if [[ "$failure" == baseline ]]; then
@@ -315,6 +385,71 @@ run_case() {
     return 0
   fi
 
+  if [[ "$failure" == mutation-timeout || "$failure" == mutation-ssh-loss ||
+    "$failure" == mutation-interrupted || "$failure" == mutation-qga-timeout ]]; then
+    local mutation_key="$kind:1200"
+    [[ -n "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$mutation_key]-}" ]] || {
+      echo "$case_name: timed-out package mutation was not marked unresolved" >&2; return 1;
+    }
+    if [[ "$kind" == lxc ]]; then
+      FINALIZE_GUEST_POST_UPDATE_STATUS 1200 ccontainer true 2>"$case_dir/finalizer.err" && {
+        echo "$case_name: finalizer accepted an unverified mutation" >&2; return 1;
+      }
+    else
+      FINALIZE_GUEST_POST_UPDATE_STATUS 1200 cvm true 2>"$case_dir/finalizer.err" && {
+        echo "$case_name: finalizer accepted an unverified mutation" >&2; return 1;
+      }
+    fi
+    ! grep -Fq 'post-check 1200' "$EVENTS" || {
+      echo "$case_name: post-check ran while package mutation completion was unknown" >&2; return 1;
+    }
+    grep -Fq 'PACKAGE_MUTATION_COMPLETION_UNVERIFIED' "$case_dir/finalizer.err"
+    case "$failure" in
+      mutation-timeout) [[ "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$mutation_key]}" == *timeout:124 ]] ;;
+      mutation-ssh-loss) [[ "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$mutation_key]}" == ssh-transport-lost:255 ]] ;;
+      mutation-interrupted) [[ "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$mutation_key]}" == apt-command-interrupted:143 ]] ;;
+      mutation-qga-timeout) [[ "${UPDATE_TARGET_APT_MUTATION_UNVERIFIED[$mutation_key]}" == qga-command-state-unknown:* ]] ;;
+    esac
+    return 0
+  fi
+
+  if [[ "$failure" == autoremove || "$failure" == autoclean ||
+    "$failure" == autoremove-check || "$failure" == autoclean-check ]]; then
+    local expected_rc=53 expected_step=autoremove
+    [[ "$failure" == *autoclean* ]] && expected_rc=54 expected_step=autoclean
+    [[ "$failure" != *-check ]] || POST_CHECK_RC=37
+    if [[ "$kind" == lxc ]]; then
+      FINALIZE_GUEST_POST_UPDATE_STATUS 1200 ccontainer true 2>"$case_dir/finalizer.err" || return 1
+    else
+      FINALIZE_GUEST_POST_UPDATE_STATUS 1200 cvm true 2>"$case_dir/finalizer.err" || return 1
+    fi
+    [[ "$UPDATE_FAILURE" == true && "${RESULT_STATUS:-}" == failed &&
+      "${RESULT_RC:-0}" -eq "$expected_rc" && -z "$RESULT_CODE" ]] || {
+      echo "$case_name: cleaning error was not retained as a failed update result" >&2; return 1;
+    }
+    grep -Fq 'post-check 1200' "$EVENTS" || {
+      echo "$case_name: fresh post-update status check did not run after cleaning failure" >&2; return 1;
+    }
+    if [[ "$exit_on_error" == true ]]; then
+      [[ "$UPDATE_ABORT_AFTER_CURRENT_TARGET" == true ]] || return 1
+    else
+      [[ "$UPDATE_ABORT_AFTER_CURRENT_TARGET" == false ]] || return 1
+    fi
+    grep -Eq 'apt-get.*(dist-upgrade|upgrade)' "$EVENTS" || {
+      echo "$case_name: expected package upgrade did not precede cleaning failure" >&2; return 1;
+    }
+    if [[ "$expected_step" == autoremove ]]; then
+      ! grep -Fq 'apt-get -o DPkg::Lock::Timeout=60 autoclean' "$EVENTS" || {
+        echo "$case_name: autoclean ran after autoremove failed" >&2; return 1;
+      }
+    fi
+    if [[ "$failure" == *-check ]]; then
+      [[ "${RESULT_STATUS:-}" == failed && "${RESULT_RC:-0}" -eq "$expected_rc" ]] || return 1
+      grep -Fq 'POST_UPDATE_STATUS_REFRESH_FAILED' "$case_dir/finalizer.err"
+    fi
+    return 0
+  fi
+
   [[ "${UPDATE_PENDING_BEFORE[1200]-}" == "$fresh_count" ]] || {
     echo "$case_name: pending_before does not use the fresh count" >&2; return 1;
   }
@@ -325,7 +460,7 @@ run_case() {
     echo "$case_name: successful update did not queue its post-update check" >&2; return 1;
   }
   baseline_line=$(grep -n '^baseline ' "$EVENTS" | tail -n1 | cut -d: -f1)
-  install_line=$(grep -nE 'apk upgrade|dnf -y upgrade|yum -y update|pacman -Su|pkg upgrade' "$EVENTS" | head -n1 | cut -d: -f1)
+  install_line=$(grep -nE 'apt-get.*(dist-upgrade|upgrade)|apk upgrade|dnf -y upgrade|yum -y update|pacman -Su|pkg upgrade' "$EVENTS" | head -n1 | cut -d: -f1)
   [[ -n "$baseline_line" && -n "$install_line" && "$baseline_line" -lt "$install_line" ]] || {
     echo "$case_name: baseline was not observed before installation" >&2; return 1;
   }
@@ -394,7 +529,25 @@ run_case lxc pct apk node1 2 refresh
 run_case lxc pct dnf node1 2 refresh
 run_case vm ssh yum node2 2 refresh
 run_case vm qga pkg node3 2 refresh
+run_case lxc pct apt node1 3 none
+run_case vm ssh apt node2 3 install
+for transport in pct ssh qga; do
+  case "$transport" in
+    pct)
+      run_case lxc pct apt node2 3 autoremove false false
+      run_case lxc pct apt node3 3 autoclean false true ;;
+    ssh)
+      run_case vm ssh apt node3 3 autoclean false true
+      run_case vm ssh apt node2 3 autoremove false false ;;
+    qga)
+      run_case vm qga apt node2 3 autoremove-check false false
+      run_case vm qga apt node3 3 autoclean false true ;;
+  esac
+done
+run_case lxc pct apt node2 3 mutation-timeout
+run_case vm ssh apt node2 3 mutation-ssh-loss
+run_case vm qga apt node3 3 mutation-qga-timeout
 run_case vm ssh apk node2 2 baseline
 run_case vm qga apk node3 2 install
 
-echo 'package-manager update baseline lifecycle: PASS (22 production-path fixtures)'
+echo 'package-manager update baseline lifecycle: PASS (33 production-path fixtures)'

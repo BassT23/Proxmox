@@ -355,8 +355,8 @@ check_target() {
 }
 
 remote_update() {
-  local remote_script api_action='none' api_reboot_allowed='true'
-  local helper_path_q helper_version_q target_name_q headless_q api_action_q api_reboot_allowed_q
+  local remote_script api_action='none' api_reboot_allowed='true' completion_marker="UU_EXTERNAL_UPDATE_DONE_${1:-}"
+  local helper_path_q helper_version_q target_name_q headless_q api_action_q api_reboot_allowed_q completion_marker_q
   if [[ "${UU_API_ACTION:-}" == update ]]; then
     api_action=update
     api_reboot_allowed=false
@@ -369,6 +369,7 @@ target_name=__EXTERNAL_TARGET_NAME__
 effective_headless=__UU_EFFECTIVE_HEADLESS__
 api_action=__UU_API_ACTION__
 api_reboot_allowed=__UU_API_REBOOT_ALLOWED__
+completion_marker=__UU_EXTERNAL_COMPLETION_MARKER__
 config=/etc/ultimate-updater/external.conf
 if [ ! -r "$config" ] || ! awk -F= '
   /^[[:space:]]*($|#)/ { next }
@@ -415,13 +416,26 @@ version=$($helper version 2>/dev/null) || { printf 'EXTERNAL_HELPER_UNAVAILABLE\
   exit 33
 }
 if [ "$(id -u)" -eq 0 ]; then
-  UU_EFFECTIVE_HEADLESS="$effective_headless" UU_API_ACTION="$api_action" \
-    UU_API_REBOOT_ALLOWED="$api_reboot_allowed" "$helper" update
+  if UU_EFFECTIVE_HEADLESS="$effective_headless" UU_API_ACTION="$api_action" \
+    UU_API_REBOOT_ALLOWED="$api_reboot_allowed" "$helper" update; then
+    update_rc=0
+  else
+    update_rc=$?
+  fi
 else
-  command -v sudo >/dev/null 2>&1 || { printf 'EXTERNAL_SUDO_UNAVAILABLE\n' >&2; exit 23; }
-  sudo -n env UU_EFFECTIVE_HEADLESS="$effective_headless" \
-    UU_API_ACTION="$api_action" UU_API_REBOOT_ALLOWED="$api_reboot_allowed" "$helper" update
+  if ! command -v sudo >/dev/null 2>&1; then
+    printf 'EXTERNAL_SUDO_UNAVAILABLE\n' >&2
+    exit 23
+  fi
+  if sudo -n env UU_EFFECTIVE_HEADLESS="$effective_headless" \
+    UU_API_ACTION="$api_action" UU_API_REBOOT_ALLOWED="$api_reboot_allowed" "$helper" update; then
+    update_rc=0
+  else
+    update_rc=$?
+  fi
 fi
+printf '%s|%s\n' "$completion_marker" "$update_rc"
+exit "$update_rc"
 REMOTE_UPDATE
   )
   printf -v helper_path_q '%q' "$EXTERNAL_HELPER_PATH"
@@ -430,17 +444,22 @@ REMOTE_UPDATE
   printf -v headless_q '%q' "$UU_EFFECTIVE_HEADLESS"
   printf -v api_action_q '%q' "$api_action"
   printf -v api_reboot_allowed_q '%q' "$api_reboot_allowed"
+  printf -v completion_marker_q '%q' "$completion_marker"
   remote_script=${remote_script//__EXTERNAL_HELPER_PATH__/$helper_path_q}
   remote_script=${remote_script//__EXTERNAL_HELPER_VERSION__/$helper_version_q}
   remote_script=${remote_script//__EXTERNAL_TARGET_NAME__/$target_name_q}
   remote_script=${remote_script//__UU_EFFECTIVE_HEADLESS__/$headless_q}
   remote_script=${remote_script//__UU_API_ACTION__/$api_action_q}
   remote_script=${remote_script//__UU_API_REBOOT_ALLOWED__/$api_reboot_allowed_q}
-  RUN_SSH_IDENTITY_FILE="$EXTERNAL_IDENTITY_FILE" RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" 'bash -s' <<< "$remote_script"
+  remote_script=${remote_script//__UU_EXTERNAL_COMPLETION_MARKER__/$completion_marker_q}
+  UU_EXTERNAL_UPDATE_COMPLETION_MARKER="$completion_marker" \
+    RUN_SSH_IDENTITY_FILE="$EXTERNAL_IDENTITY_FILE" \
+    RUN_SSH_COMMAND "$EXTERNAL_HOST" "$EXTERNAL_PORT" "$EXTERNAL_USER" 'bash -s' <<< "$remote_script"
 }
 
 update_target() {
   local output rc code operation_id="${UU_PACKAGE_MUTATION_OPERATION_ID:-}" pending_before="" check_rc=0
+  local post_check_rc=0 warning_rc="${UU_UPDATE_WARNING_RC:-10}" completion_marker="" remote_rc=""
   local invalidation_output="" invalidation_rc=0
   local -a safety_args=("$EXTERNAL_SAFETY_SCRIPT" check "$EXTERNAL_TARGET")
   if [[ "${UU_EXTERNAL_BACKUP_OVERRIDE:-false}" == true ]]; then
@@ -529,10 +548,50 @@ update_target() {
     printf 'External update blocked: package freshness invalidation is unavailable.\n' >&2
     return 43
   fi
-  output=$(remote_update 2>&1)
+  completion_marker="UU_EXTERNAL_UPDATE_DONE_${operation_id}"
+  output=$(remote_update "$operation_id" 2>&1)
   rc=$?
+  remote_rc=$(printf '%s\n' "$output" | awk -F'|' -v marker="$completion_marker" \
+    '$1 == marker && $2 ~ /^[0-9]+$/ { value=$2; count++ } END { if (count == 1) print value; else exit 1 }') || remote_rc=""
+  if [[ -n "$remote_rc" ]]; then
+    # The operation-scoped completion record distinguishes a remote helper
+    # that returned 124 from a local SSH timeout with the same status code.
+    # Trust the remote exit only when the exact marker is present once.
+    rc="$remote_rc"
+  elif [[ "$rc" -eq 255 || "$rc" -eq 124 ]]; then
+    # SSH transport loss or the local bounded SSH timeout leaves the remote
+    # package process state unknown. Retain the reservation and do not probe.
+    STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" failed "$rc" "" \
+      "" "" "$pending_before" || return 43
+    if declare -f STATUS_MODEL_RETAIN_UNRESOLVED_PACKAGE_MUTATION >/dev/null 2>&1; then
+      if ! STATUS_MODEL_RETAIN_UNRESOLVED_PACKAGE_MUTATION \
+        "$EXTERNAL_TARGET" external "" "$operation_id"; then
+        printf 'External mutation reservation could not be revalidated after transport loss; operation=%s.\n' \
+          "$operation_id" >&2
+        return 43
+      fi
+    else
+      printf 'External mutation reservation could not be revalidated after transport loss; status-model helper is unavailable.\n' >&2
+      return 43
+    fi
+    printf 'external-linux: %s: remote update completion is unverified (SSH/timeout exit code %s); mutation reservation retained. %s\n' \
+      "$EXTERNAL_TARGET" "$rc" "$output" >&2
+    STATUS_MODEL_TRACE_EVENT external_returned "$EXTERNAL_TARGET" "$rc" || true
+    return "$rc"
+  fi
   if declare -f STATUS_MODEL_COMPLETE_PACKAGE_MUTATION >/dev/null 2>&1; then
     STATUS_MODEL_COMPLETE_PACKAGE_MUTATION "$EXTERNAL_TARGET" external "" "$operation_id" || return 43
+  fi
+  # A non-255 SSH result proves the remote helper returned. Refresh the
+  # target after that process boundary even on failure: autoremove may have
+  # completed partially before returning an error. The original update result
+  # is written after this observation so a successful check cannot mask it.
+  if STATUS_MODEL_CAPTURE_TARGET_GENERATION "$EXTERNAL_TARGET"; then
+    check_target update || post_check_rc=$?
+  else
+    post_check_rc=43
+    printf 'External post-update check could not capture the completed mutation generation for %s; package freshness remains invalidated.\n' \
+      "$EXTERNAL_TARGET" >&2
   fi
   if [[ $rc -eq 0 ]]; then
     if [[ "$output" == *EXTERNAL_FILTERED* ]]; then
@@ -558,6 +617,16 @@ update_target() {
       STATUS_MODEL_TRACE_EVENT external_returned "$EXTERNAL_TARGET" "${UU_UPDATE_WARNING_RC:-10}" || true
       return "${UU_UPDATE_WARNING_RC:-10}"
     fi
+    if [[ "$post_check_rc" -ne 0 ]]; then
+      printf 'External package update completed, but its post-update status refresh failed (exit code %s).\n' \
+        "$post_check_rc" >&2
+      STATUS_MODEL_TRACE_EVENT external_before_result_write "$EXTERNAL_TARGET" "" || true
+      STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" completed_with_warnings 0 \
+        "" "" "" "$pending_before" || return 43
+      STATUS_MODEL_TRACE_EVENT external_after_result_write "$EXTERNAL_TARGET" "" || true
+      STATUS_MODEL_TRACE_EVENT external_returned "$EXTERNAL_TARGET" "$warning_rc" || true
+      return "$warning_rc"
+    fi
     STATUS_MODEL_TRACE_EVENT external_before_result_write "$EXTERNAL_TARGET" "" || true
     STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" success 0 "" "" "" "$pending_before"
     local result_rc=$?
@@ -574,7 +643,8 @@ update_target() {
   fi
   code=$(CLASSIFY_SSH_EXIT "$rc")
   STATUS_MODEL_TRACE_EVENT external_before_result_write "$EXTERNAL_TARGET" "" || true
-  STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" failed "$rc"
+  STATUS_MODEL_UPDATE_RESULT "$EXTERNAL_TARGET" failed "$rc" "" \
+    "" "" "$pending_before"
   local result_rc=$?
   STATUS_MODEL_TRACE_EVENT external_result_write_rc "$EXTERNAL_TARGET" "$result_rc" || true
   STATUS_MODEL_TRACE_EVENT external_after_result_write "$EXTERNAL_TARGET" "" || true

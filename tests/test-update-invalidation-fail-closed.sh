@@ -6,6 +6,12 @@ set -euo pipefail
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
+mkdir -p "$WORK_DIR/bin"
+cat > "$WORK_DIR/bin/pveupdate" <<'PVEUPDATE'
+#!/usr/bin/env bash
+exit 0
+PVEUPDATE
+chmod 755 "$WORK_DIR/bin/pveupdate"
 
 # Execute the production gate with the invalidation helper deliberately
 # absent.  The mocked mutators must remain untouched.
@@ -38,6 +44,9 @@ awk '/^UPDATE_HOST_ITSELF \(\) \{/{capture=1} capture{print} capture && /^}/ {ex
 source "$WORK_DIR/host-update.sh"
 UPDATE_FAILURE=false
 MUTATION_CALLS=0
+declare -A UPDATE_TARGET_OPTIONAL_WARNINGS=()
+APT_DPKG_LOCK_TIMEOUT=60 APT_INDEX_REFRESH_TIMEOUT=120
+PATH="$WORK_DIR/bin:$PATH"
 declare -A UPDATE_PENDING_BEFORE=()
 HOST_UPDATE_BASELINE_PREFLIGHT() {
   local target
@@ -74,7 +83,7 @@ assert_gate_precedes_mutation() {
   (( gate_line < mutation_line ))
 }
 
-assert_gate_precedes_mutation UPDATE_HOST_ITSELF 'pveupdate|RUN_UPDATE_COMMAND'
+assert_gate_precedes_mutation UPDATE_HOST_ITSELF 'RUN_APT_MUTATION|DPKG_REPAIR_PREPARE'
 assert_gate_precedes_mutation CONTAINER_UPDATE_START 'RUN_PROXMOX_COMMAND pct start'
 assert_gate_precedes_mutation UPDATE_CONTAINER 'UPDATE_GUEST_INTERNET_RETRY|RUN_UPDATE_COMMAND'
 assert_gate_precedes_mutation VM_UPDATE_START 'RUN_PROXMOX_COMMAND qm start'

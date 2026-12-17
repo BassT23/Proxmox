@@ -2913,6 +2913,72 @@ PY
   return "$result"
 }
 
+# Keep an operation's reservation active when its worker loses the transport
+# before proving that the package process ended. This never creates a new
+# reservation: the exact identity, operation, generation, and invalidation
+# already persisted by STATUS_MODEL_INVALIDATE_PACKAGE_DATA must still match.
+STATUS_MODEL_RETAIN_UNRESOLVED_PACKAGE_MUTATION() {
+  local target_id="$1" target_type="$2" target_node="${3:-}" operation_id="$4"
+  local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"
+  local status_lock_file="${status_file}.lock" status_lock_fd
+  [[ -n "$target_id" && -n "$target_type" && -n "$operation_id" ]] || return 2
+  exec {status_lock_fd}>"$status_lock_file" || return 1
+  if ! flock -x "$status_lock_fd"; then
+    exec {status_lock_fd}>&-
+    return 1
+  fi
+  python3 - "$status_file" "$target_id" "$target_type" "$target_node" "$operation_id" <<'PY'
+import json
+import os
+import re
+import sys
+import tempfile
+
+status_file, target_id, target_type, target_node, operation_id = sys.argv[1:]
+if not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation_id):
+    raise SystemExit(46)
+try:
+    with open(status_file, encoding="utf-8") as source:
+        payload = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list):
+    raise SystemExit(1)
+matches = [item for item in targets if isinstance(item, dict) and
+           item.get("id") == target_id and item.get("type") == target_type and
+           item.get("node") == (target_node or None)]
+if len(matches) != 1:
+    raise SystemExit(46)
+record = matches[0]
+generation = record.get("package_mutation_generation")
+if (type(generation) is not int or generation < 1 or
+        record.get("package_mutation_operation_id") != operation_id or
+        record.get("package_data_invalidated") is not True):
+    raise SystemExit(46)
+record["package_mutation_in_progress"] = True
+directory = os.path.dirname(os.path.abspath(status_file)) or "."
+fd, temporary = tempfile.mkstemp(prefix=".status.", dir=directory, text=True)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(payload, output, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, status_file)
+except Exception:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+PY
+  local result=$?
+  exec {status_lock_fd}>&-
+  return "$result"
+}
+
 STATUS_MODEL_VALIDATE_PACKAGE_MUTATION_RESERVATION() {
   local target_id="$1" target_type="$2" target_node="${3:-}" operation_id="$4"
   local status_file="${STATUS_MODEL_FILE:-$LOCAL_FILES/status.json}"

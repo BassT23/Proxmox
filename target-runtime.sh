@@ -1470,14 +1470,14 @@ PROXMOX_GUEST_WAIT_READY() {
 REFRESH_APT_PACKAGE_LISTS() {
   local refresh_output refresh_rc
   refresh_output=$(RUN_LOCAL_COMMAND timeout "${UU_CHECK_APT_UPDATE_TIMEOUT:-120}" \
-    env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1)
+    env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y 2>&1)
   refresh_rc=$?
   if [[ "$refresh_rc" -ne 0 ]]; then
     SECURITY_APT_UPDATES=null
     NORMAL_APT_UPDATES=null
     APT_COUNTS_TOTAL=null
-    [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
-      printf '%s\n' "$refresh_output"
+    printf 'UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh exit_code=%s\n' "$refresh_rc" >&2
+    [[ -z "$refresh_output" ]] || printf '%s\n' "$refresh_output" >&2
     return "$refresh_rc"
   fi
   [[ "${DEBUG:-false}" == true && -n "$refresh_output" ]] &&
@@ -1613,7 +1613,7 @@ APT_COUNT_REMOTE_COMMAND() {
     # non-root SSH users fail-closed unless their existing non-interactive
     # sudo policy explicitly permits apt-get update.
     # shellcheck disable=SC2016  # intentionally defer expansion to the remote shell
-    refresh_command='if [ "$(id -u)" -eq 0 ]; then if refresh_output=$(DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; elif command -v sudo >/dev/null 2>&1; then if refresh_output=$(sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; else refresh_rc=126; refresh_output="non-root check requires non-interactive sudo for apt-get update"; fi; if [ "$refresh_rc" -ne 0 ]; then printf "UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh rc=%s\\n%s\\n" "$refresh_rc" "$refresh_output" >&2; exit "$refresh_rc"; fi'
+    refresh_command='if [ "$(id -u)" -eq 0 ]; then if refresh_output=$(timeout 120 env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; elif command -v sudo >/dev/null 2>&1; then if refresh_output=$(timeout 120 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y 2>&1); then refresh_rc=0; else refresh_rc=$?; fi; else refresh_rc=126; refresh_output="non-root check requires non-interactive sudo for apt-get update"; fi; if [ "$refresh_rc" -ne 0 ]; then printf "UU_PACKAGE_CHECK_FAILURE phase=apt-index-refresh rc=%s\\n%s\\n" "$refresh_rc" "$refresh_output" >&2; exit "$refresh_rc"; fi'
   fi
   if [[ ! -f "$shell_script" ]]; then
     python_encoded=$(base64 -w0 "$python_script") || return 1
