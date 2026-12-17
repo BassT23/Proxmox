@@ -2,9 +2,8 @@
 
 # Ultimate Updater 5.2
 
-Status: Beta 5 remains the latest published 5.2 pre-release. Beta 6 is being
-prepared on `develop` and has not been published. The 5.2 line is not a stable
-release.
+Status: Beta 6 is the current 5.2 release candidate for validation. The 5.2
+line is not a stable release.
 
 <img src="https://github.com/user-attachments/assets/df181f9c-683b-4e9b-9234-80c158c7da98"
        style="max-width: 100%; height: auto; display: block; margin: 0 auto;" />
@@ -50,12 +49,13 @@ existing 5.1 Web UI generation.
 
 ### 5.2
 
-5.2 Beta 5 is published for validation. Beta 6 preparation is in progress on
-`develop`; its [draft release notes](RELEASE_NOTES_5.2-beta.6.md) are not a
-published release or a stable-release recommendation. The 5.2 line extends
-the 5.1 stability work with broader system support, safer remote execution,
-and continued Web UI evolution. Beta 5's known installed-cluster acceptance
-limits remain documented in the [Beta 5 release notes](RELEASE_NOTES_5.2.md).
+The [5.2 Beta 6 release candidate](RELEASE_NOTES_5.2-beta.6.md) is prepared for
+validation and promotion. It is a pre-release, not a stable-release
+recommendation. The 5.2 line extends the 5.1 stability work with broader
+system support, safer remote execution, and continued Web UI evolution. Known
+installed-cluster acceptance limits are listed in the Beta 6 release notes;
+the published [Beta 5 release notes](RELEASE_NOTES_5.2.md) remain available as
+historical release documentation.
 
 - Optional Web UI service management, Modern and Classic themes, scoped target
   selection, and a permissioned integration API.
@@ -174,7 +174,7 @@ and limitations in [Supported systems](docs/supported-systems.md) and
 - [Advanced operation](docs/advanced.md)
 - [Acknowledgments](docs/acknowledgments.md)
 
-Additional project documents: [Testing](TESTING.md), [5.2 Beta 6 draft release notes](RELEASE_NOTES_5.2-beta.6.md), [published 5.2 Beta 5 release notes](RELEASE_NOTES_5.2.md), [5.2 upgrade notes](UPGRADE_NOTES_5.2.md), [5.1 release notes](RELEASE_NOTES_5.1.md), [5.1 upgrade notes](UPGRADE_NOTES_5.1.md), [security policy](SECURITY.md), and [code of conduct](CODE_OF_CONDUCT.md).
+Additional project documents: [Testing](TESTING.md), [5.2 Beta 6 release notes](RELEASE_NOTES_5.2-beta.6.md), [published 5.2 Beta 5 release notes](RELEASE_NOTES_5.2.md), [5.2 upgrade notes](UPGRADE_NOTES_5.2.md), [5.1 release notes](RELEASE_NOTES_5.1.md), [5.1 upgrade notes](UPGRADE_NOTES_5.1.md), [security policy](SECURITY.md), and [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Q&A
 

@@ -1,7 +1,7 @@
 Changelog:
 ==========
 
-**Unreleased**
+**v5.2-beta.6** (17.12.2026)
 
 Changed:
 - Docker Compose cleanup is independently configurable with `DOCKER_CLEANUP`
@@ -104,9 +104,8 @@ Fixed:
   current backend status without releasing unresolved reservations.
 
 Documentation:
-- Updated the README to distinguish the published Beta 5 from the unpublished
-  Beta 6 preparation. Added separate Beta 6 draft release notes while
-  preserving the published Beta 5 notes and release history.
+- Finalized the Beta 6 release notes and updated current-version guidance
+  while preserving the published Beta 5 notes and release history.
 - Clarified Docker cleanup defaults and migration, APT lock/cleaning outcomes,
   connectivity diagnostics, remote-reference recovery, VM lifecycle transport
   classification, and safe cleanup of terminal systemd job units.

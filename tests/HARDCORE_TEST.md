@@ -63,7 +63,7 @@ An all-green result after 60–90 minutes is not a completed Hardcore-Test.
   bump.
 - This source-test baseline does not run automatic Windows mutation tests.
   Windows remains subject to its transport/servicing requirements and the open
-  central product-path live acceptance in the 5.2 Beta 5 notes.
+  central product-path live acceptance in the 5.2 Beta 6 notes.
 
 ## Persistent run control
 

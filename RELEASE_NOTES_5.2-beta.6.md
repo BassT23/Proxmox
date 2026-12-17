@@ -1,21 +1,16 @@
-# Ultimate Updater 5.2 Beta 6 — Draft Release Notes
+# Ultimate Updater 5.2 Beta 6 — Release Notes
 
-Status: **Unpublished draft for release review.** Beta 6 has not been promoted,
-tagged, or released. Beta 5 remains the latest published 5.2 pre-release; the
+Status: **Pre-release for validation.** Beta 6 is not a stable release. The
 stable line remains 5.1.3 on `master`.
 
 ## Overview
 
-This draft summarizes the 14 commits on `develop` at the start of this review,
-after the published `v5.2-beta.5` tag and through
-`bf0ad17bc2ee01197ba394b8af949aff36c332d0`. The current `develop` head also
-includes later documentation-only release-preparation commits; they add no
-product-code changes and are not part of this 14-commit content summary. The
-reviewed changes focus on
-preserving valid partial results, recovering remote job references safely,
-clarifying VM lifecycle and connectivity failures, and making package cleanup
-behavior more predictable. They do not change the 5.2 product version or Beta
-number.
+This release candidate includes the reviewed changes after the published
+`v5.2-beta.5` tag through `bf0ad17bc2ee01197ba394b8af949aff36c332d0`, plus
+documentation-only release preparation. It preserves valid partial results,
+recovers remote job references safely, clarifies VM lifecycle and connectivity
+failures, and makes package cleanup behavior more predictable. The product
+version remains 5.2; the Beta identity is 6.
 
 ## Improvements
 
@@ -113,14 +108,13 @@ number.
 
 ## Testing and Validation
 
-- `bash scripts/verify.sh`: passed on the reviewed develop commit (51 Python
-  tests and 117 shell fixtures).
+- `bash scripts/verify.sh`: passed on the release candidate (51 Python tests
+  and 117 shell fixtures).
 - ShellCheck 0.11.0 with CI severity `warning`: passed.
 - Bash syntax, Python syntax (58 tracked Python files), `git diff --check`,
   and repository bytecode-artifact checks: passed.
-- GitHub Actions push workflows for the reviewed commit reported success for
-  **Linting Shell Scripts** and **Merge Conflict Labeler**. No separate
-  combined commit-status entries were reported by the status endpoint.
+- GitHub Actions checks for the release-preparation commit and promotion PR
+  must be reviewed before merge; consult the PR for their current status.
 - Automated fixtures do not replace live acceptance. No production, test
   cluster, package-manager, guest, or Proxmox operation was run for this
   release review.

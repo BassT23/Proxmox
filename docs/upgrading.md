@@ -12,8 +12,8 @@ update master -up
 The bare `update -up` targets stable `master`. The selected branch is kept as
 installed metadata but does not change the target of a bare update.
 
-The current 5.2 pre-release is Beta 5; the stable release remains 5.1.3.
-For a pre-release installation, select the channel explicitly:
+The 5.2 Beta 6 release candidate is prepared for validation; the stable line
+remains 5.1.3. For a pre-release installation, select the channel explicitly:
 
 ```bash
 update beta -up

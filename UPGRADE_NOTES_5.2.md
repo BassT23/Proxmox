@@ -1,7 +1,7 @@
 # Upgrade notes: 5.1.3 to 5.2
 
-Status: 5.2 Beta 5 is a published pre-release, not a stable release. The
-current stable line remains 5.1.3 on `master`.
+Status: 5.2 Beta 6 is a pre-release candidate for validation, not a stable
+release. The stable line remains 5.1.3 on `master`.
 
 ## Choose the channel explicitly
 
@@ -123,9 +123,9 @@ state with a repository fixture or manually bypass the updater's safety gates.
 
 ## Known limitations
 
-- Beta 5 remains a pre-release; the installed-cluster acceptance items in the
-  [5.2 release notes](RELEASE_NOTES_5.2.md) remain open before stable
-  promotion.
+- Beta 6 remains a validation pre-release; the installed-cluster acceptance
+  items in the [Beta 6 release notes](RELEASE_NOTES_5.2-beta.6.md) remain open
+  before any stable promotion.
 - Windows checks and opt-in updates remain bounded by the documented QGA/SSH,
   servicing, and central product-path validation requirements.
 - External updates remain blocked when the required recent verified backup is

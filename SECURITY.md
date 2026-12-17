@@ -6,7 +6,7 @@
 | Version | Security status |
 | --- | --- |
 | 5.1.3 (current stable) | Supported stable baseline |
-| 5.2 Beta 5 | Pre-release for validation; not a stable baseline |
+| 5.2 Beta 6 | Pre-release for validation; not a stable baseline |
 | Earlier versions | No current support commitment |
 
 ## Reporting a Vulnerability
