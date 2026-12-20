@@ -167,9 +167,14 @@ operation_id=uu-op-20261217T100000000000000-1-1
 status_scope=single
 REF
 
-# A successful unit whose app result is a verified no-op is already collected
-# normally and never needs reset-failed.
+# Cached reads are read-only snapshots and do not query or reset systemd units.
 "$ROOT_DIR/job-runner.sh" list --cached > "$WORK_DIR/list.first"
+[[ ! -s "$FIXTURE_RESET_LOG" ]]
+grep -Fq "$failed_update"$'\t110\tfailed' "$WORK_DIR/list.first"
+
+# The separate local maintenance action reconciles terminal units and applies
+# the existing proof requirements without touching pending remote handoffs.
+UU_MAX_COMPLETED_JOBS=100 "$ROOT_DIR/job-runner.sh" maintain-local-jobs
 for unit in "$failed_update" "$failed_check" "$signal_job" "$timeout_job"; do
   grep -Fxq "$unit.service" "$FIXTURE_RESET_LOG"
 done
@@ -181,7 +186,7 @@ for unit in "$active_job" "$deactivating_job" "$missing_log" "$pending_job" "$in
 done
 
 # Persisted history and journal output remain available after the failed unit
-# is unloaded; repeated cached reads do not reset anything a second time.
+# is unloaded; cached reads stay read-only and do not reset anything again.
 "$ROOT_DIR/job-runner.sh" list --cached > "$WORK_DIR/list.second"
 [[ $(wc -l < "$FIXTURE_RESET_LOG") -eq 4 ]]
 "$ROOT_DIR/job-runner.sh" show "$failed_update" > "$WORK_DIR/show"
@@ -212,6 +217,8 @@ write_systemd "$reset_failure" failed exit-code exited 8 'Ultimate Updater check
 touch "$WORK_DIR/reset-failure"
 export FIXTURE_RESET_FAILURE="$WORK_DIR/reset-failure"
 "$ROOT_DIR/job-runner.sh" list --cached > "$WORK_DIR/list.reset-failure"
+[[ $(wc -l < "$FIXTURE_RESET_LOG") -eq 4 ]]
+UU_MAX_COMPLETED_JOBS=100 "$ROOT_DIR/job-runner.sh" maintain-local-jobs
 [[ $(wc -l < "$FIXTURE_RESET_LOG") -eq 5 ]]
 grep -Fxq 'LoadState=loaded' "$FIXTURE_SYSTEMD_DIR/$reset_failure.properties"
 grep -Fxq 'state=failed' "$WORK_DIR/jobs/$reset_failure.state"

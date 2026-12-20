@@ -16,6 +16,7 @@ import re
 import secrets
 import select
 import shlex
+import signal
 import shutil
 import socket
 import stat
@@ -36,6 +37,9 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 PROXMOX_AUTH_LOGGER = logging.getLogger("ultimate-updater-web.proxmox-auth")
 UPDATE_START_LOGGER = logging.getLogger("ultimate-updater-web.update-start")
+JOB_LIST_LOGGER = logging.getLogger("ultimate-updater-web.job-list")
+_JOB_LIST_LOG_LOCK = threading.Lock()
+_JOB_LIST_LOG_TIMES = {}
 
 REMOTE_UPDATE_START_REASONS = frozenset({
     "remote_start_timeout",
@@ -72,6 +76,26 @@ def log_proxmox_auth_diagnostic(operation, classification, **metadata):
         if value is not None:
             fields.append(f"{key}={value}")
     PROXMOX_AUTH_LOGGER.warning("Proxmox authentication diagnostic: %s", " ".join(fields))
+
+
+def log_job_list_diagnostic(reason, **metadata):
+    """Rate-limit safe job-list diagnostics emitted by the polling endpoint."""
+    now = time.monotonic()
+    with _JOB_LIST_LOG_LOCK:
+        previous = _JOB_LIST_LOG_TIMES.get(reason, 0.0)
+        if now - previous < 60:
+            return
+        _JOB_LIST_LOG_TIMES[reason] = now
+    fields = [f"reason={reason}"]
+    for key in ("timeout_seconds", "exit_code", "errno"):
+        value = metadata.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            fields.append(f"{key}={value}")
+    exception = metadata.get("exception")
+    if isinstance(exception, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", exception):
+        fields.append(f"exception={exception}")
+    JOB_LIST_LOGGER.warning("Job-list request unavailable: %s", " ".join(fields))
+
 
 try:
     from pam_auth import authenticate as pam_authenticate
@@ -1880,6 +1904,31 @@ PAGE = PAGE.replace(
 PAGE = PAGE.replace(
     "state.className=`pill ${jobStateTone(j.state)}`;const button=item.querySelector('button[data-job]')",
     "state.className=`pill ${jobStateTone(j.state)}`;const hint=item.querySelector('.job-state-hint');hint.textContent=jobStateHint(j.state);hint.hidden=!hint.textContent;const button=item.querySelector('button[data-job]')",
+)
+PAGE = PAGE.replace(
+    "n.innerHTML='<div class=\"section-title\"><h2>Jobs</h2><span class=\"job-summary\">Server-side state · safe across browser/device changes</span></div><div class=\"empty job-empty\">No active or recent jobs.</div>';return}",
+    "const emptyMessage=jobsLoadError?'Job status temporarily unavailable. Retrying automatically.':'No active or recent jobs.';n.innerHTML='<div class=\"section-title\"><h2>Jobs</h2><span class=\"job-summary\">Server-side state · safe across browser/device changes</span></div><div class=\"empty job-empty\">'+emptyMessage+'</div>';return}",
+    1,
+)
+PAGE = PAGE.replace(
+    "n.classList.toggle('collapsed',!jobsExpanded);n.querySelector('.job-count')",
+    "n.classList.toggle('collapsed',!jobsExpanded);let availabilityHint=n.querySelector('.job-list-availability');if(!availabilityHint){availabilityHint=document.createElement('p');availabilityHint.className='job-list-availability';availabilityHint.setAttribute('role','status');n.querySelector('.section-title').insertAdjacentElement('afterend',availabilityHint)}availabilityHint.hidden=!jobsLoadError;availabilityHint.textContent=jobsLoadError?'Job status temporarily unavailable. Showing the last successfully loaded jobs; retrying automatically.':'';n.querySelector('.job-count')",
+    1,
+)
+PAGE = PAGE.replace(
+    "renderJobs();reorderJobDom();if(jobsLoadError){jobsLoadError=false;notice('Job list refreshed.')}",
+    "const jobListRecovered=jobsLoadError;jobsLoadError=false;renderJobs();reorderJobDom();if(jobListRecovered)notice('Job list refreshed.');",
+    1,
+)
+PAGE = PAGE.replace(
+    "if(!jobsLoadError){jobsLoadError=true;notice('Job list could not be refreshed. Existing job data is retained; retrying shortly.',true)}clearTimeout(pollTimer);",
+    "const firstJobListFailure=!jobsLoadError;jobsLoadError=true;renderJobs();if(firstJobListFailure)notice('Job status temporarily unavailable. Retrying automatically.',true);clearTimeout(pollTimer);",
+    1,
+)
+PAGE = PAGE.replace(
+    "const previous=new Map(jobs.map(job=>[job.unit,job]));jobs=sortJobs(Array.isArray(d.jobs)?d.jobs:[]);",
+    "if(!Array.isArray(d.jobs))throw new Error('Job list response is invalid.');const previous=new Map(jobs.map(job=>[job.unit,job]));jobs=sortJobs(d.jobs);",
+    1,
 )
 PAGE = PAGE.replace(
     "applyPageRoute(false,'overview');document.getElementById(link.dataset.anchor)?.scrollIntoView",
@@ -5367,13 +5416,31 @@ class StatusHandler(BaseHTTPRequestHandler):
 
     def jobs(self, reconcile=True, target_record=None):
         runner = self.server.job_runner
-        if not runner.is_file() or not runner.stat().st_mode & 0o111:
+        try:
+            runner_available = runner.is_file() and bool(runner.stat().st_mode & 0o111)
+        except OSError as error:
+            log_job_list_diagnostic(
+                "runner_unavailable", errno=error.errno, exception=type(error).__name__,
+            )
+            raise RuntimeError("job runner is not available") from error
+        if not runner_available:
+            log_job_list_diagnostic("runner_unavailable")
             raise RuntimeError("job runner is not available")
-        # The HTTP job list must never wait for one SSH round-trip per remote
-        # reference.  Cached mode refreshes local systemd-backed job states,
-        # but only reads the last persisted snapshot for remote references.
-        result = self.run_command([str(runner), "list", "--cached"], timeout=5)
+        # Cached mode performs one bounded local file scan. It never waits for
+        # per-job systemd/journal work or remote SSH; maintenance is scheduled
+        # separately after the persisted snapshot has been returned.
+        try:
+            result = self.run_command([str(runner), "list", "--cached"], timeout=5)
+        except subprocess.TimeoutExpired as error:
+            log_job_list_diagnostic("runner_timeout", timeout_seconds=5)
+            raise RuntimeError("job state could not be read") from error
+        except OSError as error:
+            log_job_list_diagnostic(
+                "runner_launch_failed", errno=error.errno, exception=type(error).__name__,
+            )
+            raise RuntimeError("job runner could not be started") from error
         if result.returncode:
+            log_job_list_diagnostic("runner_failed", exit_code=result.returncode)
             raise RuntimeError("job state could not be read")
         rows = [parse_state_line(line) for line in result.stdout.splitlines()]
         rows = [row for row in rows if row and JOB_RE.fullmatch(row["unit"])]
@@ -5396,6 +5463,9 @@ class StatusHandler(BaseHTTPRequestHandler):
             if row.get("interactive"):
                 row["attached"] = self.server.interactive_broker.attached(row["unit"])
         if reconcile:
+            schedule_local_maintenance = getattr(self, "schedule_local_job_maintenance", None)
+            if schedule_local_maintenance is not None:
+                schedule_local_maintenance()
             schedule_reconciliation = getattr(self, "schedule_remote_reconciliation", None)
             if schedule_reconciliation is not None:
                 schedule_reconciliation()
@@ -6405,6 +6475,86 @@ class StatusHandler(BaseHTTPRequestHandler):
                 self.handle_job_cancel(parts[3], api=True)
         except (OSError, RuntimeError, UnicodeError, ValueError, json.JSONDecodeError, subprocess.TimeoutExpired):
             self.send_json(error_payload("API_ACTION_UNAVAILABLE", "The requested action is temporarily unavailable."), HTTPStatus.SERVICE_UNAVAILABLE)
+
+    def schedule_local_job_maintenance(self):
+        """Refresh local systemd-backed records outside the HTTP polling path."""
+        lock = getattr(self.server, "local_job_maintenance_lock", None)
+        jobs_dir = getattr(self.server, "jobs_dir", None)
+        if lock is None or jobs_dir is None or not Path(jobs_dir).is_dir():
+            return
+        if not lock.acquire(blocking=False):
+            return
+        now = time.monotonic()
+        interval = getattr(self.server, "local_job_maintenance_interval_seconds", 15)
+        previous = getattr(self.server, "local_job_maintenance_last_started", 0.0)
+        if now - previous < interval:
+            lock.release()
+            return
+        self.server.local_job_maintenance_last_started = now
+
+        def maintain():
+            process = None
+            try:
+                runner = self.server.job_runner
+                if not runner.is_file() or not runner.stat().st_mode & 0o111:
+                    log_job_list_diagnostic("maintenance_runner_unavailable")
+                    return
+                environment = {**os.environ, "UU_JOB_STATE_DIR": str(jobs_dir)}
+                environment["UU_SKIP_REMOTE_REF_CLEANUP"] = "true"
+                process = subprocess.Popen(
+                    [str(runner), "maintain-local-jobs"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=environment,
+                    start_new_session=True,
+                )
+                try:
+                    return_code = process.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        process.wait()
+                    log_job_list_diagnostic("maintenance_timeout", timeout_seconds=120)
+                else:
+                    if return_code:
+                        log_job_list_diagnostic("maintenance_failed", exit_code=return_code)
+            except OSError as error:
+                log_job_list_diagnostic(
+                    "maintenance_launch_failed", errno=error.errno,
+                    exception=type(error).__name__,
+                )
+            finally:
+                if process is not None and process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        process.wait()
+                lock.release()
+
+        thread = threading.Thread(target=maintain, name="local-job-maintenance", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            lock.release()
+            log_job_list_diagnostic("maintenance_thread_failed")
 
     def schedule_remote_reconciliation(self):
         """Reconcile pending remote references outside the HTTP request.
@@ -8560,6 +8710,9 @@ def main():
     server.asset_dir = args.asset_dir
     server.job_runner, server.jobs_dir = args.job_runner, args.jobs_dir
     server.remote_reconcile_lock = threading.Lock()
+    server.local_job_maintenance_lock = threading.Lock()
+    server.local_job_maintenance_last_started = 0.0
+    server.local_job_maintenance_interval_seconds = 15
     server.windows_history_refresh_lock = threading.Lock()
     server.windows_history_refreshes = {}
     server.interactive_broker = InteractiveJobBroker(

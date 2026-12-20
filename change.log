@@ -1,6 +1,20 @@
 Changelog:
 ==========
 
+**Unreleased**
+
+Fixed:
+- The Web UI job-list endpoint now reads persisted job snapshots and remote
+  cache entries in one bounded pass. It no longer waits for per-job systemd or
+  journal cleanup during HTTP polling; local reconciliation and retention run
+  separately with single-flight protection, while remote handoffs remain on
+  their existing reconciliation path.
+- Failed job-list requests are shown as temporarily unavailable instead of as
+  an empty history. The last successfully loaded jobs remain visible with a
+  stale-state notice and automatic retry; safe server-side diagnostics identify
+  runner availability, timeout, and exit-code failures without logging command
+  output or secrets.
+
 **v5.2-beta.6** (17.12.2026)
 
 Changed:

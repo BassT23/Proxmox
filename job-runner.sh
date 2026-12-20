@@ -97,7 +97,7 @@ remote_owner_identity_valid() {
 }
 
 usage() {
-  printf 'Usage: %s start UPDATE_SCRIPT TARGET | start-global UPDATE_SCRIPT | start-check TARGET CLI MODE | start-selfupdate UPDATE_SCRIPT BRANCH | start-reboot TARGET KIND HOST USER PORT IDENTITY LOCAL OWNER_NODE | run UNIT TARGET UPDATE_SCRIPT | recover UNIT | recover-local UNIT TARGET UPDATE_SCRIPT | run-global UNIT UPDATE_SCRIPT | run-check UNIT TARGET CLI MODE | run-selfupdate UNIT BRANCH UPDATE_SCRIPT | run-reboot UNIT TARGET KIND HOST USER PORT IDENTITY LOCAL OWNER_NODE | attach UNIT | cancel UNIT | list [--cached|--target TARGET] | show UNIT | reconcile-remote UNIT | reconcile-remote-all\n' "$0"
+  printf 'Usage: %s start UPDATE_SCRIPT TARGET | start-global UPDATE_SCRIPT | start-check TARGET CLI MODE | start-selfupdate UPDATE_SCRIPT BRANCH | start-reboot TARGET KIND HOST USER PORT IDENTITY LOCAL OWNER_NODE | run UNIT TARGET UPDATE_SCRIPT | recover UNIT | recover-local UNIT TARGET UPDATE_SCRIPT | run-global UNIT UPDATE_SCRIPT | run-check UNIT TARGET CLI MODE | run-selfupdate UNIT BRANCH UPDATE_SCRIPT | run-reboot UNIT TARGET KIND HOST USER PORT IDENTITY LOCAL OWNER_NODE | attach UNIT | cancel UNIT | list [--cached|--target TARGET] | maintain-local-jobs | show UNIT | reconcile-remote UNIT | reconcile-remote-all\n' "$0"
 }
 
 valid_target() {
@@ -2158,19 +2158,6 @@ PY
     "$started" "$finished" "$exit_code" "$message"
 }
 
-cleanup_local_failed_job_units() {
-  local file unit state
-  [[ -d "$JOB_STATE_DIR" ]] || return 0
-  shopt -s nullglob
-  for file in "$JOB_STATE_DIR"/*.state; do
-    state=$(state_value "$file" state 2>/dev/null || true)
-    case "$state" in failed|interrupted|cancelled) ;; *) continue ;; esac
-    cleanup_failed_job_unit "$file" || continue
-    unit=$(state_value "$file" unit 2>/dev/null || true)
-    [[ -z "$unit" ]] || cleanup_interactive_runtime "$unit" || true
-  done
-}
-
 send_update_notification() {
   local status_file="${1:-$STATUS_MODEL_FILE}"
   local run_started_at="${2:-}"
@@ -2397,7 +2384,16 @@ PY
 cleanup_completed_jobs() {
   local retention="${MAX_COMPLETED_JOBS:-50}" file unit state started epoch index_file total remove_count
   [[ "$retention" =~ ^[0-9]+$ ]] || retention=50
-  index_file=$(mktemp "$JOB_STATE_DIR/.retention.XXXXXX" 2>/dev/null) || return 0
+  local retention_lock_fd
+  exec {retention_lock_fd}>"$JOB_STATE_DIR/retention.lock" || return 0
+  if ! flock -n "$retention_lock_fd"; then
+    exec {retention_lock_fd}>&-
+    return 0
+  fi
+  index_file=$(mktemp "$JOB_STATE_DIR/.retention.XXXXXX" 2>/dev/null) || {
+    exec {retention_lock_fd}>&-
+    return 0
+  }
   shopt -s nullglob
   for file in "$JOB_STATE_DIR"/*.state; do
     state=$(state_value "$file" state)
@@ -2436,7 +2432,8 @@ cleanup_completed_jobs() {
       done
   fi
   rm -f -- "$index_file" 2>/dev/null || true
-  cleanup_remote_refs || true
+  exec {retention_lock_fd}>&-
+  [[ "${UU_SKIP_REMOTE_REF_CLEANUP:-false}" == true ]] || cleanup_remote_refs || true
   return 0
 }
 
@@ -4324,55 +4321,134 @@ list_jobs() {
   done
 }
 
+maintain_local_jobs() {
+  local maintenance_lock_fd
+  mkdir -p "$JOB_STATE_DIR" || return 1
+  exec {maintenance_lock_fd}>"$JOB_STATE_DIR/local-maintenance.lock" || return 1
+  flock -n "$maintenance_lock_fd" || return 0
+  # HTTP-triggered maintenance may reconcile local systemd-backed records and
+  # retention only. Remote references are intentionally left to the existing
+  # bounded remote reconciler and must never cause SSH from this action.
+  UU_SKIP_REMOTE_REF_CLEANUP=true
+  refresh_running_jobs
+  cleanup_completed_jobs || true
+}
+
 list_jobs_cached() {
   [[ -d "$JOB_STATE_DIR" ]] || return 0
-  local file unit target state started finished exit_code interactive socket_available socket_path
-  local owner_node owner_host port remote_state cached_file
-  # Refresh only local systemd-backed jobs. Unlike list_jobs(), this path must
-  # not reconcile remote references or perform SSH calls from WebUI polling.
-  refresh_running_jobs
-  # Failed transient units do not get collected automatically. Reconcile only
-  # exact, fully persisted local updater results here; this is deliberately
-  # separate from cleanup_completed_jobs(), which also performs remote-ref
-  # retention and therefore must not run on the cached WebUI path.
-  cleanup_local_failed_job_units
-  shopt -s nullglob
-  for file in "$JOB_STATE_DIR"/*.state; do
-    if ! grep -Fqx 'interactive=true' "$file" 2>/dev/null; then
-      cached_local_state_line "$file" || true
-      continue
-    fi
-    unit=$(state_value "$file" unit)
-    target=$(state_value "$file" target)
-    state=$(state_value "$file" state)
-    started=$(state_value "$file" started_at)
-    finished=$(state_value "$file" finished_at)
-    exit_code=$(state_value "$file" exit_code)
-    interactive=$(state_value "$file" interactive 2>/dev/null || printf 'false')
-    socket_available=false
-    if [[ "$interactive" == true ]]; then
-      socket_path=$(state_value "$file" socket_path 2>/dev/null || interactive_socket "$unit")
-      [[ -S "$socket_path" ]] && socket_available=true
-    fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t%s\t%s\t%s\n' \
-      "$unit" "$target" "$state" "$started" "$finished" "$exit_code" \
-      "$(state_value "$file" type)" "$(state_value "$file" source)" "$interactive" "$socket_available"
-  done
-  for file in "$REMOTE_REF_DIR"/*.ref; do
-    unit=$(state_value "$file" unit)
-    target=$(state_value "$file" target)
-    owner_node=$(state_value "$file" owner_node)
-    owner_host=$(state_value "$file" owner_host)
-    port=$(state_value "$file" port)
-    [[ -n "$unit" && -n "$target" && -n "$owner_node" && -n "$owner_host" && -n "$port" ]] || continue
-    cached_file=$(remote_cache_file "$unit")
-    if remote_state=$(remote_cached_state_line "$unit" "$cached_file"); then
-      printf '%s\n' "$remote_state"
-    else
-      printf '%s\t%s\tremote_unavailable\t%s\t\t\t%s\n' \
-        "$unit" "$target" "$(state_value "$file" registered_at)" "$owner_node"
-    fi
-  done
+  # This command is the synchronous WebUI/API read path. It reads all local
+  # state and remote cache files in one interpreter pass; systemd, journald,
+  # retention and SSH work are deliberately performed elsewhere.
+  python3 - "$JOB_STATE_DIR" "$REMOTE_REF_DIR" "$INTERACTIVE_RUNTIME_DIR" <<'PY'
+import hashlib
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+state_dir, remote_dir, interactive_dir = map(Path, sys.argv[1:])
+unit_pattern = re.compile(r"^ultimate-updater-(?:update|check|reboot)-[A-Za-z0-9_.-]+$")
+unsafe = re.compile(r"[\t\r\n]")
+cached_unsafe = re.compile(r"[\r\n\x00-\x08\x0b-\x1f\x7f]")
+
+def fields(path, first=False):
+    values = {}
+    try:
+        with path.open("r", encoding="utf-8") as source:
+            for line in source:
+                key, separator, value = line.rstrip("\n").partition("=")
+                if not separator:
+                    continue
+                if first:
+                    values.setdefault(key, value)
+                else:
+                    if key in values:
+                        return None
+                    values[key] = value
+    except (OSError, UnicodeError):
+        return None
+    return values
+
+def safe(value):
+    return not unsafe.search(value or "")
+
+def unresolved(unit, path):
+    try:
+        started = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OSError:
+        started = ""
+    print("\t".join((unit, "unknown", "unresolved", started, "", "", "update", "", "false", "false")))
+
+try:
+    local_files = sorted(state_dir.glob("*.state"))
+except OSError:
+    raise SystemExit(1)
+for path in local_files:
+    unit_from_name = path.name[:-6]
+    if not unit_pattern.fullmatch(unit_from_name):
+        continue
+    values = fields(path)
+    if (values is None or values.get("unit") != unit_from_name or
+            not values.get("target") or not values.get("state") or
+            any(not safe(values.get(key, "")) for key in (
+                "unit", "target", "state", "started_at", "finished_at", "exit_code",
+                "type", "source", "interactive", "socket_path"))):
+        unresolved(unit_from_name, path)
+        continue
+    unit = values["unit"]
+    target = values["target"]
+    state = values["state"]
+    started = values.get("started_at", "")
+    finished = values.get("finished_at", "")
+    exit_code = values.get("exit_code", "")
+    job_type = values.get("type", "")
+    source = values.get("source", "")
+    interactive = values.get("interactive", "false").lower() == "true"
+    socket_available = False
+    if interactive:
+        socket_path = values.get("socket_path")
+        if not socket_path:
+            digest = hashlib.sha256(unit.encode()).hexdigest()[:16]
+            socket_path = str(interactive_dir / digest / "control.sock")
+        try:
+            socket_available = Path(socket_path).is_socket()
+        except OSError:
+            pass
+    print("\t".join((unit, target, state, started, finished, exit_code, job_type, "",
+                    source, str(interactive).lower(), str(socket_available).lower())))
+
+try:
+    remote_files = sorted(remote_dir.glob("*.ref"))
+except OSError:
+    raise SystemExit(1)
+for path in remote_files:
+    unit_from_name = path.name[:-4]
+    if not unit_pattern.fullmatch(unit_from_name):
+        continue
+    values = fields(path, first=True)
+    if values is None:
+        continue
+    unit = values.get("unit", "")
+    target = values.get("target", "")
+    owner_node = values.get("owner_node", "")
+    owner_host = values.get("owner_host", "")
+    port = values.get("port", "")
+    registered = values.get("registered_at", "")
+    if (unit != unit_from_name or not target or not owner_node or not owner_host or
+            not port or any(not safe(value) for value in
+                            (unit, target, owner_node, owner_host, port, registered))):
+        continue
+    cache = remote_dir / f"{unit}.cache"
+    try:
+        with cache.open("r", encoding="utf-8") as source:
+            cached = source.readline().rstrip("\r\n")
+    except (OSError, UnicodeError):
+        cached = ""
+    if cached.startswith(unit + "\t") and not cached_unsafe.search(cached):
+        print(cached)
+    else:
+        print("\t".join((unit, target, "remote_unavailable", registered, "", "", owner_node)))
+PY
 }
 
 reconcile_remote_all() {
@@ -4543,6 +4619,10 @@ case "${1:-}" in
       usage >&2
       exit 2
     fi
+    ;;
+  maintain-local-jobs)
+    [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+    maintain_local_jobs
     ;;
   show)
     [[ $# -eq 2 ]] || { usage >&2; exit 2; }

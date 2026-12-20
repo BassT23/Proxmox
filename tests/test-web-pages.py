@@ -78,8 +78,17 @@ assert "jobStateLabel(j)" in page
 assert "Status unresolved" in page
 assert "Remote state unavailable" in page
 assert 'Starting another update is blocked until the existing job state has been resolved.' in page
-assert 'Job list could not be refreshed. Existing job data is retained; retrying shortly.' in page
+assert 'Job status temporarily unavailable. Retrying automatically.' in page
+assert 'Job status temporarily unavailable. Showing the last successfully loaded jobs; retrying automatically.' in page
+assert 'const firstJobListFailure=!jobsLoadError;jobsLoadError=true;renderJobs();' in page
+assert 'const jobListRecovered=jobsLoadError;jobsLoadError=false;renderJobs();' in page
+assert "setTimeout(()=>loadJobs(generation),10000)" in page
 assert "jobsLoadError=false" in page
+load_jobs = page.split('async function loadJobs(generation=authGeneration)', 1)[1].split('\n', 1)[0]
+assert 'jobs=sortJobs(d.jobs)' in load_jobs
+failure_branch = load_jobs.split('catch(e){', 1)[1]
+assert 'jobs=' not in failure_branch
+assert 'renderJobs();' in failure_branch and 'setTimeout(()=>loadJobs(generation),10000)' in failure_branch
 assert 'const isWindowsTarget=' in page
 assert 'const windowsUpdateSection=' in page
 assert '<h4>Windows Update</h4>' in page
