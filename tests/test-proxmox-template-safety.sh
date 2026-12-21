@@ -322,8 +322,8 @@ state_value() { awk -F= -v key="$2" '$1 == key {sub(/^[^=]*=/, ""); print; exit}
 write_state() { REBOOT_JOB_STATUS="$3"; REBOOT_JOB_MESSAGE="$7"; return 0; }
 now() { printf '2026-12-21T00:00:01Z'; }
 cluster_target_local_node() { printf 'node1'; }
-UU_JOB_OPERATION_ID=uu-op-20261221T000000000000000-1-1
-UU_PROXMOX_TASK_OWNER_NODE=node1
+export UU_JOB_OPERATION_ID=uu-op-20261221T000000000000000-1-1
+export UU_PROXMOX_TASK_OWNER_NODE=node1
 run_reboot_job ultimate-updater-reboot-123-fixture 123 vm '' '' '' '' true node1
 assert_eq "$REBOOT_JOB_STATUS" skipped
 assert_eq "$REBOOT_JOB_MESSAGE" 'TEMPLATE_TARGET: vm 123 is a Proxmox template; no reboot was issued'
@@ -349,11 +349,11 @@ assert_no_guest_action
 (
   STATUS_DIR="$WORK_DIR/status-model"
   mkdir -p "$STATUS_DIR"
-  LOCAL_FILES="$STATUS_DIR"
-  STATUS_MODEL_FILE="$STATUS_DIR/status.json"
-  STATUS_MODEL_NODE=node1
-  STATUS_MODEL_RECORD_FILE="$STATUS_DIR/records"
-  STATUS_MODEL_GENERATION_FILE="$STATUS_DIR/generations.json"
+  export LOCAL_FILES="$STATUS_DIR"
+  export STATUS_MODEL_FILE="$STATUS_DIR/status.json"
+  export STATUS_MODEL_NODE=node1
+  export STATUS_MODEL_RECORD_FILE="$STATUS_DIR/records"
+  export STATUS_MODEL_GENERATION_FILE="$STATUS_DIR/generations.json"
   cat > "$STATUS_MODEL_FILE" <<'JSON'
 {"schema_version":1,"targets":[{"id":"123","type":"vm","node":"node1","check_status":"updates_available","updates":{"available":4},"normal_updates":3,"security_updates":1,"packages":[{"name":"fixture","old_version":"1","new_version":"2"}],"package_checked_at":"2026-12-20T12:00:00Z","package_mutation_generation":7,"package_mutation_in_progress":true,"package_mutation_operation_id":"uu-op-20261220T120000000000000-123-1","package_data_invalidated":true,"package_data_invalidated_at":"2026-12-20T12:00:00Z","last_update":{"status":"unknown","timestamp":null}}]}
 JSON
