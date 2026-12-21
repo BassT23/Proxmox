@@ -41,6 +41,7 @@ STATUS_MODEL_RECORD() { record "status $*"; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 cluster_target_guest_name() { printf 'fixture-912\n'; }
 CHECK_CONTAINER_FAILURE() { record "failure $*"; return 1; }
+CHECK_PROXMOX_GUEST_PREFLIGHT() { PROXMOX_GUEST_TEMPLATE_STATE=normal; return 1; }
 
 pct() {
   case "${1:-}" in

@@ -4,6 +4,11 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Proxmox guest templates are identified only by the active native
+  `template: 1` property. Checks, updates, backups, lifecycle actions, and
+  explicit reboot jobs now skip confirmed templates and fail closed when the
+  current guest configuration cannot be read or safely interpreted; names,
+  descriptions, tags, and snapshot sections do not affect classification.
 - The Web UI job-list endpoint now reads persisted job snapshots and remote
   cache entries in one bounded pass. It no longer waits for per-job systemd or
   journal cleanup during HTTP polling; local reconciliation and retention run

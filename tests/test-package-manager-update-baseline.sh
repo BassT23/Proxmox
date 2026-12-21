@@ -40,6 +40,7 @@ for function_name in \
   UPDATE_CONTAINER UPDATE_VM UPDATE_VM_QEMU; do
   extract_function "$function_name"
 done
+extract_function UPDATE_GUEST_TEMPLATE_PREFLIGHT
 awk '/^PROXMOX_GUEST_WAIT_READY\(\)/ {copy=1} copy && /^}/ {print; exit} copy' \
   "$ROOT_DIR/target-runtime.sh" >> "$FUNCTIONS"
 
@@ -90,6 +91,15 @@ run_case() {
   local case_dir="$WORK_DIR/$case_name" expected_refresh='' baseline_line install_line refresh_line
   mkdir -p "$case_dir/local/VMs" "$case_dir/temp"
   LOCAL_FILES="$case_dir/local" TEMP_STATE_DIR="$case_dir/temp"
+  PROXMOX_GUEST_TEMPLATE_CLASSIFY() {
+    PROXMOX_GUEST_TEMPLATE_STATE=normal PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=''
+    return 0
+  }
+  PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL() {
+    PROXMOX_GUEST_TEMPLATE_STATE=normal PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=''
+    return 0
+  }
+  RECORD_INTENTIONAL_SKIP() { return 0; }
   CHECK_SCRIPT="$WORK_DIR/check.sh" STATUS_MODEL_SCRIPT="$ROOT_DIR/status-model.sh"
   STATUS_MODEL_FILE="$case_dir/local/status.json" STATUS_MODEL_NODE="$target_node"
   STATUS_MODEL_RECORD_FILE="$case_dir/local/records" STATUS_MODEL_GENERATION_FILE="$case_dir/local/generations"

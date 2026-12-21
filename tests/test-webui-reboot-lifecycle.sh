@@ -16,6 +16,7 @@ EOF
 cat > "$WORK_DIR/bin/pct" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-}" in
+  config) printf 'hostname: fixture\n' ;;
   status) printf 'status: running\n' ;;
   exec)
     n=0; [[ ! -f "$FIXTURE_DIR/lxc-probes" ]] || n=$(<"$FIXTURE_DIR/lxc-probes")

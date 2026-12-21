@@ -10,11 +10,13 @@ mkdir -p "$WORK_DIR/bin"
 cat > "$WORK_DIR/bin/pct" <<'MOCK'
 #!/bin/sh
 [ "${1:-}" = status ] && { printf 'status: running\n'; exit 0; }
+[ "${1:-}" = config ] && { printf 'hostname: fixture\n'; exit 0; }
 exit 1
 MOCK
 cat > "$WORK_DIR/bin/qm" <<'MOCK'
 #!/bin/sh
 [ "${1:-}" = status ] && { printf 'status: running\n'; exit 0; }
+[ "${1:-}" = config ] && { printf 'name: fixture\n'; exit 0; }
 exit 1
 MOCK
 chmod 750 "$WORK_DIR/bin/pct" "$WORK_DIR/bin/qm"
@@ -88,6 +90,7 @@ pct() {
   case "${1:-}" in
     config)
       printf 'config-read %s\n' "$*" >> "$CALL_LOG"
+      printf 'hostname: fixture\n'
       [[ "$MP_LINES" == true ]] && printf '%s\n' "${MP_CONFIG_LINES:-mp0: /data,mp=/data}"
       return "$CONFIG_RC"
       ;;
@@ -98,6 +101,7 @@ pct() {
 }
 qm() {
   case "${1:-}" in
+    config) printf 'name: fixture\n'; return 0 ;;
     status) printf 'status: running\n'; return 0 ;;
     listsnapshot) printf '%s\n' "${SNAPSHOT_LISTING:-}"; return "${LIST_RC:-0}" ;;
     delsnapshot) printf 'qm %s\n' "$*" >> "$CALL_LOG"; return "${DELETE_RC:-0}" ;;

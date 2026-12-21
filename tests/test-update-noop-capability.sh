@@ -229,6 +229,7 @@ qm() {
 }
 QGA_CONFIG_ENABLED() { return 1; }
 INTERNAL_SSH_TARGET_STATE() { return 1; }
+UPDATE_GUEST_TEMPLATE_PREFLIGHT() { return 1; }
 guest_id_matches() { return 1; }
 source "$PWD/status-model.sh"
 source "$PWD/intentional-skip.sh"

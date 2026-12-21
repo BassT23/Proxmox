@@ -47,6 +47,9 @@ GUEST_LIFECYCLE_PROBE() {
   printf 'UU_GUEST_READY|systemd|fixture-boot-marker\n'
 }
 PROXMOX_TASK_GUARD_RECONCILE() { printf 'guard-reconcile %s\n' "$*" >> "$COUNT_FILE.log"; }
+# This fixture isolates startup readiness; native template classification is
+# exercised through the production entry points by test-proxmox-template-safety.
+PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL() { return 0; }
 GUEST_LIFECYCLE_BEGIN "$([[ "$SCENARIO" == unsafe ]] && printf vm || printf lxc)" 984 stopped true
 HARNESS
 chmod 750 "$WORK_DIR/harness.sh"

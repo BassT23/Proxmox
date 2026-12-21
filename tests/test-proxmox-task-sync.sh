@@ -9,6 +9,7 @@ mkdir -p "$WORK_DIR/bin"
 
 cat > "$WORK_DIR/bin/pct" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == config ]]; then printf 'hostname: fixture\n'; exit 0; fi
 if [[ "${1:-}" == status ]]; then printf 'status: %s\n' "${FIXTURE_PVE_GUEST_STATE:-running}"; exit 0; fi
 printf '%s\n' "$*" >> "$FIXTURE_COMMANDS"
 if [[ "${1:-}" == fstrim ]]; then
@@ -28,6 +29,7 @@ EOF
 
 cat > "$WORK_DIR/bin/qm" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == config ]]; then printf 'name: fixture\n'; exit 0; fi
 if [[ "${1:-}" == status ]]; then printf 'status: %s\n' "${FIXTURE_PVE_GUEST_STATE:-running}"; exit 0; fi
 printf '%s\n' "$*" >> "$FIXTURE_COMMANDS"
 target="${2:-0}"

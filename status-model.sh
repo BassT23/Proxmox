@@ -1627,7 +1627,7 @@ with open(record_file, encoding="utf-8") as records:
         neutral_skip_codes = {
             "STOPPED_READ_ONLY", "PAUSED_READ_ONLY", "RUNNING_DISABLED",
             "CHECK_DISABLED", "CHECK_WITH_HOST_DISABLED", "NETWORK_UNAVAILABLE",
-            "UNSUPPORTED_GUEST_OS", "NO_SUPPORTED_TRANSPORT",
+            "UNSUPPORTED_GUEST_OS", "NO_SUPPORTED_TRANSPORT", "TEMPLATE_TARGET",
         }
         # A stopped/paused target in a read-only inventory was intentionally
         # not checked.  Its explanatory record is neutral metadata, not a
@@ -2088,6 +2088,16 @@ with open(record_file, encoding="utf-8") as records:
                 timespec="microseconds"
             ).replace("+00:00", "Z")
 
+        if error_code == "TEMPLATE_TARGET" and check_status != "history_only":
+            # A template is not an executable package target. Do not display
+            # counts left by an earlier guest configuration, but retain all
+            # mutation and generation fields for independent safety checks.
+            record["updates"] = {"available": None}
+            record["normal_updates"] = None
+            record["security_updates"] = None
+            record["packages"] = None
+            record.pop("package_checked_at", None)
+
         if check_status != "history_only" and imported_status_metadata:
             incoming_invalidated_at = valid_timestamp(imported_package_data_invalidated_at)
             if imported_package_data_invalidated is True:
@@ -2263,7 +2273,7 @@ def nullable_int(value):
 neutral_skip_codes = {
     "STOPPED_READ_ONLY", "PAUSED_READ_ONLY", "RUNNING_DISABLED",
     "CHECK_DISABLED", "CHECK_WITH_HOST_DISABLED", "NETWORK_UNAVAILABLE",
-    "UNSUPPORTED_GUEST_OS", "NO_SUPPORTED_TRANSPORT",
+    "UNSUPPORTED_GUEST_OS", "NO_SUPPORTED_TRANSPORT", "TEMPLATE_TARGET",
 }
 neutral_check = check_status in ("not_checked", "skipped", "stopped")
 skip_reason = None
@@ -2370,6 +2380,15 @@ if package_result_safe:
     record["packages"] = normalize_packages(package_details, int(updates)) if package_details is not None else None
 elif existing_package_state:
     record.update(existing_package_state)
+
+if error_code == "TEMPLATE_TARGET":
+    # Do not let package data from a former normal-guest configuration appear
+    # current after the target is authoritatively identified as a template.
+    record["updates"] = {"available": None}
+    record["normal_updates"] = None
+    record["security_updates"] = None
+    record["packages"] = None
+    record.pop("package_checked_at", None)
 
 # APT refresh/privilege failures must not leave a previous numeric count
 # looking like the result of this check. Preserve mutation reservations and
@@ -3479,6 +3498,18 @@ if not baseline_error and reboot_required in ("true", "false"):
 if not baseline_error and processed not in ("", "null"):
     last_update["processed"] = int(processed)
 record["last_update"] = last_update
+if not baseline_error and effective_status == "skipped" and skip_reason_code == "TEMPLATE_TARGET":
+    record["check_status"] = "not_checked"
+    record["error"] = None
+    record["skip_reason"] = {
+        "code": skip_reason_code,
+        "message": skip_reason_message or None,
+    }
+    record["updates"] = {"available": None}
+    record["normal_updates"] = None
+    record["security_updates"] = None
+    record["packages"] = None
+    record.pop("package_checked_at", None)
 if (not baseline_error and effective_status in {"success", "completed", "completed_with_warnings"} and
         isinstance(record.get("error"), dict) and
         record["error"].get("code") in LIFECYCLE_ERROR_CODES):
@@ -4786,6 +4817,8 @@ def check_skip_message(target):
         return None
     if code in {"RUNNING_DISABLED", "CHECK_WITH_HOST_DISABLED", "CHECK_DISABLED"}:
         return "Check disabled"
+    if code == "TEMPLATE_TARGET":
+        return "Proxmox template; not an executable target"
     if code in {"STOPPED_READ_ONLY", "PAUSED_READ_ONLY", "UNSUPPORTED_GUEST_OS", "NO_SUPPORTED_TRANSPORT"}:
         return "Skipped by configuration"
     return None

@@ -16,11 +16,13 @@ extract_function() {
 
 FUNCTIONS="$WORK_DIR/functions.sh"
 : > "$FUNCTIONS"
-for function_name in CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD CHECK_GUEST_LIFECYCLE_READINESS_ONLY CHECK_RECONCILE_EXISTING_TASK CHECK_RESTORE_STOPPED_GUEST \
+for function_name in CHECK_PROXMOX_GUEST_PREFLIGHT CHECK_GUEST_LIFECYCLE_VERIFY_TASK_GUARD CHECK_GUEST_LIFECYCLE_READINESS_ONLY CHECK_RECONCILE_EXISTING_TASK CHECK_RESTORE_STOPPED_GUEST \
   CHECK_SINGLE_CONTAINER CHECK_VM_LIFECYCLE; do
   extract_function "$function_name" "$ROOT_DIR/check-updates.sh" "$FUNCTIONS"
 done
-extract_function PROXMOX_GUEST_WAIT_READY "$ROOT_DIR/target-runtime.sh" "$FUNCTIONS"
+for function_name in PROXMOX_GUEST_WAIT_READY PROXMOX_GUEST_TEMPLATE_PARSE_CONFIG PROXMOX_GUEST_TEMPLATE_CLASSIFY; do
+  extract_function "$function_name" "$ROOT_DIR/target-runtime.sh" "$FUNCTIONS"
+done
 
 cat > "$WORK_DIR/harness.sh" <<'HARNESS'
 #!/usr/bin/env bash
@@ -73,6 +75,7 @@ CHECK_CONTAINER_FAILURE() { printf 'check-container-failed\n' >> "$EVENTS"; retu
 CHECK_RECORD_LIFECYCLE_FAILURE() { printf 'lifecycle-failed %s\n' "$*" >> "$EVENTS"; CHECK_FAILURE=1; }
 pct() {
   case "$1" in
+    config) printf 'hostname: fixture\n' ;;
     status) printf 'status: %s\n' "$PCT_STATE" ;;
     start) printf 'pct start %s\n' "$2" >> "$EVENTS"; PCT_STATE=running ;;
     shutdown) printf 'pct shutdown %s\n' "$2" >> "$EVENTS"; PCT_STATE=stopped ;;

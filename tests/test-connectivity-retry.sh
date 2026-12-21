@@ -112,6 +112,7 @@ printf '0\n' > "$probe_count_file"
 
 STATUS_MODEL_RECORD() { printf '%s\n' "$*" >> "$STATUS_MODEL_RECORD_FILE"; }
 CHECK_CONTAINER_FAILURE() { return 1; }
+CHECK_PROXMOX_GUEST_PREFLIGHT() { PROXMOX_GUEST_TEMPLATE_STATE=normal; return 1; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 cluster_target_guest_name() { printf 'fixture-lxc\n'; }
 APT_COUNT_REMOTE_COMMAND() { printf ':'; }

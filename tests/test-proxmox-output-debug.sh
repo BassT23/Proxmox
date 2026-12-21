@@ -10,11 +10,13 @@ mkdir -p "$WORK_DIR/bin"
 cat > "$WORK_DIR/bin/pct" <<'EOF'
 #!/bin/sh
 [ "${1:-}" = status ] && { printf 'status: running\n'; exit 0; }
+[ "${1:-}" = config ] && { printf 'hostname: fixture\n'; exit 0; }
 exit 1
 EOF
 cat > "$WORK_DIR/bin/qm" <<'EOF'
 #!/bin/sh
 [ "${1:-}" = status ] && { printf 'status: running\n'; exit 0; }
+[ "${1:-}" = config ] && { printf 'name: fixture\n'; exit 0; }
 exit 1
 EOF
 chmod 750 "$WORK_DIR/bin/pct" "$WORK_DIR/bin/qm"

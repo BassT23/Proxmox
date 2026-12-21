@@ -1583,6 +1583,50 @@ HOST_KERNEL_REBOOT_REQUIRED () {
   [[ -n "$newest_kernel" && "$newest_kernel" != "$current_kernel" ]]
 }
 
+# Return success when the target was handled as either a confirmed template
+# or an unverifiable configuration. A normal guest returns 1 so callers can
+# continue through their existing check path.
+CHECK_PROXMOX_GUEST_PREFLIGHT() {
+  local kind="$1" target="$2" result name transport=none
+  name="$target"
+  if declare -F PROXMOX_GUEST_TEMPLATE_CLASSIFY >/dev/null 2>&1; then
+    PROXMOX_GUEST_TEMPLATE_CLASSIFY "$kind" "$target"
+    result=$?
+  else
+    PROXMOX_GUEST_TEMPLATE_STATE=unknown
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=runtime_unavailable
+    result=46
+  fi
+  if declare -F cluster_target_guest_name >/dev/null 2>&1; then
+    local resolved
+    resolved=$(cluster_target_guest_name "$target" 2>/dev/null || true)
+    [[ -n "$resolved" ]] && name="$resolved"
+  fi
+  STATUS_MODEL_GUEST_NAME="$name"
+  [[ "$kind" != lxc ]] || transport=pct
+  [[ "$kind" != vm ]] || transport=qga
+  case "$result" in
+    0) return 1 ;;
+    10)
+      STATUS_MODEL_RECORD "$target" "$kind" none false "" "" "null" "null" \
+        not_checked TEMPLATE_TARGET "$kind $target is a Proxmox template and is not an executable check target" \
+        "${STATUS_MODEL_NODE:-$HOSTNAME}" "$name"
+      printf '⏩ %s %s is a Proxmox template; package check skipped.\n' "${kind^^}" "$target"
+      return 0
+      ;;
+    *)
+      CHECK_FAILURE=1
+      STATUS_MODEL_RECORD "$target" "$kind" "$transport" false "" "" "null" "null" \
+        error PROXMOX_GUEST_CONFIG_UNVERIFIED \
+        "Could not verify the current Proxmox configuration of $kind $target (${PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC:-unknown error}); package check skipped" \
+        "${STATUS_MODEL_NODE:-$HOSTNAME}" "$name"
+      printf '⚠ Could not verify whether %s %s is an executable Proxmox guest; package check skipped.\n' \
+        "${kind^^}" "$target" >&2
+      return 0
+      ;;
+  esac
+}
+
 ## Container ##
 # Container Check Start
 CONTAINER_CHECK_START () {
@@ -1603,8 +1647,8 @@ CONTAINER_CHECK_START () {
       continue
     elif [[ "$ONLY" != "" ]] && ! guest_id_matches "$ONLY" "$CONTAINER"; then
       continue
-    elif (pct config "$CONTAINER" | grep template >/dev/null 2>&1); then
-      continue
+    elif CHECK_PROXMOX_GUEST_PREFLIGHT lxc "$CONTAINER"; then
+      :
     else
       # Resolve display metadata for this target before any record is written.
       # The global name variable is deliberately reset for every container so
@@ -1732,6 +1776,7 @@ CHECK_CONTAINER () {
   else
     CONTAINER=$(awk -F'"' '/^CONTAINER=/ {print $2}' "$TEMP_STATE_DIR/var")
   fi
+  if CHECK_PROXMOX_GUEST_PREFLIGHT lxc "$CONTAINER"; then return 0; fi
   if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
     STATUS_MODEL_CAPTURE_TARGET_GENERATION "$CONTAINER" || true
   fi
@@ -2175,6 +2220,7 @@ CHECK_SINGLE_CONTAINER () {
     resolved_guest_name=$(cluster_target_guest_name "$target" 2>/dev/null || true)
     [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
   fi
+  if CHECK_PROXMOX_GUEST_PREFLIGHT lxc "$target"; then return 0; fi
   if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
     STATUS_MODEL_CAPTURE_TARGET_GENERATION "$target" || true
   fi
@@ -2312,7 +2358,10 @@ VM_CHECK_START () {
       continue
     elif [[ "$ONLY" != "" ]] && ! guest_id_matches "$ONLY" "$VM"; then
       continue
+    elif CHECK_PROXMOX_GUEST_PREFLIGHT vm "$VM"; then
+      :
     fi
+    [[ "${PROXMOX_GUEST_TEMPLATE_STATE:-normal}" == normal ]] || continue
     # Check if a read-only guest transport is available.
     if QGA_CONFIG_ENABLED "$VM" ||
       [[ -f $LOCAL_FILES/VMs/"$VM" ]] || [[ "$vm_has_internal_ssh" == true ]]; then
@@ -2374,6 +2423,7 @@ CHECK_VM_LIFECYCLE () {
     resolved_guest_name=$(cluster_target_guest_name "$target" 2>/dev/null || true)
     [[ -n "$resolved_guest_name" ]] && STATUS_MODEL_GUEST_NAME="$resolved_guest_name"
   fi
+  if CHECK_PROXMOX_GUEST_PREFLIGHT vm "$target"; then return 0; fi
   if declare -f API_CHECK_TARGET_IDENTITY_GUARD >/dev/null 2>&1 &&
     ! API_CHECK_TARGET_IDENTITY_GUARD "$target" vm; then
     STATUS_MODEL_RECORD "$target" vm qga false "" "" "null" "null" \
@@ -2578,6 +2628,7 @@ CHECK_VM () {
   else
     VM=$(awk -F'"' '/^VM=/ {print $2}' "$TEMP_STATE_DIR/var")
   fi
+  if CHECK_PROXMOX_GUEST_PREFLIGHT vm "$VM"; then return 0; fi
   if declare -f STATUS_MODEL_CAPTURE_TARGET_GENERATION >/dev/null 2>&1; then
     STATUS_MODEL_CAPTURE_TARGET_GENERATION "$VM" || true
   fi

@@ -783,6 +783,21 @@ GUEST_LIFECYCLE_BEGIN() {
   GUEST_LIFECYCLE_ABORTED_TARGET=""
   GUEST_LIFECYCLE_FAILURE_CODE=""
   GUEST_LIFECYCLE_VM_TRANSPORT=""
+  if ! declare -F PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL >/dev/null 2>&1; then
+    PROXMOX_GUEST_TEMPLATE_STATE=unknown
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=runtime_unavailable
+  fi
+  if ! declare -F PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL >/dev/null 2>&1 ||
+    ! PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL "$kind" "$target"; then
+    if [[ "${PROXMOX_GUEST_TEMPLATE_STATE:-unknown}" == template ]]; then
+      GUEST_LIFECYCLE_ERROR="template_target:$kind:$target"
+      GUEST_LIFECYCLE_FAILURE_CODE=TEMPLATE_TARGET
+    else
+      GUEST_LIFECYCLE_ERROR="guest_config_unverified:$kind:$target:${PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC:-runtime_unavailable}"
+      GUEST_LIFECYCLE_FAILURE_CODE=PROXMOX_GUEST_CONFIG_UNVERIFIED
+    fi
+    return 46
+  fi
   if [[ "$started_by_job" == true ]]; then
     probe=$(PROXMOX_GUEST_WAIT_READY GUEST_LIFECYCLE_PROBE "$kind" "$target") || rc=$?
   else
@@ -985,6 +1000,24 @@ GUEST_LIFECYCLE_MUTATION_GUARD() {
       GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR"
       return 1
     }
+  if ! declare -F PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL >/dev/null 2>&1; then
+    PROXMOX_GUEST_TEMPLATE_STATE=unknown
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=runtime_unavailable
+  fi
+  if ! declare -F PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL >/dev/null 2>&1 ||
+    ! PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL "$kind" "$target"; then
+    if [[ "${PROXMOX_GUEST_TEMPLATE_STATE:-unknown}" == template ]]; then
+      GUEST_LIFECYCLE_ERROR="guest_became_template:$kind:$target"
+      GUEST_LIFECYCLE_FAILURE_CODE=TEMPLATE_TARGET
+    else
+      GUEST_LIFECYCLE_ERROR="guest_config_unverified:$kind:$target:${PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC:-runtime_unavailable}"
+      GUEST_LIFECYCLE_FAILURE_CODE=PROXMOX_GUEST_CONFIG_UNVERIFIED
+    fi
+    printf '🛑 Guest configuration for %s %s is no longer verified as an executable guest; refusing package mutation.\n' \
+      "${kind^^}" "$target" >&2
+    GUEST_LIFECYCLE_ABORT_UPDATE "$kind" "$target" "$GUEST_LIFECYCLE_ERROR"
+    return 1
+  fi
   if [[ "$required_transport" == auto && "$kind" == vm && -n "${GUEST_LIFECYCLE_VM_TRANSPORT:-}" ]]; then
     required_transport="$GUEST_LIFECYCLE_VM_TRANSPORT"
   fi
@@ -1245,6 +1278,13 @@ RUN_AUTHORIZED_VZDUMP() {
   }
   [[ "$target" =~ ^[0-9]{1,9}$ && ( "$kind" == lxc || "$kind" == vm ) ]] || return 46
   case "$mode" in snapshot|suspend|stop) ;; *) return 64 ;; esac
+  declare -F PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL >/dev/null 2>&1 || return 46
+  PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL "$kind" "$target" || {
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=${PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC:-template_or_unverified}"
+    printf 'Backup was not started for %s %s because its current Proxmox configuration is not verified as an executable guest.\n' \
+      "${kind^^}" "$target" >&2
+    return 46
+  }
   declare -F cluster_target_resolve >/dev/null 2>&1 || return 46
   cluster_target_resolve "$target" || return 46
   expected_kind=container
@@ -1278,6 +1318,10 @@ RUN_AUTHORIZED_VZDUMP() {
   vzdump_args=(vzdump "$target" --mode "$mode")
   [[ "$kind" != lxc ]] || vzdump_args+=(--notes-template "{{guestname}} - Ultimate-Updater")
   vzdump_args+=(--storage "$storage" --compress zstd)
+  PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL "$kind" "$target" || {
+    LOG_OPTIONAL_PROTECTION_DIAGNOSTIC "VZDUMP_BLOCKED target=$kind:$target reason=guest_configuration_changed"
+    return 46
+  }
   RUN_PROXMOX_COMMAND "${vzdump_args[@]}"
 }
 
@@ -1403,6 +1447,45 @@ RECORD_INTENTIONAL_SKIP() {
   UPDATE_RESULT_RECORDED=true
   UPDATE_RESULT_TARGET="$target"
   return 0
+}
+
+# Return success when the target has been handled (template skip or a
+# fail-closed configuration error), and 1 only when it is a normal guest.
+UPDATE_GUEST_TEMPLATE_PREFLIGHT() {
+  local target="$1" kind="$2" result message node
+  if declare -F PROXMOX_GUEST_TEMPLATE_CLASSIFY >/dev/null 2>&1; then
+    PROXMOX_GUEST_TEMPLATE_CLASSIFY "$kind" "$target"
+    result=$?
+  else
+    PROXMOX_GUEST_TEMPLATE_STATE=unknown
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=runtime_unavailable
+    result=46
+  fi
+  case "$result" in
+    0) return 1 ;;
+    10)
+      printf '⏩ %s %s is a Proxmox template; skipping update.\n\n' "${kind^^}" "$target"
+      RECORD_INTENTIONAL_SKIP "$target" skipped TEMPLATE_TARGET \
+        "Proxmox templates are not executable update targets." || true
+      [[ "${SINGLE_UPDATE:-false}" != true ]] || SINGLE_TARGET_EXECUTED=true
+      return 0
+      ;;
+    *)
+      message="Could not verify whether ${kind^^} $target is an executable Proxmox guest (${PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC:-unknown configuration error})."
+      printf '❌ %s No lifecycle or package operation was started.\n' "$message" >&2
+      UPDATE_FAILURE=true
+      node="${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-$(hostname -s 2>/dev/null || hostname)}}"
+      if declare -F STATUS_MODEL_UPDATE_RESULT >/dev/null 2>&1; then
+        UU_API_EXPECTED_TARGET_ID="$target" UU_API_EXPECTED_TARGET_KIND="$kind" \
+          UU_API_EXPECTED_TARGET_NODE="$node" \
+          STATUS_MODEL_UPDATE_RESULT "$target" failed 46 PROXMOX_GUEST_CONFIG_UNVERIFIED \
+            "" "" "" PROXMOX_GUEST_CONFIG_UNVERIFIED "$message" || UPDATE_FAILURE=true
+        UPDATE_RESULT_RECORDED=true
+        UPDATE_RESULT_TARGET="$target"
+      fi
+      return 0
+      ;;
+  esac
 }
 
 # Read-only capability gate.  It may inspect Proxmox configuration and the
@@ -4696,11 +4779,8 @@ CONTAINER_UPDATE_START () {
       echo -e "⏩${BL:-} Skipped LXC $CONTAINER by update filter (excluded)${CL:-}\n\n"
     elif [[ "$SINGLE_UPDATE" != true && "$ONLY" != "" ]] && ! guest_id_matches "$ONLY" "$CONTAINER"; then
       echo -e "⏩${BL:-} Skipped LXC $CONTAINER by update filter (not selected)${CL:-}\n\n"
-    elif (pct config "$CONTAINER" | grep template >/dev/null 2>&1); then
-      echo -e "⏩ ${OR:-}LXC $CONTAINER is a template - skip update${CL:-}\n\n"
-      RECORD_INTENTIONAL_SKIP "$CONTAINER" skipped TEMPLATE_TARGET "LXC templates are not update targets." || true
-      [[ "$SINGLE_UPDATE" == true ]] && SINGLE_TARGET_EXECUTED=true
-      continue
+    elif UPDATE_GUEST_TEMPLATE_PREFLIGHT "$CONTAINER" lxc; then
+      :
     else
       if [[ "${UU_API_ACTION:-}" == update ]] &&
         declare -f API_UPDATE_TARGET_IDENTITY_GUARD >/dev/null 2>&1 &&
@@ -5118,11 +5198,8 @@ VM_UPDATE_START () {
       echo -e "⏩${BL:-} Skipped VM $VM by update filter (excluded)${CL:-}\n\n"
     elif [[ "$SINGLE_UPDATE" != true && "$ONLY" != "" ]] && ! guest_id_matches "$ONLY" "$VM"; then
       echo -e "⏩${BL:-} Skipped VM $VM by update filter (not selected)${CL:-}\n\n"
-    elif (qm config "$VM" | grep template >/dev/null 2>&1); then
-      echo -e "⏩${BL:-} ${OR:-}VM $VM is a template - skip update${CL:-}\n\n"
-      RECORD_INTENTIONAL_SKIP "$VM" skipped TEMPLATE_TARGET "VM templates are not update targets." || true
-      [[ "$SINGLE_UPDATE" == true ]] && SINGLE_TARGET_EXECUTED=true
-      continue
+    elif UPDATE_GUEST_TEMPLATE_PREFLIGHT "$VM" vm; then
+      :
     elif ! QGA_CONFIG_ENABLED "$VM" &&
       ! { [[ "$vm_internal_ssh_state" -ne 1 ]] && [[ -f $LOCAL_FILES/VMs/$VM || "$vm_internal_ssh_state" -eq 0 || "$vm_internal_ssh_state" -eq 2 ]]; }; then
       echo -e "⏩${BL:-} Skipped VM $VM because, QEMU or enabled Internal SSH hasn't initialized${CL:-}\n\n"

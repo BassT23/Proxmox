@@ -10,6 +10,8 @@ mkdir -p "$WORK_DIR/local/scripts.d" "$WORK_DIR/temp"
 # All Proxmox commands, guest commands, backups, and update bodies are mocks.
 awk '/^SCRIPT_ONLY_ENABLED \(\) \{/{copy=1} /^SCRIPT_ONLY_FILES \(\) \{/{if(copy) exit} copy{print}' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/api-functions.sh"
+awk '/^UPDATE_GUEST_TEMPLATE_PREFLIGHT\(\)/ {copy=1} copy{print} copy && /^}/ {exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/api-functions.sh"
 awk '/^CONTAINER_UPDATE_START \(\) \{/{copy=1} /^# Container Update$/{if(copy) exit} copy{print}' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/container-start.sh"
 awk '/^VM_UPDATE_START \(\) \{/{copy=1} /^UPDATE_VM \(\) \{/{if(copy) exit} copy{print}' \
@@ -35,6 +37,7 @@ STOPPED_CONTAINER=true RUNNING_CONTAINER=true
 STOPPED_VM=true RUNNING_VM=true
 USE_INTERNAL_TARGET_SELECTION=false
 UPDATE_FAILURE=false
+declare -A UPDATE_TARGET_APT_MUTATION_UNVERIFIED=()
 mkdir -p "$TEMP_STATE_DIR"
 
 # The production lifecycle functions now require the mandatory invalidation
@@ -43,6 +46,7 @@ mkdir -p "$TEMP_STATE_DIR"
 REQUIRE_PACKAGE_DATA_INVALIDATION() { return 0; }
 MARK_PACKAGE_DATA_INVALIDATED() { return 0; }
 MARK_PACKAGE_DATA_MUTATION_COMPLETE() { return 0; }
+GUEST_APT_MUTATION_COMPLETION_UNVERIFIED() { return 0; }
 GUEST_LIFECYCLE_BEGIN() {
   GUEST_LIFECYCLE_KIND=$1 GUEST_LIFECYCLE_TARGET=$2
   GUEST_LIFECYCLE_ORIGINAL_STATE=$3 GUEST_LIFECYCLE_STARTED_BY_JOB=$4
@@ -52,6 +56,11 @@ GUEST_LIFECYCLE_BEGIN() {
 GUEST_LIFECYCLE_ASSERT_OPERATIONAL() { GUEST_LIFECYCLE_ERROR=''; return 0; }
 GUEST_LIFECYCLE_ABORT_UPDATE() { GUEST_LIFECYCLE_ABORTED_TARGET=$2; return 0; }
 GUEST_LIFECYCLE_MAY_RESTORE_STOPPED() { [[ "${GUEST_LIFECYCLE_ORIGINAL_STATE:-}" == stopped ]]; }
+PROXMOX_GUEST_TEMPLATE_CLASSIFY() {
+  PROXMOX_GUEST_TEMPLATE_STATE=normal PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=''
+  return 0
+}
+RECORD_INTENTIONAL_SKIP() { return 0; }
 RESTORE_STOPPED_LXC() { RUN_PROXMOX_COMMAND pct shutdown "$1"; }
 RESTORE_STOPPED_VM() { RUN_PROXMOX_COMMAND qm shutdown "$1"; }
 

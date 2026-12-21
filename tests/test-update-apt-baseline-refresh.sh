@@ -172,6 +172,11 @@ source "$SOURCE_DIR/retry-functions.sh"
 source "$SOURCE_DIR/guest-internet-functions.sh"
 source "$SOURCE_DIR/apt-mutation-functions.sh"
 source "$SOURCE_DIR/update-container.sh"
+PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL() {
+  PROXMOX_GUEST_TEMPLATE_STATE=normal
+  PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=""
+  return 0
+}
 GUEST_LIFECYCLE_PROBE() { printf 'UU_GUEST_READY|linux-non-systemd|fixture-boot\n'; }
 
 UPDATE_CONTAINER 928

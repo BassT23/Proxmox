@@ -45,6 +45,7 @@ CHECK_RECONCILE_EXISTING_TASK() {
 }
 CHECK_REMOTE_TARGET_PHASE() { :; }
 CHECK_RECORD_LIFECYCLE_FAILURE() { record "lifecycle-failure $*"; return 1; }
+CHECK_PROXMOX_GUEST_PREFLIGHT() { PROXMOX_GUEST_TEMPLATE_STATE=normal; return 1; }
 guest_id_matches() { return 1; }
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 WAIT_FOR_BOOTUP_LXC() { return 0; }

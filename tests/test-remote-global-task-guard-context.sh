@@ -134,6 +134,8 @@ PROXMOX_TASK_TARGET_NO_COMPETING_TASKS() { [[ "${MOCK_COMPETING:-false}" != true
 timeout() {
   shift
   case "$1 $2" in
+    'pct config') printf 'hostname: fixture\n' ;;
+    'qm config') printf 'name: fixture\n' ;;
     'pct status') printf '%s\n' "${MOCK_PVE_STATE:-status: running}" ;;
     'qm status') printf '%s\n' "${MOCK_PVE_STATE:-status: running}" ;;
     *) command "$@" ;;

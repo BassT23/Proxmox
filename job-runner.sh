@@ -3687,11 +3687,34 @@ reboot_probe_vm_ssh() {
   REBOOT_GUEST_PROBE_OUTPUT="$output"
 }
 
+reboot_guest_template_guard() {
+  local kind="$1" target="$2" config="$3" rc
+  if ! declare -F PROXMOX_GUEST_TEMPLATE_PARSE_CONFIG >/dev/null 2>&1; then
+    PROXMOX_GUEST_TEMPLATE_STATE=unknown
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=runtime_unavailable
+    return 44
+  fi
+  PROXMOX_GUEST_TEMPLATE_PARSE_CONFIG "$kind" "$target" "$config"
+  rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    10) return 10 ;;
+    *) return 46 ;;
+  esac
+}
+
 reboot_guest_probe() {
   local target="$1" kind="$2" local_target="$3" host="$4" user="$5" port="$6" identity="$7"
-  local script command_text quoted output rc=0 is_windows=false encoded qga_json
+  local script command_text quoted output rc=0 is_windows=false encoded qga_json guest_config
   script=$(PROXMOX_GUEST_LIFECYCLE_PROBE_SCRIPT) || return 44
   if [[ "$kind" == lxc ]]; then
+    if ! reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "pct config $target"; then
+      PROXMOX_GUEST_TEMPLATE_STATE=unknown
+      PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=config_read_failed
+      return 46
+    fi
+    guest_config="$REBOOT_PVE_OUTPUT"
+    reboot_guest_template_guard lxc "$target" "$guest_config" || return $?
     reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "pct status $target" || return 44
     [[ "$REBOOT_PVE_OUTPUT" == 'status: running' ]] || return 41
     quoted=$(reboot_shell_quote "$script") || return $?
@@ -3699,10 +3722,16 @@ reboot_guest_probe() {
     reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "$command_text" || return 44
     output="$REBOOT_PVE_OUTPUT"
   else
+    if ! reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "qm config $target"; then
+      PROXMOX_GUEST_TEMPLATE_STATE=unknown
+      PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=config_read_failed
+      return 46
+    fi
+    guest_config="$REBOOT_PVE_OUTPUT"
+    reboot_guest_template_guard vm "$target" "$guest_config" || return $?
+    [[ "$guest_config" =~ ostype:[[:space:]]*win ]] && is_windows=true
     reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "qm status $target" || return 44
     [[ "$REBOOT_PVE_OUTPUT" == 'status: running' ]] || return 41
-    reboot_run_pve_command "$local_target" "$host" "$user" "$port" "$identity" "qm config $target" || return 44
-    [[ "$REBOOT_PVE_OUTPUT" =~ ostype:[[:space:]]*win ]] && is_windows=true
     if [[ -f "$LOCAL_FILES/VMs/$target" ]] && declare -F INTERNAL_SSH_TARGET_STATE >/dev/null 2>&1 &&
       INTERNAL_SSH_TARGET_STATE vm "$target"; then
       if [[ "$is_windows" == true ]]; then encoded=$(reboot_windows_probe_encoded) || return 44; script="$encoded"; fi
@@ -3925,6 +3954,19 @@ run_reboot_job() {
       :
     else
       exit_code=$?
+      if [[ "$exit_code" == 10 && "${PROXMOX_GUEST_TEMPLATE_STATE:-}" == template ]]; then
+        UU_JOB_TYPE=reboot write_state "$unit" "$target" skipped "$started" "$(now)" 10 \
+          "TEMPLATE_TARGET: $kind $target is a Proxmox template; no reboot was issued" || true
+        printf '⏩ Reboot skipped: %s %s is a Proxmox template.\n' "${kind^^}" "$target"
+        return 0
+      fi
+      if [[ "$exit_code" == 46 && "${PROXMOX_GUEST_TEMPLATE_STATE:-}" == unknown ]]; then
+        UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" 46 \
+          "PROXMOX_GUEST_CONFIG_UNVERIFIED: no reboot was issued (${PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC:-unknown configuration error})" || true
+        printf 'Guest reboot was not started because the Proxmox configuration of %s %s could not be verified.\n' \
+          "${kind^^}" "$target" >&2
+        return 46
+      fi
       UU_JOB_TYPE=reboot write_state "$unit" "$target" failed "$started" "$(now)" "${exit_code:-44}" \
         "Guest reboot cannot be verified before start; no reboot was issued" || true
       printf 'Guest reboot was not started because a reliable pre-reboot boot marker and readiness probe are unavailable.\n' >&2

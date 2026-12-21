@@ -41,6 +41,121 @@ VM_IS_WINDOWS() {
   [[ "$ostype" =~ ^win ]]
 }
 
+# Parse only the active Proxmox guest configuration. Snapshot sections begin
+# with a bracketed section header; properties in those historical sections do
+# not describe the current guest. A missing template property is the normal
+# Proxmox default, while duplicate or malformed active values are ambiguous.
+PROXMOX_GUEST_TEMPLATE_PARSE_CONFIG() {
+  local kind="$1" target="$2" config="$3" line value
+  local in_snapshot=false saw_active_setting=false template_count=0 template_value=""
+  PROXMOX_GUEST_TEMPLATE_STATE=unknown
+  PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=""
+  [[ "$target" =~ ^[0-9]{1,9}$ && ( "$kind" == lxc || "$kind" == vm ) ]] || {
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=invalid_guest_identity
+    return 46
+  }
+  [[ -n "$config" ]] || {
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=empty_guest_config
+    return 46
+  }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    if [[ "$line" =~ ^\[[^][]+\][[:space:]]*$ ]]; then
+      in_snapshot=true
+      continue
+    elif [[ "$line" =~ ^\[ ]]; then
+      PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=malformed_config_section
+      return 46
+    fi
+    [[ "$in_snapshot" == true ]] && continue
+    if [[ "$line" =~ ^[[:space:]]*[A-Za-z][A-Za-z0-9_-]*[[:space:]]*: ]]; then
+      saw_active_setting=true
+    fi
+    # Proxmox configuration keys start in column zero. Indented text can be a
+    # continuation of a description and must never be treated as a property.
+    if [[ "$line" =~ ^template:[[:space:]]*(.*)$ ]]; then
+      template_count=$((template_count + 1))
+      value="${BASH_REMATCH[1]}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      template_value="$value"
+    fi
+  done <<< "$config"
+  [[ "$saw_active_setting" == true ]] || {
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=active_config_missing
+    return 46
+  }
+  (( template_count <= 1 )) || {
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=ambiguous_template_property
+    return 46
+  }
+  if (( template_count == 0 )); then
+    PROXMOX_GUEST_TEMPLATE_STATE=normal
+    return 0
+  fi
+  case "$template_value" in
+    0) PROXMOX_GUEST_TEMPLATE_STATE=normal; return 0 ;;
+    1) PROXMOX_GUEST_TEMPLATE_STATE=template; return 10 ;;
+    *) PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=invalid_template_property; return 46 ;;
+  esac
+}
+
+# Return 0 for a normal guest, 10 for a confirmed template and 46 when the
+# native configuration cannot be read or safely interpreted. Do not pipe the
+# config command: its own exit status is part of the safety decision.
+PROXMOX_GUEST_TEMPLATE_CLASSIFY() {
+  local kind="$1" target="$2" command_name config
+  # shellcheck disable=SC2034 # This is the function's documented caller-visible classification result.
+  PROXMOX_GUEST_TEMPLATE_STATE=unknown
+  PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=""
+  [[ "$target" =~ ^[0-9]{1,9}$ && ( "$kind" == lxc || "$kind" == vm ) ]] || {
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=invalid_guest_identity
+    return 46
+  }
+  command_name=pct
+  [[ "$kind" != vm ]] || command_name=qm
+  if ! config=$(timeout 10 "$command_name" config "$target" 2>/dev/null); then
+    PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC=config_read_failed
+    return 46
+  fi
+  PROXMOX_GUEST_TEMPLATE_PARSE_CONFIG "$kind" "$target" "$config"
+}
+
+PROXMOX_GUEST_TEMPLATE_REQUIRE_NORMAL() {
+  PROXMOX_GUEST_TEMPLATE_CLASSIFY "$1" "$2"
+  [[ "$?" -eq 0 ]]
+}
+
+# A narrow backstop for Proxmox operations invoked through the shared task
+# wrappers. The normal outer selection path records templates as intentional
+# skips; this catches a config change immediately before the operation.
+PROXMOX_GUEST_TEMPLATE_GUARD_COMMAND() {
+  local kind="" target="" verb="${2:-}" rc
+  [[ "${1:-}" == pct || "${1:-}" == qm ]] || return 0
+  case "$verb" in
+    start|resume|shutdown|stop|reboot|snapshot|delsnapshot|push|fstrim)
+      target="${3:-}"
+      [[ "$target" =~ ^[0-9]{1,9}$ ]] || return 0
+      [[ "$1" != qm ]] || kind=vm
+      [[ "$1" != pct ]] || kind=lxc
+      ;;
+    *) return 0 ;;
+  esac
+  PROXMOX_GUEST_TEMPLATE_CLASSIFY "$kind" "$target"
+  rc=$?
+  if [[ "$rc" -eq 0 ]]; then return 0; fi
+  if [[ "$rc" -eq 10 ]]; then
+    PROXMOX_TASK_LAST_DIAGNOSTIC="template_target:$kind:$target"
+    printf 'Proxmox operation refused: %s %s is a template.\n' "${kind^^}" "$target" >&2
+  else
+    PROXMOX_TASK_LAST_DIAGNOSTIC="guest_config_unverified:$kind:$target:${PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC:-unknown}"
+    printf 'Proxmox operation refused: could not verify the current configuration of %s %s (%s).\n' \
+      "${kind^^}" "$target" "${PROXMOX_GUEST_TEMPLATE_DIAGNOSTIC:-unknown}" >&2
+  fi
+  return 46
+}
+
 PROXMOX_TASK_REMOTE_CHECK_PHASE() {
   [[ "${UU_REMOTE_TARGET_CHECK_DIAGNOSTICS:-false}" == true ]] || return 0
   declare -F STATUS_MODEL_DIAGNOSTIC >/dev/null 2>&1 || return 0
@@ -2062,6 +2177,10 @@ RUN_PROXMOX_COMMAND() {
   local command_rc filter_rc task_rc upid_file="" task_required=false
   local task_kind="" task_target="" debug="${DEBUG:-false}"
   local -a pipeline_rc=()
+  if ! PROXMOX_GUEST_TEMPLATE_GUARD_COMMAND "$@"; then
+    PROXMOX_TASK_LAST_STATE=guest_template_guard_blocked
+    return 46
+  fi
   PROXMOX_TASK_CONTEXT "$@" || true
   task_required="${PROXMOX_TASK_REQUIRED:-false}"
   task_kind="${PROXMOX_TASK_KIND:-}"
@@ -2118,6 +2237,11 @@ RUN_PROXMOX_COMMAND() {
 
 RUN_PROXMOX_CAPTURE() {
   local rc task_rc upid_file="" line task_required=false task_kind="" task_target=""
+  if ! PROXMOX_GUEST_TEMPLATE_GUARD_COMMAND "$@"; then
+    PROXMOX_TASK_LAST_STATE=guest_template_guard_blocked
+    PROXMOX_CAPTURE_OUTPUT="${PROXMOX_TASK_LAST_DIAGNOSTIC:-guest_template_guard_blocked}"
+    return 46
+  fi
   PROXMOX_TASK_CONTEXT "$@" || true
   task_required="${PROXMOX_TASK_REQUIRED:-false}"
   task_kind="${PROXMOX_TASK_KIND:-}"
