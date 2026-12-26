@@ -521,7 +521,7 @@ PY
 }
 
 resolve_target_kind() {
-  local target="$1" proxmox_kind="" inventory_kind=false cluster_rc
+  local target="$1" proxmox_kind="" inventory_kind=false cluster_rc reconcile_kind
   RESOLVED_TARGET_KIND=""
   RESOLVED_TARGET_NODE=""
   RESOLVED_TARGET_HOST=""
@@ -540,6 +540,16 @@ resolve_target_kind() {
       RESOLVED_TARGET_HOST="$CLUSTER_TARGET_HOST"
       RESOLVED_TARGET_LOCAL="$CLUSTER_TARGET_LOCAL"
       RESOLVED_TARGET_KIND="$CLUSTER_TARGET_KIND"
+      reconcile_kind="$RESOLVED_TARGET_KIND"
+      [[ "$reconcile_kind" != container ]] || reconcile_kind=lxc
+      if [[ "$reconcile_kind" == vm || "$reconcile_kind" == lxc ]] &&
+        declare -F STATUS_MODEL_RECONCILE_GUEST_OWNER >/dev/null 2>&1; then
+        if ! STATUS_MODEL_RECONCILE_GUEST_OWNER "$target" "$reconcile_kind" "$RESOLVED_TARGET_NODE"; then
+          printf 'ultimate-updater: current owner for guest %s could not be safely reconciled (%s).\n' \
+            "$target" "${STATUS_MODEL_LAST_OWNER_RECONCILIATION:-owner_unverified}" >&2
+          return 46
+        fi
+      fi
       printf '%s\n' "$CLUSTER_TARGET_KIND"
       return 0
     fi

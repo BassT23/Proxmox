@@ -169,7 +169,7 @@ PROXMOX_TASK_REMOTE_CHECK_PHASE() {
 PROXMOX_TASK_GUARD_PREPARE() {
   local kind="$1" target="$2" verb="$3" owner operation original_state="unknown" original_boot_marker="" status=""
   local mutation_key mutation_operation="" lxc_operation="" vm_operation="" caller_task_operation=""
-  owner="${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}"
+  owner="${PROXMOX_TASK_OWNER_NODE:-${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-${STATUS_MODEL_NODE:-}}}}"
   [[ -n "$owner" ]] || owner=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
   [[ "$owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ && "$target" =~ ^[0-9]{1,9}$ ]] || return 1
   # A package mutation reservation is the authoritative operation for a PVE
@@ -532,6 +532,9 @@ try:
         record = matches[0]
         if record.get("type") != kind or record.get("node") != owner:
             raise ValueError("controller_snapshot_identity_mismatch")
+        owner_generation = record.get("owner_generation", 0)
+        if type(owner_generation) is not int or owner_generation < 0:
+            raise ValueError("controller_snapshot_owner_generation_invalid")
         if (record.get("generation_present") is not True or
                 type(record.get("generation")) is not int or record.get("generation") < 0):
             raise ValueError("controller_snapshot_generation_invalid")
@@ -558,6 +561,9 @@ try:
             if record.get("type") != kind or record.get("node") != owner: raise ValueError("controller_snapshot_identity_mismatch")
         elif record.get("type") not in (kind, "guest") or record.get("node") != owner:
             raise ValueError("controller_snapshot_identity_mismatch")
+        owner_generation=record.get("owner_generation",0)
+        if type(owner_generation) is not int or owner_generation < 0:
+            raise ValueError("controller_snapshot_owner_generation_invalid")
         active=record.get("package_mutation_in_progress", False)
         if type(active) is not bool: raise ValueError("controller_snapshot_mutation_state_invalid")
         if operation_mismatch == "true":
@@ -2173,6 +2179,38 @@ PROXMOX_FILTER_TASK_OUTPUT() {
   done
 }
 
+# Re-resolve the canonical owner immediately before a task-producing Proxmox
+# command. This is a per-target preflight: an external migration between an
+# earlier selection and this operation must not send a lifecycle/snapshot/
+# backup task to the former owner.
+PROXMOX_TASK_VERIFY_CURRENT_OWNER() {
+  local kind="$1" target="$2" expected_owner current_kind current_owner
+  expected_owner="${UU_PROXMOX_TASK_OWNER_NODE:-${CLUSTER_TARGET_NODE:-}}"
+  PROXMOX_TASK_LAST_DIAGNOSTIC="cluster_owner_unverified"
+  declare -F cluster_target_resolve >/dev/null 2>&1 || return 46
+  cluster_target_resolve "$target" || return 46
+  current_kind="$CLUSTER_TARGET_KIND"
+  [[ "$current_kind" != container ]] || current_kind=lxc
+  current_owner="$CLUSTER_TARGET_NODE"
+  [[ "$kind" == guest ]] && kind="$current_kind"
+  [[ "$kind" == "$current_kind" ]] || {
+    PROXMOX_TASK_LAST_DIAGNOSTIC="guest_type_changed"
+    return 46
+  }
+  if [[ -n "$expected_owner" && "$expected_owner" != "$current_owner" ]]; then
+    PROXMOX_TASK_LAST_DIAGNOSTIC="current_owner_changed"
+    return 46
+  fi
+  if declare -F cluster_target_owner_ready >/dev/null 2>&1 &&
+    ! cluster_target_owner_ready "$target" "$current_kind" "$current_owner"; then
+    PROXMOX_TASK_LAST_DIAGNOSTIC="${CLUSTER_TARGET_OWNER_DIAGNOSTIC:-owner_not_ready}"
+    return 46
+  fi
+  PROXMOX_TASK_KIND="$current_kind"
+  PROXMOX_TASK_OWNER_NODE="$current_owner"
+  return 0
+}
+
 RUN_PROXMOX_COMMAND() {
   local command_rc filter_rc task_rc upid_file="" task_required=false
   local task_kind="" task_target="" debug="${DEBUG:-false}"
@@ -2185,6 +2223,18 @@ RUN_PROXMOX_COMMAND() {
   task_required="${PROXMOX_TASK_REQUIRED:-false}"
   task_kind="${PROXMOX_TASK_KIND:-}"
   task_target="${PROXMOX_TASK_TARGET:-}"
+  PROXMOX_TASK_OWNER_NODE=""
+  if [[ "$task_required" == true ]] &&
+    { [[ -n "${UU_CLUSTER_RESOURCES_JSON:-}" ]] || command -v pvesh >/dev/null 2>&1 ||
+      [[ -r /etc/pve/corosync.conf ]]; }; then
+    if ! PROXMOX_TASK_VERIFY_CURRENT_OWNER "$task_kind" "$task_target"; then
+      PROXMOX_TASK_LAST_STATE=owner_reconciliation_unverified
+      printf 'PROXMOX_TASK_SYNC target=%s:%s result=blocked reason=%s\n' \
+        "$task_kind" "$task_target" "${PROXMOX_TASK_LAST_DIAGNOSTIC:-owner_unverified}" >&2
+      return 46
+    fi
+    task_kind="$PROXMOX_TASK_KIND"
+  fi
   if [[ "$task_required" == true ]]; then
     if ! PROXMOX_TASK_GUARD_PREPARE "$task_kind" "$task_target" "${PROXMOX_TASK_VERB:-unknown}"; then
       PROXMOX_TASK_LAST_STATE=blocked_by_persistent_task_guard

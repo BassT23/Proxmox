@@ -85,6 +85,7 @@ case "${2:-}" in
     esac
     ;;
   */tasks) cat "$FIXTURE_TASKS_FILE" ;;
+  */config) printf '{}\n' ;;
   *) echo 'unexpected task API path' >&2; exit 91 ;;
 esac
 EOF
@@ -116,7 +117,8 @@ run_lxc() {
   rm -f "$WORK_DIR/lxc-probes"
   make_job "$target" "$operation"
   if FIXTURE_PROBE_MODE="$probe" FIXTURE_TASK_MODE="$task" FIXTURE_NO_UPID="$no_upid" \
-    UU_JOB_STATE_DIR="$dir" UU_LOCAL_FILES="$WORK_DIR/etc" UU_CLUSTER_TARGET_FILE="$WORK_DIR/no-cluster-target.sh" \
+    UU_JOB_STATE_DIR="$dir" UU_LOCAL_FILES="$WORK_DIR/etc" UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh" \
+    UU_CLUSTER_LOCAL_NODE=node1 UU_CLUSTER_RESOURCES_JSON="[{\"type\":\"lxc\",\"vmid\":$target,\"node\":\"node1\"}]" \
     UU_TARGET_RUNTIME_FILE="$ROOT_DIR/target-runtime.sh" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
     UU_PROXMOX_TASK_GUARD_DIR="$dir/proxmox-task-guards" UU_JOB_OPERATION_ID="$operation" \
     UU_PROXMOX_TASK_OWNER_NODE=node1 UU_PROXMOX_TASK_WAIT_TIMEOUT="$timeout" UU_PROXMOX_TASK_POLL_INTERVAL=0 \
@@ -182,7 +184,9 @@ unit=ultimate-updater-reboot-117-fixture; operation=uu-op-20261211T1200060000000
 dir="$WORK_DIR/$unit/jobs"; mkdir -p "$dir"
 printf 'schema_version=1\nunit=%s\ntarget=117\nstate=running\nstarted_at=2026-12-11T12:00:00Z\ntype=reboot\noperation_id=%s\nowner_node=node1\n' "$unit" "$operation" > "$dir/$unit.state"
 FIXTURE_PROBE_MODE=changed FIXTURE_TASK_MODE=ok UU_JOB_STATE_DIR="$dir" UU_LOCAL_FILES="$WORK_DIR/etc" \
-  UU_CLUSTER_TARGET_FILE="$WORK_DIR/no-cluster-target.sh" UU_TARGET_RUNTIME_FILE="$ROOT_DIR/target-runtime.sh" \
+  UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh" UU_CLUSTER_LOCAL_NODE=node1 \
+  UU_CLUSTER_RESOURCES_JSON='[{"type":"qemu","vmid":117,"node":"node1"}]' \
+  UU_TARGET_RUNTIME_FILE="$ROOT_DIR/target-runtime.sh" \
   UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" UU_PROXMOX_TASK_GUARD_DIR="$dir/proxmox-task-guards" \
   UU_JOB_OPERATION_ID="$operation" UU_PROXMOX_TASK_OWNER_NODE=node1 UU_PROXMOX_TASK_WAIT_TIMEOUT=2 \
   UU_PROXMOX_TASK_POLL_INTERVAL=0 DEBUG=false bash "$ROOT_DIR/job-runner.sh" run-reboot \
@@ -200,7 +204,9 @@ dir="$WORK_DIR/$unit/jobs"; mkdir -p "$dir"
 printf 'schema_version=1\nunit=%s\ntarget=118\nstate=running\nstarted_at=2026-12-11T12:00:00Z\ntype=reboot\noperation_id=%s\nowner_node=node1\n' "$unit" "$operation" > "$dir/$unit.state"
 FIXTURE_PROBE_MODE=changed FIXTURE_TASK_MODE=ok UU_JOB_STATE_DIR="$dir" UU_LOCAL_FILES="$WORK_DIR/etc" \
   UU_INTERNAL_SSH_FILE="$ROOT_DIR/internal-ssh.sh" UU_INTERNAL_SSH_CONFIG_FILE="$WORK_DIR/etc/internal-ssh.conf" \
-  UU_CLUSTER_TARGET_FILE="$WORK_DIR/no-cluster-target.sh" UU_TARGET_RUNTIME_FILE="$ROOT_DIR/target-runtime.sh" \
+  UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh" UU_CLUSTER_LOCAL_NODE=node1 \
+  UU_CLUSTER_RESOURCES_JSON='[{"type":"qemu","vmid":118,"node":"node1"}]' \
+  UU_TARGET_RUNTIME_FILE="$ROOT_DIR/target-runtime.sh" \
   UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" UU_PROXMOX_TASK_GUARD_DIR="$dir/proxmox-task-guards" \
   UU_JOB_OPERATION_ID="$operation" UU_PROXMOX_TASK_OWNER_NODE=node1 UU_PROXMOX_TASK_WAIT_TIMEOUT=2 \
   UU_PROXMOX_TASK_POLL_INTERVAL=0 DEBUG=false bash "$ROOT_DIR/job-runner.sh" run-reboot \
@@ -233,9 +239,11 @@ operation=uu-op-20261211T120007250000000-123-23
 guard_dir="$WORK_DIR/competing/proxmox-task-guards"; mkdir -p "$guard_dir"
 UU_JOB_STATE_DIR="$WORK_DIR/competing" UU_PROXMOX_TASK_GUARD_DIR="$guard_dir" \
   UU_PROXMOX_TASK_OWNER_NODE=node1 UU_PROXMOX_TASK_OPERATION_ID="$operation" \
+  UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh" UU_CLUSTER_LOCAL_NODE=node1 \
+  UU_CLUSTER_RESOURCES_JSON='[{"type":"lxc","vmid":123,"node":"node1"}]' \
   GUEST_LIFECYCLE_KIND=lxc GUEST_LIFECYCLE_TARGET=123 GUEST_LIFECYCLE_ORIGINAL_STATE=running \
   GUEST_LIFECYCLE_BOOT_MARKER=lxc-a UU_PROXMOX_TASK_ORIGINAL_BOOT_MARKER=lxc-a \
-  bash -c '. "$1/target-runtime.sh"; GUEST_LIFECYCLE_KIND=lxc; GUEST_LIFECYCLE_TARGET=123; \
+  bash -c '. "$1/cluster-target.sh"; . "$1/target-runtime.sh"; GUEST_LIFECYCLE_KIND=lxc; GUEST_LIFECYCLE_TARGET=123; \
     GUEST_LIFECYCLE_ORIGINAL_STATE=running; GUEST_LIFECYCLE_BOOT_MARKER=lxc-a; \
     RUN_PROXMOX_COMMAND pct reboot 123' _ "$ROOT_DIR" > "$WORK_DIR/123.out" 2>&1
 guard="$guard_dir/target-123.json"
@@ -256,8 +264,10 @@ guard_dir="$WORK_DIR/sigterm/proxmox-task-guards"
 mkdir -p "$guard_dir"
 FIXTURE_BLOCK_TASK=true UU_JOB_STATE_DIR="$WORK_DIR/sigterm" UU_PROXMOX_TASK_GUARD_DIR="$guard_dir" \
   UU_PROXMOX_TASK_OWNER_NODE=node1 UU_PROXMOX_TASK_OPERATION_ID="$operation" \
+  UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh" UU_CLUSTER_LOCAL_NODE=node1 \
+  UU_CLUSTER_RESOURCES_JSON='[{"type":"lxc","vmid":122,"node":"node1"}]' \
   UU_PROXMOX_TASK_WAIT_TIMEOUT=10 UU_PROXMOX_TASK_POLL_INTERVAL=0 \
-  bash -c 'source "$1/target-runtime.sh"; GUEST_LIFECYCLE_KIND=lxc; GUEST_LIFECYCLE_TARGET=122; \
+  bash -c 'source "$1/cluster-target.sh"; source "$1/target-runtime.sh"; GUEST_LIFECYCLE_KIND=lxc; GUEST_LIFECYCLE_TARGET=122; \
     GUEST_LIFECYCLE_ORIGINAL_STATE=running; GUEST_LIFECYCLE_BOOT_MARKER=lxc-a; \
     UU_PROXMOX_TASK_ORIGINAL_BOOT_MARKER=lxc-a; RUN_PROXMOX_COMMAND pct reboot 122' \
   _ "$ROOT_DIR" > "$WORK_DIR/sigterm.out" 2>&1 &

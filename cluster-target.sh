@@ -197,6 +197,70 @@ print("\t".join((target, kind, node, name)))
     CLUSTER_TARGET_NAME CLUSTER_TARGET_HOST CLUSTER_TARGET_LOCAL
 }
 
+# Confirm that the resolved owner currently exposes the expected guest
+# configuration and has no active PVE task for that VMID.  The cluster
+# resource list is authoritative for ownership; this second lookup makes sure
+# the owner itself confirms the typed guest and rejects the transient config
+# lock Proxmox uses during lifecycle/migration work.
+cluster_target_owner_ready() {
+  local target="${1:-}" kind="${2:-}" node="${3:-}" config_path task_json config_json
+  CLUSTER_TARGET_OWNER_DIAGNOSTIC=invalid_request
+  [[ "$target" =~ ^[0-9]{1,9}$ && "$node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || return 2
+  case "$kind" in
+    vm) config_path="/nodes/$node/qemu/$target/config" ;;
+    lxc) config_path="/nodes/$node/lxc/$target/config" ;;
+    *) return 2 ;;
+  esac
+  command -v pvesh >/dev/null 2>&1 || { CLUSTER_TARGET_OWNER_DIAGNOSTIC=proxmox_api_unavailable; return 5; }
+  config_json=$(pvesh get "$config_path" --output-format json 2>/dev/null) || {
+    CLUSTER_TARGET_OWNER_DIAGNOSTIC=owner_config_unavailable
+    return 5
+  }
+  local config_state
+  config_state=$(python3 -c '
+import json, sys
+try:
+    value = json.loads(sys.stdin.read())
+except (ValueError, TypeError):
+    raise SystemExit(1)
+if not isinstance(value, dict):
+    raise SystemExit(1)
+lock = value.get("lock")
+if lock not in (None, ""):
+    print("locked")
+else:
+    print("ready")
+' <<< "$config_json") || { CLUSTER_TARGET_OWNER_DIAGNOSTIC=owner_config_invalid; return 1; }
+  [[ "$config_state" == ready ]] || { CLUSTER_TARGET_OWNER_DIAGNOSTIC=owner_lifecycle_lock_present; return 1; }
+  task_json=$(pvesh get "/nodes/$node/tasks" --vmid "$target" --source active \
+    --output-format json 2>/dev/null) || {
+    CLUSTER_TARGET_OWNER_DIAGNOSTIC=owner_task_list_unavailable
+    return 5
+  }
+  local task_state
+  task_state=$(python3 -c '
+import json, sys
+try:
+    value = json.loads(sys.stdin.read())
+except (ValueError, TypeError):
+    raise SystemExit(1)
+if isinstance(value, dict):
+    for key in ("data", "tasks", "items"):
+        if key in value:
+            value = value[key]
+            break
+if not isinstance(value, list):
+    raise SystemExit(1)
+# The API request is filtered to the exact VMID and active source. Any row is
+# therefore a competing task; malformed data is not treated as an empty list.
+print("active" if value else "clear")
+' <<< "$task_json") || { CLUSTER_TARGET_OWNER_DIAGNOSTIC=owner_task_list_invalid; return 1; }
+  [[ "$task_state" == clear ]] || { CLUSTER_TARGET_OWNER_DIAGNOSTIC=active_owner_task; return 1; }
+  # shellcheck disable=SC2034 # Read by status-model.sh after the sourced helper returns.
+  CLUSTER_TARGET_OWNER_DIAGNOSTIC=verified
+  return 0
+}
+
 cluster_target_api_identity_matches() {
   local target="$1" expected_kind="$2" expected_node="$3" expected_local="$4"
   cluster_target_resolve "$target" || return $?

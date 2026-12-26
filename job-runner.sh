@@ -523,7 +523,7 @@ remote_reconciliation_context_valid() {
 
 write_remote_ref() {
   local unit="$1" target="$2" owner_node="$3" owner_host="$4" port="$5"
-  local workspace="${6:-}" operation_id="${7:-}" status_scope="${8:-}" selected_targets="${9:-}" file temp
+  local workspace="${6:-}" operation_id="${7:-}" status_scope="${8:-}" selected_targets="${9:-}" file temp owner_generation=""
   valid_unit "$unit" || return 2
   valid_target "$target" || return 2
   valid_remote_value "$owner_node" || return 2
@@ -546,6 +546,35 @@ write_remote_ref() {
   elif [[ "$target" =~ ^[0-9]+$ ]]; then
     status_scope=single
   fi
+  if [[ "$target" =~ ^[0-9]+$ ]]; then
+    # Legacy references without an owner epoch remain readable, but cannot
+    # project last_update after a possible A -> B -> A owner transition.
+    owner_generation=$(python3 - "$STATUS_MODEL_FILE" "$target" "$owner_node" "$operation_id" <<'PY'
+import json
+import sys
+
+path, target_id, owner_node, operation_id = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        records = json.load(source).get("targets")
+except (OSError, ValueError, TypeError, AttributeError):
+    raise SystemExit(1)
+if not isinstance(records, list):
+    raise SystemExit(1)
+matches = [item for item in records if isinstance(item, dict) and str(item.get("id")) == target_id]
+if len(matches) != 1:
+    raise SystemExit(1)
+record = matches[0]
+generation = record.get("owner_generation", 0)
+if (record.get("type") not in {"lxc", "vm"} or record.get("node") != owner_node or
+        type(generation) is not int or generation < 0 or
+        record.get("package_mutation_in_progress") is not True or
+        not operation_id or record.get("package_mutation_operation_id") != operation_id):
+    raise SystemExit(1)
+print(generation)
+PY
+) || owner_generation=""
+  fi
   mkdir -p "$REMOTE_REF_DIR" || return 1
   chmod 0755 "$REMOTE_REF_DIR" || return 1
   file=$(remote_ref_file "$unit")
@@ -563,6 +592,7 @@ write_remote_ref() {
     [[ -z "$operation_id" ]] || printf 'operation_id=%s\n' "$operation_id"
     [[ -z "$status_scope" ]] || printf 'status_scope=%s\n' "$status_scope"
     [[ -z "$selected_targets" ]] || printf 'selected_targets=%s\n' "$selected_targets"
+    [[ -z "$owner_generation" ]] || printf 'owner_generation=%s\n' "$owner_generation"
   } > "$temp" || return 1
   chmod 0644 "$temp" || return 1
   mv -f -- "$temp" "$file"
@@ -1714,14 +1744,25 @@ cached_local_state_line() {
 
 sync_remote_last_update() {
   local target="$1" state="$2" finished="$3" exit_code="$4"
-  local status_target="$target" expected_node=""
+  local status_target="$target" expected_node="" expected_owner_generation="" ref_file=""
   local status_file="${UU_STATUS_MODEL_FILE:-/etc/ultimate-updater/status.json}"
   local status_lock_file="${status_file}.lock" status_lock_fd
   [[ "$state" == completed || "$state" == completed_with_warnings || "$state" == skipped || "$state" == failed || "$state" == interrupted ]] || return 0
   if [[ "$target" =~ ^node-([A-Za-z0-9][A-Za-z0-9_.-]*)$ ]]; then
     expected_node="${BASH_REMATCH[1]}"
     status_target="host:$expected_node"
-  elif [[ ! "$target" =~ ^[0-9]+$ ]]; then
+  elif [[ "$target" =~ ^[0-9]+$ ]]; then
+    ref_file="${5:-}"
+    if [[ -n "$ref_file" && -f "$ref_file" && ! -L "$ref_file" ]]; then
+      expected_node=$(awk -F= '$1 == "owner_node" {sub(/^[^=]*=/, ""); print; exit}' "$ref_file")
+      expected_owner_generation=$(awk -F= '$1 == "owner_generation" {sub(/^[^=]*=/, ""); print; exit}' "$ref_file")
+    fi
+    if [[ -z "$ref_file" || ! "$expected_node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ||
+          ! "$expected_owner_generation" =~ ^[0-9]+$ ]]; then
+      printf 'REMOTE_LAST_UPDATE_REJECTED target=%s reason=owner_generation_missing\n' "$target" >&2
+      return 0
+    fi
+  else
     return 0
   fi
   [[ "$exit_code" =~ ^[0-9]+$ ]] || exit_code=1
@@ -1731,13 +1772,14 @@ sync_remote_last_update() {
     return 1
   fi
   python3 - "$status_file" \
-    "$status_target" "$expected_node" "$state" "$finished" "$exit_code" <<'PY'
+    "$status_target" "$expected_node" "$expected_owner_generation" \
+    "$state" "$finished" "$exit_code" <<'PY'
 import json
 import os
 import sys
 import tempfile
 
-status_file, target_id, expected_node, job_state, finished, exit_code = sys.argv[1:]
+status_file, target_id, expected_node, expected_owner_generation, job_state, finished, exit_code = sys.argv[1:]
 try:
     with open(status_file, encoding="utf-8") as source:
         payload = json.load(source)
@@ -1752,8 +1794,16 @@ record = next((item for item in targets
                if isinstance(item, dict) and str(item.get("id")) == target_id), None)
 if record is None:
     raise SystemExit(0)
-if expected_node and (record.get("type") != "host" or record.get("node") != expected_node):
-    raise SystemExit(0)
+if target_id.startswith("host:"):
+    if record.get("type") != "host" or record.get("node") != expected_node:
+        raise SystemExit(0)
+else:
+    owner_generation = record.get("owner_generation", 0)
+    if (record.get("type") not in {"lxc", "vm"} or record.get("node") != expected_node or
+            type(owner_generation) is not int or owner_generation < 0 or
+            str(owner_generation) != expected_owner_generation):
+        print(f"REMOTE_LAST_UPDATE_REJECTED target={target_id} reason=owner_generation_changed", file=sys.stderr)
+        raise SystemExit(0)
 
 last_update = record.get("last_update")
 if not isinstance(last_update, dict):
@@ -4339,7 +4389,7 @@ list_jobs() {
         refresh_ref=$(remote_ref_file "$unit")
         if [[ "$(state_value "$refresh_ref" status_refresh)" == "done" ]] &&
           remote_ref_sync_last_update_allowed "$unit"; then
-          sync_remote_last_update "$target" "$remote_status" "$remote_finished" "$remote_exit" || true
+          sync_remote_last_update "$target" "$remote_status" "$remote_finished" "$remote_exit" "$refresh_ref" || true
         fi
       fi
       printf '%s\n' "$remote_state"
@@ -4358,7 +4408,7 @@ list_jobs() {
     refresh_ref=$(remote_ref_file "$unit")
     if [[ "$(state_value "$refresh_ref" status_refresh)" == "done" ]] &&
       remote_ref_sync_last_update_allowed "$unit"; then
-      sync_remote_last_update "$remote_target" "$remote_status" "$remote_finished" "$remote_exit" || true
+      sync_remote_last_update "$remote_target" "$remote_status" "$remote_finished" "$remote_exit" "$refresh_ref" || true
     fi
   done
 }
@@ -4523,7 +4573,7 @@ reconcile_remote_job() {
     refresh_ref=$(remote_ref_file "$unit")
     if [[ "$(state_value "$refresh_ref" status_refresh)" == "done" ]] &&
       remote_ref_sync_last_update_allowed "$unit"; then
-      sync_remote_last_update "$remote_target" "$remote_status" "$remote_finished" "$remote_exit" || true
+      sync_remote_last_update "$remote_target" "$remote_status" "$remote_finished" "$remote_exit" "$refresh_ref" || true
     fi
   fi
 }

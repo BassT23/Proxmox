@@ -123,16 +123,20 @@ awk '/^sync_remote_last_update\(\) \{/{capture=1} capture && /^remote_log\(\)/{e
   "$ROOT_DIR/job-runner.sh" > "$WORK_DIR/sync-remote.sh"
 cat > "$WORK_DIR/handback-warning.json" <<'JSON'
 {"schema_version":1,"targets":[
-  {"id":"928","type":"lxc","node":"Proxmox-Test-2","check_status":"ok",
+  {"id":"928","type":"lxc","node":"Proxmox-Test-2","owner_generation":0,"check_status":"ok",
    "reachable":true,"updates":{"available":null},
    "package_data_invalidated":true,"package_mutation_in_progress":false,
    "last_update":{"status":"success","timestamp":"2026-10-25T07:00:02Z",
                    "exit_code":0,"pending_before":6}}
 ]}
 JSON
+cat > "$WORK_DIR/handback-warning.ref" <<'REF'
+owner_node=Proxmox-Test-2
+owner_generation=0
+REF
 UU_STATUS_MODEL_FILE="$WORK_DIR/handback-warning.json" \
-  bash -c 'source "$1"; sync_remote_last_update 928 completed_with_warnings 2026-10-25T07:00:03Z 0' \
-  _ "$WORK_DIR/sync-remote.sh"
+  bash -c 'source "$1"; sync_remote_last_update 928 completed_with_warnings 2026-10-25T07:00:03Z 0 "$2"' \
+  _ "$WORK_DIR/sync-remote.sh" "$WORK_DIR/handback-warning.ref"
 python3 - "$WORK_DIR/handback-warning.json" <<'PY'
 import json
 import sys
@@ -141,6 +145,32 @@ record = json.load(open(sys.argv[1], encoding="utf-8"))["targets"][0]
 assert record["last_update"]["status"] == "completed_with_warnings"
 assert record["last_update"]["pending_before"] == 6
 assert record["package_data_invalidated"] is True
+PY
+
+# A completed reference from the first visit to nodeA must not project its
+# last_update after the guest migrated A -> B -> A and advanced the owner epoch.
+cat > "$WORK_DIR/stale-owner-status.json" <<'JSON'
+{"schema_version":1,"targets":[
+  {"id":"928","type":"lxc","node":"nodeA","owner_generation":2,
+   "last_update":{"status":"success","timestamp":"2026-10-25T07:00:02Z","exit_code":0,"pending_before":4}}
+]}
+JSON
+cat > "$WORK_DIR/stale-owner.ref" <<'REF'
+owner_node=nodeA
+owner_generation=0
+REF
+UU_STATUS_MODEL_FILE="$WORK_DIR/stale-owner-status.json" \
+  bash -c 'source "$1"; sync_remote_last_update 928 failed 2026-10-25T08:00:00Z 1 "$2"' \
+  _ "$WORK_DIR/sync-remote.sh" "$WORK_DIR/stale-owner.ref" 2>"$WORK_DIR/stale-owner.err"
+grep -Fq 'REMOTE_LAST_UPDATE_REJECTED target=928 reason=owner_generation_changed' "$WORK_DIR/stale-owner.err"
+python3 - "$WORK_DIR/stale-owner-status.json" <<'PY'
+import json
+import sys
+
+record = json.load(open(sys.argv[1], encoding="utf-8"))["targets"][0]
+assert record["owner_generation"] == 2
+assert record["last_update"]["timestamp"] == "2026-10-25T07:00:02Z"
+assert record["last_update"]["pending_before"] == 4
 PY
 
 # A current zero-update result is labeled up to date while preserving exit 10;

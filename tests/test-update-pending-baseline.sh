@@ -131,12 +131,13 @@ awk '/^sync_remote_last_update\(\) \{/{capture=1} capture && /^remote_log\(\)/{e
   "$ROOT_DIR/job-runner.sh" > "$WORK_DIR/sync-remote.sh"
 cat > "$WORK_DIR/remote-sync-status.json" <<'JSON'
 {"schema_version":1,"targets":[
-  {"id":"910","type":"lxc","node":"node2","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-10-18T00:00:01Z","processed":3}}
+  {"id":"910","type":"lxc","node":"node2","owner_generation":0,"check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-10-18T00:00:01Z","processed":3}}
 ]}
 JSON
+printf 'owner_node=node2\nowner_generation=0\n' > "$WORK_DIR/remote-sync-910.ref"
 if UU_STATUS_MODEL_FILE="$WORK_DIR/remote-sync-status.json" \
-  bash -c 'source "$1"; sync_remote_last_update 910 completed 2026-10-18T00:00:02Z 0' \
-  _ "$WORK_DIR/sync-remote.sh"; then
+  bash -c 'source "$1"; sync_remote_last_update 910 completed 2026-10-18T00:00:02Z 0 "$2"' \
+  _ "$WORK_DIR/sync-remote.sh" "$WORK_DIR/remote-sync-910.ref"; then
   echo 'remote handback without pending_before unexpectedly succeeded' >&2
   exit 1
 fi
@@ -152,12 +153,13 @@ PY
 
 cat > "$WORK_DIR/remote-sync-noop-status.json" <<'JSON'
 {"schema_version":1,"targets":[
-  {"id":"911","type":"lxc","node":"node2","check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-10-18T00:00:01Z","pending_before":0}}
+  {"id":"911","type":"lxc","node":"node2","owner_generation":0,"check_status":"ok","reachable":true,"updates":{"available":0},"last_update":{"status":"success","timestamp":"2026-10-18T00:00:01Z","pending_before":0}}
 ]}
 JSON
+printf 'owner_node=node2\nowner_generation=0\n' > "$WORK_DIR/remote-sync-911.ref"
 UU_STATUS_MODEL_FILE="$WORK_DIR/remote-sync-noop-status.json" \
-  bash -c 'source "$1"; sync_remote_last_update 911 completed 2026-10-18T00:00:02Z 0' \
-  _ "$WORK_DIR/sync-remote.sh"
+  bash -c 'source "$1"; sync_remote_last_update 911 completed 2026-10-18T00:00:02Z 0 "$2"' \
+  _ "$WORK_DIR/sync-remote.sh" "$WORK_DIR/remote-sync-911.ref"
 python3 - "$WORK_DIR/remote-sync-noop-status.json" <<'PY'
 import json
 import sys

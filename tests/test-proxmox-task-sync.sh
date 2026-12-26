@@ -72,6 +72,10 @@ cat > "$WORK_DIR/bin/pvesh" <<'EOF'
 #!/usr/bin/env bash
 path="${2:-}"
 printf '%s\n' "$*" >> "$FIXTURE_QUERIES"
+if [[ "$path" == */config ]]; then
+  printf '{}\n'
+  exit 0
+fi
 if [[ "$path" == */tasks ]]; then
   source_name=archive start=0
   while (($#)); do
@@ -218,6 +222,8 @@ EOF
 chmod 750 "$WORK_DIR/bin/"*
 
 export PATH="$WORK_DIR/bin:$PATH"
+export UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh" UU_CLUSTER_LOCAL_NODE=node1
+export UU_CLUSTER_RESOURCES_JSON='[{"type":"lxc","vmid":101,"node":"node1"},{"type":"qemu","vmid":202,"node":"node1"},{"type":"qemu","vmid":203,"node":"node2"},{"type":"qemu","vmid":303,"node":"node1"},{"type":"lxc","vmid":404,"node":"node1"},{"type":"lxc","vmid":405,"node":"node1"},{"type":"lxc","vmid":406,"node":"node1"},{"type":"lxc","vmid":407,"node":"node1"},{"type":"lxc","vmid":408,"node":"node1"},{"type":"lxc","vmid":409,"node":"node1"},{"type":"lxc","vmid":410,"node":"node1"},{"type":"lxc","vmid":501,"node":"node1"},{"type":"qemu","vmid":502,"node":"node1"},{"type":"lxc","vmid":606,"node":"node1"},{"type":"lxc","vmid":616,"node":"node1"},{"type":"lxc","vmid":707,"node":"node1"},{"type":"lxc","vmid":708,"node":"node1"},{"type":"lxc","vmid":709,"node":"node1"},{"type":"lxc","vmid":715,"node":"node1"},{"type":"lxc","vmid":716,"node":"node1"},{"type":"qemu","vmid":717,"node":"node1"},{"type":"lxc","vmid":718,"node":"node1"},{"type":"lxc","vmid":719,"node":"node1"},{"type":"lxc","vmid":720,"node":"node1"},{"type":"lxc","vmid":900,"node":"node1"},{"type":"lxc","vmid":901,"node":"node1"},{"type":"lxc","vmid":922,"node":"node1"},{"type":"qemu","vmid":923,"node":"node1"},{"type":"lxc","vmid":924,"node":"node1"}]'
 export FIXTURE_DIR="$WORK_DIR"
 export FIXTURE_COMMANDS="$WORK_DIR/commands"
 export FIXTURE_QUERIES="$WORK_DIR/queries"
@@ -237,6 +243,7 @@ unset UU_REMOTE_WORK_DIR || true
 printf '{"schema_version":1,"targets":[]}\n' > "$UU_STATUS_MODEL_FILE"
 
 # shellcheck source=/dev/null
+source "$ROOT_DIR/cluster-target.sh"
 source "$ROOT_DIR/target-runtime.sh"
 declare -gA PACKAGE_MUTATION_OPERATIONS=()
 
@@ -285,7 +292,10 @@ unset FIXTURE_COMMAND_RC
 
 # Streaming command path: a delayed task must be polled until stopped/OK;
 # the mutating command itself must never be repeated and progress stays live.
-FIXTURE_MODE=delayed DEBUG=false RUN_PROXMOX_COMMAND pct snapshot 101 snap >"$WORK_DIR/stream" 2>&1
+if ! FIXTURE_MODE=delayed DEBUG=false RUN_PROXMOX_COMMAND pct snapshot 101 snap >"$WORK_DIR/stream" 2>&1; then
+  cat "$WORK_DIR/stream" >&2
+  exit 1
+fi
 [[ "$PROXMOX_TASK_LAST_STATE" == completed ]]
 [[ "$(cat "$FIXTURE_QUERY_COUNT")" -eq 2 ]]
 [[ "$(wc -l < "$FIXTURE_COMMANDS")" -eq 1 ]]
@@ -665,7 +675,11 @@ if FIXTURE_MODE=failed DEBUG=false RUN_PROXMOX_COMMAND pct shutdown 101 >"$WORK_
 else
   rc=$?
 fi
-[[ "$rc" -eq 1 && "$PROXMOX_TASK_LAST_STATE" == failed ]]
+if [[ "$rc" -ne 1 || "$PROXMOX_TASK_LAST_STATE" != failed ]]; then
+  cat "$WORK_DIR/failed" >&2
+  printf 'unexpected failed-task result rc=%s state=%s\n' "$rc" "$PROXMOX_TASK_LAST_STATE" >&2
+  exit 1
+fi
 grep -Fq 'TASK ERROR: storage operation failed' "$WORK_DIR/failed"
 [[ "$(wc -l < "$FIXTURE_COMMANDS")" -eq 1 ]]
 

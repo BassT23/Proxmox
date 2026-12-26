@@ -1653,6 +1653,12 @@ MARK_PACKAGE_DATA_INVALIDATED() {
       printf 'Package freshness invalidation rejected: target type changed for %s.\n' "$target_id" >&2
       return 46
     }
+    if declare -F STATUS_MODEL_RECONCILE_GUEST_OWNER >/dev/null 2>&1 &&
+      ! STATUS_MODEL_RECONCILE_GUEST_OWNER "$target_id" "$target_type" "$CLUSTER_TARGET_NODE"; then
+      printf 'Package freshness invalidation rejected: current owner could not be safely reconciled for %s (%s).\n' \
+        "$target_id" "${STATUS_MODEL_LAST_OWNER_RECONCILIATION:-owner_unverified}" >&2
+      return 46
+    fi
     if [[ -n "${UU_API_EXPECTED_TARGET_NODE:-}" &&
       "${UU_API_EXPECTED_TARGET_NODE,,}" != "${CLUSTER_TARGET_NODE,,}" ]]; then
       printf 'Package freshness invalidation rejected: target node changed for %s.\n' "$target_id" >&2

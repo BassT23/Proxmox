@@ -1587,8 +1587,35 @@ HOST_KERNEL_REBOOT_REQUIRED () {
 # or an unverifiable configuration. A normal guest returns 1 so callers can
 # continue through their existing check path.
 CHECK_PROXMOX_GUEST_PREFLIGHT() {
-  local kind="$1" target="$2" result name transport=none
+  local kind="$1" target="$2" result name transport=none resolved_type owner_rc=0
   name="$target"
+  if declare -F cluster_target_resolve >/dev/null 2>&1 &&
+    { [[ -n "${UU_CLUSTER_RESOURCES_JSON:-}" ]] || command -v pvesh >/dev/null 2>&1 ||
+      [[ -r /etc/pve/corosync.conf ]]; }; then
+    if cluster_target_resolve "$target"; then
+      resolved_type="$CLUSTER_TARGET_KIND"
+      [[ "$resolved_type" != container ]] || resolved_type=lxc
+      if [[ "$resolved_type" != "$kind" ]]; then
+        owner_rc=46
+        STATUS_MODEL_LAST_OWNER_RECONCILIATION=guest_type_changed
+      elif ! declare -F STATUS_MODEL_RECONCILE_GUEST_OWNER >/dev/null 2>&1 ||
+        ! STATUS_MODEL_RECONCILE_GUEST_OWNER "$target" "$kind" "$CLUSTER_TARGET_NODE"; then
+        owner_rc=46
+        [[ -n "${STATUS_MODEL_LAST_OWNER_RECONCILIATION:-}" ]] ||
+          STATUS_MODEL_LAST_OWNER_RECONCILIATION=owner_reconciliation_unavailable
+      fi
+    else
+      owner_rc=$?
+      STATUS_MODEL_LAST_OWNER_RECONCILIATION=cluster_owner_unverified
+    fi
+    if [[ "$owner_rc" -ne 0 ]]; then
+      CHECK_FAILURE=1
+      mark_check_hard_failure
+      printf '⚠ Could not safely verify the current owner of %s %s (%s); package check skipped.\n' \
+        "${kind^^}" "$target" "${STATUS_MODEL_LAST_OWNER_RECONCILIATION:-owner_unverified}" >&2
+      return 0
+    fi
+  fi
   if declare -F PROXMOX_GUEST_TEMPLATE_CLASSIFY >/dev/null 2>&1; then
     PROXMOX_GUEST_TEMPLATE_CLASSIFY "$kind" "$target"
     result=$?
@@ -3614,6 +3641,9 @@ else
 fi
 CHECK_REMOTE_TARGET_PHASE status_model_init_end "rc=$status_model_init_rc enabled=$STATUS_MODEL_ENABLED"
 STATUS_MODEL_DIAGNOSTIC "STATUS_MODEL_INIT node=${STATUS_MODEL_NODE:-${HOSTNAME:-unknown}} script=${STATUS_MODEL_SCRIPT:-unknown} file=${STATUS_MODEL_FILE:-unknown} records=${STATUS_MODEL_RECORD_FILE:-unknown} enabled=$STATUS_MODEL_ENABLED rc=$status_model_init_rc"
+# Owner reconciliation is enforced per Proxmox guest immediately before its
+# check preflight.  A blocked guest must not prevent unrelated guests, hosts,
+# or external targets in the same check run from being processed.
 if [[ -n "${UU_JOB_SOURCE:-}" ]]; then
   STATUS_MODEL_DIAGNOSTIC "REMOTE_JOB_SOURCE=${UU_JOB_SOURCE} REMOTE_INITIAL_INVENTORY=$INITIAL_INVENTORY"
 fi

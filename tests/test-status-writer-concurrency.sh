@@ -31,10 +31,13 @@ write_status() {
   cat > "$file" <<'JSON'
 {"schema_version":1,"targets":[
   {"id":"ext01","type":"external","transport":"ssh","reachable":true,"updates":{"available":5},"last_update":{"status":"unknown","timestamp":null}},
-  {"id":"201","type":"lxc","node":"node2","reachable":true,"updates":{"available":1},"last_update":{"status":"unknown","timestamp":null,"pending_before":1}},
-  {"id":"202","type":"vm","node":"node2","reachable":true,"updates":{"available":1},"last_update":{"status":"unknown","timestamp":null,"pending_before":1}}
+  {"id":"201","type":"lxc","node":"node2","owner_generation":0,"reachable":true,"updates":{"available":1},"last_update":{"status":"unknown","timestamp":null,"pending_before":1}},
+  {"id":"202","type":"vm","node":"node2","owner_generation":0,"reachable":true,"updates":{"available":1},"last_update":{"status":"unknown","timestamp":null,"pending_before":1}}
 ]}
 JSON
+  mkdir -p "$WORK_DIR/refs"
+  printf 'owner_node=node2\nowner_generation=0\n' > "$WORK_DIR/refs/201.ref"
+  printf 'owner_node=node2\nowner_generation=0\n' > "$WORK_DIR/refs/202.ref"
 }
 
 assert_results() {
@@ -52,9 +55,11 @@ PY
 
 run_sync() {
   local file="$1" target="$2" state="$3" finished="$4"
+  local ref_file=""
+  [[ ! "$target" =~ ^[0-9]+$ ]] || ref_file="$WORK_DIR/refs/$target.ref"
   STATUS_MODEL_FILE="$file" UU_STATUS_MODEL_FILE="$file" \
-    bash -c 'source "$1"; sync_remote_last_update "$2" "$3" "$4" 0' \
-    _ "$WORK_DIR/sync.sh" "$target" "$state" "$finished"
+    bash -c 'source "$1"; sync_remote_last_update "$2" "$3" "$4" 0 "$5"' \
+    _ "$WORK_DIR/sync.sh" "$target" "$state" "$finished" "$ref_file"
 }
 
 run_update_result() {
@@ -80,8 +85,8 @@ rm -f -- "$WORK_DIR/ready" "$WORK_DIR/release"
 PYTHONPATH="$WORK_DIR" UU_TEST_PAUSE_DESTINATION="$WORK_DIR/status.json" \
   UU_TEST_READY="$WORK_DIR/ready" UU_TEST_RELEASE="$WORK_DIR/release" \
   STATUS_MODEL_FILE="$WORK_DIR/status.json" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
-  bash -c 'source "$1"; sync_remote_last_update 201 completed 2026-09-25T10:00:00Z 0' \
-  _ "$WORK_DIR/sync.sh" &
+  bash -c 'source "$1"; sync_remote_last_update 201 completed 2026-09-25T10:00:00Z 0 "$2"' \
+  _ "$WORK_DIR/sync.sh" "$WORK_DIR/refs/201.ref" &
 sync_pid=$!
 wait_ready
 run_update_result "$WORK_DIR/status.json" &
@@ -117,8 +122,8 @@ rm -f -- "$WORK_DIR/ready" "$WORK_DIR/release"
 PYTHONPATH="$WORK_DIR" UU_TEST_PAUSE_DESTINATION="$WORK_DIR/status.json" \
   UU_TEST_READY="$WORK_DIR/ready" UU_TEST_RELEASE="$WORK_DIR/release" \
   STATUS_MODEL_FILE="$WORK_DIR/status.json" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
-  bash -c 'source "$1"; sync_remote_last_update 201 completed 2026-09-25T10:02:00Z 0' \
-  _ "$WORK_DIR/sync.sh" &
+  bash -c 'source "$1"; sync_remote_last_update 201 completed 2026-09-25T10:02:00Z 0 "$2"' \
+  _ "$WORK_DIR/sync.sh" "$WORK_DIR/refs/201.ref" &
 sync_pid=$!
 wait_ready
 run_sync "$WORK_DIR/status.json" 202 completed 2026-09-25T10:03:00Z &
@@ -135,8 +140,8 @@ rm -f -- "$WORK_DIR/ready" "$WORK_DIR/release"
 PYTHONPATH="$WORK_DIR" UU_TEST_PAUSE_DESTINATION="$WORK_DIR/status.json" \
   UU_TEST_READY="$WORK_DIR/ready" UU_TEST_RELEASE="$WORK_DIR/release" \
   STATUS_MODEL_FILE="$WORK_DIR/status.json" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
-  bash -c 'source "$1"; sync_remote_last_update 201 completed 2026-09-25T10:04:00Z 0' \
-  _ "$WORK_DIR/sync.sh" &
+  bash -c 'source "$1"; sync_remote_last_update 201 completed 2026-09-25T10:04:00Z 0 "$2"' \
+  _ "$WORK_DIR/sync.sh" "$WORK_DIR/refs/201.ref" &
 sync_pid=$!
 wait_ready
 run_update_result "$WORK_DIR/status.json" failed 42 &

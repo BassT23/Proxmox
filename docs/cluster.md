@@ -54,3 +54,42 @@ on every node.
 
 Related: [Installation](installation.md), [SSH and VM access](ssh.md),
 [Checks and updates](checks-and-updates.md).
+
+# Guest ownership and migration
+
+Within one Proxmox cluster, a guest's logical identity is its VMID together
+with its guest type (`vm` or `lxc`). Its current Proxmox node is a mutable
+owner, not part of the permanent logical identity. When the authoritative
+cluster inventory reports a unique owner change, the current owner must also
+confirm the typed guest configuration and have no active task or lifecycle
+lock before the status model can reconcile it.
+
+Owner reconciliation is serialized with status writes. It increments a
+monotonic `owner_generation` and the package-data generation, invalidates old
+package counts, and requires a fresh check. Guest update history and
+guest-specific settings are retained. The owner generation fences delayed
+package-status imports and remote `last_update` projections from an earlier
+owner, including after a guest moves A → B → A. Legacy remote references that
+do not contain an owner generation cannot project a guest update result; their
+job history remains available and normal status reconciliation remains
+separate.
+
+An active or malformed package reservation, an unresolved or unverified
+Proxmox task guard, pending remote handoff, ambiguous or unavailable cluster
+inventory, changed guest type, owner configuration lock, or active owner task
+blocks automatic reconciliation. A terminal task guard with a valid persisted
+task result and guest-readiness proof is archived in task history before the
+owner change. Checks re-resolve ownership for each guest immediately before
+its preflight, so one guest blocked by unresolved state does not abort checks
+for unrelated guests or External targets. The old node does not have to be
+reachable when no unresolved operation remains. The updater does not infer
+migration completion from the Web UI or from the absence of a worker process.
+
+This logical identity model cannot distinguish deletion and recreation of the
+same VMID with the same guest type in the same cluster. That limitation
+already exists in Proxmox's VMID-based identity and is not solved by owner
+reconciliation. The updater does not write an identifier into guest
+configuration. External Proxmox changes can still race with an updater check
+or mutation; current ownership is revalidated at status finalization and
+before a package mutation, but no cross-system transaction can make an
+independent Proxmox migration atomic with an updater operation.

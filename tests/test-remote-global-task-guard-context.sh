@@ -200,6 +200,7 @@ cluster_target_resolve() {
     *) return 1 ;;
   esac
 }
+cluster_target_owner_ready() { CLUSTER_TARGET_OWNER_DIAGNOSTIC=verified; return 0; }
 TARGET_SELECTION_ENABLED() { return 0; }
 TARGET_SELECTION_ALLOWS() { [[ "$2" != host:* ]]; }
 TARGET_SELECTION_SELECTED_GUESTS_FOR_NODE() {

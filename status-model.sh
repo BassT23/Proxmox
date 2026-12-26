@@ -112,8 +112,475 @@ STATUS_MODEL_NEW_OPERATION_ID() {
   printf 'uu-op-%s-%s-%s\n' "$(date -u '+%Y%m%dT%H%M%S%N')" "${BASHPID:-$$}" "${RANDOM:-0}"
 }
 
+STATUS_MODEL_RECONCILE_GUEST_OWNER() {
+  local target_id="$1" expected_type="$2" expected_owner="$3"
+  local guard_dir ref_dir lock_file lock_fd
+  STATUS_MODEL_LAST_OWNER_RECONCILIATION=unverified
+  [[ "$target_id" =~ ^[0-9]{1,9}$ && "$expected_owner" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || return 2
+  [[ "$expected_type" == vm || "$expected_type" == lxc ]] || return 2
+  local current_owner_state resolved_type
+  declare -F cluster_target_resolve >/dev/null 2>&1 || return 5
+  cluster_target_resolve "$target_id" || return $?
+  resolved_type="$CLUSTER_TARGET_KIND"
+  [[ "$resolved_type" != container ]] || resolved_type=lxc
+  [[ "$resolved_type" == "$expected_type" && "$CLUSTER_TARGET_NODE" == "$expected_owner" ]] || {
+    STATUS_MODEL_LAST_OWNER_RECONCILIATION=authoritative_owner_mismatch
+    return 46
+  }
+  declare -F cluster_target_owner_ready >/dev/null 2>&1 || return 5
+  if ! cluster_target_owner_ready "$target_id" "$expected_type" "$expected_owner"; then
+    STATUS_MODEL_LAST_OWNER_RECONCILIATION="${CLUSTER_TARGET_OWNER_DIAGNOSTIC:-owner_unverified}"
+    return 1
+  fi
+  current_owner_state=$(python3 - "$STATUS_MODEL_FILE" "$target_id" "$expected_type" "$expected_owner" <<'PY'
+import json, sys
+path, target_id, expected_type, owner = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        payload = json.load(source)
+except FileNotFoundError:
+    print("record_missing")
+    raise SystemExit(0)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list):
+    raise SystemExit(1)
+matches = [item for item in targets if isinstance(item, dict) and str(item.get("id")) == target_id]
+if not matches:
+    print("record_missing")
+elif len(matches) != 1 or matches[0].get("type") != expected_type:
+    print("identity_conflict")
+else:
+    print("unchanged" if matches[0].get("node") == owner else "owner_changed")
+PY
+) || return 1
+  if [[ "$current_owner_state" == record_missing ]]; then
+    STATUS_MODEL_LAST_OWNER_RECONCILIATION=record_missing
+    return 0
+  fi
+  [[ "$current_owner_state" != identity_conflict ]] || {
+    STATUS_MODEL_LAST_OWNER_RECONCILIATION=identity_conflict
+    return 46
+  }
+  if [[ "$current_owner_state" == unchanged ]]; then
+    STATUS_MODEL_LAST_OWNER_RECONCILIATION=unchanged
+    return 0
+  fi
+  guard_dir="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}"
+  ref_dir="${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/remote"
+  lock_file="${STATUS_MODEL_FILE}.lock"
+  exec {lock_fd}>"$lock_file" || return 1
+  if ! flock -x "$lock_fd"; then
+    exec {lock_fd}>&-
+    return 1
+  fi
+  local owner_result=1
+  if ! cluster_target_resolve "$target_id"; then
+    STATUS_MODEL_LAST_OWNER_RECONCILIATION=current_owner_changed_before_commit
+    flock -u "$lock_fd" || true
+    exec {lock_fd}>&-
+    return 1
+  fi
+  resolved_type="$CLUSTER_TARGET_KIND"
+  [[ "$resolved_type" != container ]] || resolved_type=lxc
+  if [[ "$resolved_type" != "$expected_type" || "$CLUSTER_TARGET_NODE" != "$expected_owner" ]]; then
+    STATUS_MODEL_LAST_OWNER_RECONCILIATION=current_owner_changed_before_commit
+    flock -u "$lock_fd" || true
+    exec {lock_fd}>&-
+    return 1
+  fi
+  if ! cluster_target_owner_ready "$target_id" "$expected_type" "$expected_owner"; then
+    STATUS_MODEL_LAST_OWNER_RECONCILIATION="${CLUSTER_TARGET_OWNER_DIAGNOSTIC:-owner_unverified_before_commit}"
+    flock -u "$lock_fd" || true
+    exec {lock_fd}>&-
+    return 1
+  fi
+  owner_result=$(python3 - "$STATUS_MODEL_FILE" "$target_id" "$expected_type" "$expected_owner" \
+    "$guard_dir" "$ref_dir" <<'PY'
+import json
+import os
+import re
+import tempfile
+from datetime import datetime, timezone
+import sys
+
+status_file, target_id, expected_type, new_owner, guard_dir, ref_dir = sys.argv[1:]
+try:
+    with open(status_file, encoding="utf-8") as source:
+        payload = json.load(source)
+except FileNotFoundError:
+    print("record_missing")
+    raise SystemExit(1)
+except (OSError, ValueError, TypeError):
+    print("status_unreadable")
+    raise SystemExit(1)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list):
+    print("target_list_invalid")
+    raise SystemExit(1)
+matches = [item for item in targets if isinstance(item, dict) and str(item.get("id")) == target_id]
+if len(matches) == 0:
+    print("record_missing")
+    raise SystemExit(0)
+if len(matches) != 1:
+    print("record_missing_or_ambiguous")
+    raise SystemExit(1)
+record = matches[0]
+if record.get("type") != expected_type:
+    print("guest_type_mismatch")
+    raise SystemExit(1)
+old_owner = record.get("node")
+if not isinstance(old_owner, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", old_owner):
+    print("stored_owner_unverified")
+    raise SystemExit(1)
+owner_epoch = record.get("owner_generation", 0)
+if type(owner_epoch) is not int or owner_epoch < 0:
+    print("owner_generation_invalid")
+    raise SystemExit(1)
+if old_owner == new_owner:
+    print("unchanged")
+    raise SystemExit(0)
+active = record.get("package_mutation_in_progress", False)
+if type(active) is not bool:
+    print("mutation_state_invalid")
+    raise SystemExit(1)
+if active:
+    print("package_mutation_active")
+    raise SystemExit(1)
+invalidated = record.get("package_data_invalidated", False)
+if type(invalidated) is not bool:
+    print("invalidation_state_invalid")
+    raise SystemExit(1)
+package_generation = record.get("package_mutation_generation", 0)
+if type(package_generation) is not int or package_generation < 0:
+    print("package_generation_invalid")
+    raise SystemExit(1)
+operation_id = record.get("package_mutation_operation_id")
+if operation_id is not None and (not isinstance(operation_id, str) or
+        not re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation_id)):
+    print("operation_id_invalid")
+    raise SystemExit(1)
+last_update = record.get("last_update")
+if isinstance(last_update, dict) and str(last_update.get("status") or "").lower() in {
+        "pending", "running", "started", "updating"}:
+    print("update_result_unresolved")
+    raise SystemExit(1)
+guard_path = os.path.join(guard_dir, f"target-{target_id}.json")
+if os.path.isdir(ref_dir):
+    try:
+        for name in os.listdir(ref_dir):
+            if not name.endswith(".ref"):
+                continue
+            with open(os.path.join(ref_dir, name), encoding="utf-8") as source:
+                values = {}
+                for line in source.read().splitlines():
+                    if "=" in line:
+                        key, value = line.split("=", 1)
+                        values[key] = value
+            if (values.get("target") == target_id and
+                    values.get("status_refresh") not in {"done", "retired"}):
+                print("remote_operation_unresolved")
+                raise SystemExit(1)
+    except (OSError, UnicodeError):
+        print("remote_reference_inventory_unreadable")
+        raise SystemExit(1)
+if os.path.lexists(guard_path):
+    import fcntl
+    lock_path = guard_path + ".lock"
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(lock_fd, "a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            fd = os.open(guard_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, encoding="utf-8") as source:
+                guard = json.load(source)
+            def valid_timestamp(value):
+                if not isinstance(value, str) or not value:
+                    return False
+                try:
+                    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                except ValueError:
+                    return False
+                return stamp.tzinfo is not None
+            old_guard_owner = guard.get("owner_node") if isinstance(guard, dict) else None
+            operation = guard.get("operation_id") if isinstance(guard, dict) else None
+            upid = guard.get("upid") if isinstance(guard, dict) else None
+            state = guard.get("state") if isinstance(guard, dict) else None
+            exitstatus = guard.get("exitstatus") if isinstance(guard, dict) else None
+            verification = guard.get("verification_state") if isinstance(guard, dict) else None
+            boot_marker = guard.get("guest_boot_marker") if isinstance(guard, dict) else None
+            terminal_verified = (
+                isinstance(guard, dict) and guard.get("schema_version") == 1 and
+                guard.get("target_id") == target_id and guard.get("target_type") == expected_type and
+                guard.get("target_identity") == f"{expected_type}:{target_id}@{old_guard_owner}" and
+                isinstance(old_guard_owner, str) and
+                re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", old_guard_owner) and
+                isinstance(operation, str) and re.fullmatch(r"uu-op-[A-Za-z0-9T_.:-]{8,160}", operation) and
+                isinstance(upid, str) and re.match(rf"^UPID:{re.escape(old_guard_owner)}:", upid) and
+                state in {"task-completed", "task-failed"} and isinstance(exitstatus, str) and
+                bool(exitstatus) and
+                ((state == "task-completed" and exitstatus == "OK") or
+                 (state == "task-failed" and exitstatus != "OK")) and
+                guard.get("task_type") == guard.get("verb") and
+                isinstance(guard.get("verb"), str) and
+                guard.get("original_guest_state") in {"running", "stopped", "unknown"} and
+                type(guard.get("started_epoch")) is int and guard["started_epoch"] >= 0 and
+                valid_timestamp(guard.get("started_at")) and
+                valid_timestamp(guard.get("verified_at")) and
+                ((verification == "guest-ready" and isinstance(boot_marker, str) and
+                  re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", boot_marker)) or
+                 (verification == "guest-stopped" and boot_marker == "stopped"))
+            )
+            if (terminal_verified and state == "task-completed" and
+                    guard.get("verb") in {"reboot", "vzreboot", "qmreboot"} and
+                    guard.get("original_boot_marker") and boot_marker == guard.get("original_boot_marker")):
+                terminal_verified = False
+            if not terminal_verified:
+                print("persisted_task_guard_unresolved_or_unverified")
+                raise SystemExit(1)
+
+            history_dir = os.path.join(guard_dir, "history")
+            os.makedirs(history_dir, mode=0o700, exist_ok=True)
+            history_stat = os.lstat(history_dir)
+            if (not os.path.isdir(history_dir) or os.path.islink(history_dir) or
+                    history_stat.st_uid != os.geteuid()):
+                print("task_guard_history_unavailable")
+                raise SystemExit(1)
+            os.chmod(history_dir, 0o700)
+            digest = __import__("hashlib").sha256(
+                f"{upid}:{guard.get('started_epoch')}".encode()
+            ).hexdigest()[:16]
+            history_path = os.path.join(
+                history_dir, f"target-{target_id}-{guard.get('started_epoch')}-{digest}.json"
+            )
+            if os.path.lexists(history_path):
+                history_fd = os.open(history_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(history_fd, encoding="utf-8") as source:
+                    prior = json.load(source)
+                if (not isinstance(prior, dict) or prior.get("target_id") != target_id or
+                        prior.get("operation_id") != operation or prior.get("upid") != upid):
+                    print("task_guard_history_conflict")
+                    raise SystemExit(1)
+            else:
+                archived = dict(guard)
+                archived["owner_reconciled_to"] = new_owner
+                archived["owner_reconciled_at"] = datetime.now(timezone.utc).isoformat(
+                    timespec="microseconds").replace("+00:00", "Z")
+                history_fd, history_tmp = tempfile.mkstemp(prefix=".task-owner-history-", dir=history_dir)
+                try:
+                    os.fchmod(history_fd, 0o600)
+                    with os.fdopen(history_fd, "w", encoding="utf-8") as output:
+                        json.dump(archived, output, separators=(",", ":"), sort_keys=True)
+                        output.write("\n")
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.replace(history_tmp, history_path)
+                finally:
+                    try:
+                        os.unlink(history_tmp)
+                    except FileNotFoundError:
+                        pass
+            os.unlink(guard_path)
+            dir_fd = os.open(guard_dir, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    except (OSError, ValueError, TypeError):
+        print("persisted_task_guard_archive_failed")
+        raise SystemExit(1)
+    print("verified_task_guard_archived")
+if os.path.isdir(ref_dir):
+    try:
+        names = os.listdir(ref_dir)
+    except OSError:
+        print("remote_reference_inventory_unreadable")
+        raise SystemExit(1)
+    for name in names:
+        if not name.endswith(".ref"):
+            continue
+        path = os.path.join(ref_dir, name)
+        try:
+            with open(path, encoding="utf-8") as source:
+                lines = source.read().splitlines()
+        except (OSError, UnicodeError):
+            print("remote_reference_unreadable")
+            raise SystemExit(1)
+        values = {}
+        for line in lines:
+            if "=" in line:
+                key, value = line.split("=", 1)
+                values[key] = value
+        if values.get("target") != target_id:
+            continue
+        state = values.get("status_refresh")
+        if state not in {"done", "retired"}:
+            print("remote_operation_unresolved")
+            raise SystemExit(1)
+
+# Re-check the compare-and-swap fields under the status lock, then publish an
+# atomic record update. Guest history and configuration are intentionally
+# untouched; package observations and owner-bound runtime facts are stale.
+record["node"] = new_owner
+record["owner_generation"] = owner_epoch + 1
+record["package_mutation_generation"] = package_generation + 1
+record["package_mutation_in_progress"] = False
+record["package_data_invalidated"] = True
+record["package_data_invalidated_at"] = datetime.now(timezone.utc).isoformat(
+    timespec="microseconds").replace("+00:00", "Z")
+record["updates"] = {"available": None}
+record["normal_updates"] = None
+record["security_updates"] = None
+record["packages"] = None
+record.pop("package_checked_at", None)
+record["check_status"] = "not_checked"
+record["reachable"] = None
+record["transport"] = None
+record["last_check"] = None
+record["reboot_required"] = None
+record["error"] = None
+record["skip_reason"] = None
+record.pop("package_mutation_quiescent", None)
+record.pop("package_mutation_quiescent_at", None)
+payload["generated_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+directory = os.path.dirname(os.path.abspath(status_file))
+fd, temporary = tempfile.mkstemp(prefix=".status-owner-", dir=directory)
+try:
+    mode = os.stat(status_file).st_mode & 0o777
+    os.fchmod(fd, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(payload, output, separators=(",", ":"))
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, status_file)
+    dir_fd = os.open(directory, os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except Exception:
+    try:
+        os.unlink(temporary)
+    except OSError:
+        pass
+    raise
+print("reconciled")
+PY
+) || {
+    STATUS_MODEL_LAST_OWNER_RECONCILIATION="$owner_result"
+    flock -u "$lock_fd" || true
+    exec {lock_fd}>&-
+    return 1
+  }
+  STATUS_MODEL_LAST_OWNER_RECONCILIATION="$owner_result"
+  flock -u "$lock_fd" || true
+  exec {lock_fd}>&-
+  return 0
+}
+
+STATUS_MODEL_RECONCILE_CLUSTER_OWNERS() {
+  local candidates_file inventory_file resources id type owner current_owner state
+  STATUS_MODEL_OWNER_RECONCILIATION_BLOCKED=false
+  declare -F cluster_target_resources_json >/dev/null 2>&1 || return 0
+  [[ -s "$STATUS_MODEL_FILE" ]] || return 0
+  resources=$(cluster_target_resources_json) || {
+    STATUS_MODEL_OWNER_RECONCILIATION_BLOCKED=true
+    printf 'STATUS_MODEL_OWNER_RECONCILIATION result=rejected reason=cluster_inventory_unavailable\n' >&2
+    return 0
+  }
+  inventory_file=$(mktemp) || return 1
+  candidates_file=$(mktemp) || return 1
+  if ! printf '%s\n' "$resources" > "$inventory_file"; then
+    rm -f -- "$inventory_file" "$candidates_file"
+    return 1
+  fi
+  if ! python3 - "$STATUS_MODEL_FILE" "$inventory_file" > "$candidates_file" <<'PY'
+import json
+import re
+import sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        payload = json.load(source)
+    with open(sys.argv[2], encoding="utf-8") as source:
+        resources = json.load(source)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+targets = payload.get("targets") if isinstance(payload, dict) else None
+if not isinstance(targets, list) or not isinstance(resources, list):
+    raise SystemExit(1)
+inventory = {}
+for item in resources:
+    if not isinstance(item, dict) or item.get("type") not in {"qemu", "lxc"}:
+        continue
+    raw_id = item.get("vmid", item.get("id"))
+    if isinstance(raw_id, str) and "/" in raw_id:
+        raw_id = raw_id.rsplit("/", 1)[-1]
+    target_id = str(raw_id or "")
+    if re.fullmatch(r"[0-9]{1,9}", target_id):
+        guest_type = "vm" if item["type"] == "qemu" else "lxc"
+        inventory.setdefault(target_id, []).append((guest_type, str(item.get("node") or "")))
+for item in targets:
+    if not isinstance(item, dict) or item.get("type") not in {"vm", "lxc"}:
+        continue
+    target_id, owner = str(item.get("id") or ""), item.get("node")
+    if not re.fullmatch(r"[0-9]{1,9}", target_id):
+        continue
+    matches = inventory.get(target_id, [])
+    # A missing guest is left for the normal authoritative status rebuild to
+    # retire. It is not treated as an ownership move.
+    if not matches:
+        continue
+    if len(matches) != 1:
+        print("\t".join((target_id, item["type"], owner if isinstance(owner, str) else "-", "-", "ambiguous")))
+        continue
+    current_type, current_owner = matches[0]
+    if current_type != item["type"]:
+        print("\t".join((target_id, item["type"], owner if isinstance(owner, str) else "-", current_owner or "-", "type_changed")))
+    elif (not isinstance(owner, str) or
+          not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", owner) or
+          not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", current_owner)):
+        print("\t".join((target_id, item["type"], owner if isinstance(owner, str) else "-", current_owner or "-", "owner_unverified")))
+    elif owner != current_owner:
+        print("\t".join((target_id, item["type"], owner, current_owner, "migration")))
+PY
+  then
+    rm -f -- "$inventory_file" "$candidates_file"
+    # shellcheck disable=SC2034 # Read by check-updates.sh after STATUS_MODEL_INIT.
+    STATUS_MODEL_OWNER_RECONCILIATION_BLOCKED=true
+    printf 'STATUS_MODEL_OWNER_RECONCILIATION result=rejected reason=cluster_inventory_invalid\n' >&2
+    return 0
+  fi
+  while IFS=$'\t' read -r id type owner current_owner state; do
+    [[ -n "$id" && -n "$type" && -n "$state" ]] || continue
+    if [[ "$state" != migration ]]; then
+      # shellcheck disable=SC2034 # Read by check-updates.sh after STATUS_MODEL_INIT.
+      STATUS_MODEL_OWNER_RECONCILIATION_BLOCKED=true
+      printf 'STATUS_MODEL_OWNER_RECONCILIATION target=%s type=%s old_owner=%s new_owner=%s result=rejected reason=%s\n' \
+        "$id" "$type" "$owner" "$current_owner" "$state" >&2
+      continue
+    fi
+    if STATUS_MODEL_RECONCILE_GUEST_OWNER "$id" "$type" "$current_owner"; then
+      printf 'STATUS_MODEL_OWNER_RECONCILIATION target=%s type=%s old_owner=%s new_owner=%s result=%s\n' \
+        "$id" "$type" "$owner" "$current_owner" "$STATUS_MODEL_LAST_OWNER_RECONCILIATION" >&2
+    else
+      printf 'STATUS_MODEL_OWNER_RECONCILIATION target=%s type=%s old_owner=%s new_owner=%s result=rejected reason=%s\n' \
+        "$id" "$type" "$owner" "$current_owner" "${STATUS_MODEL_LAST_OWNER_RECONCILIATION:-owner_unverified}" >&2
+      # shellcheck disable=SC2034 # Read by check-updates.sh after STATUS_MODEL_INIT.
+      STATUS_MODEL_OWNER_RECONCILIATION_BLOCKED=true
+    fi
+  done < "$candidates_file"
+  rm -f -- "$inventory_file" "$candidates_file"
+  # The check entrypoint aborts before guest lifecycle work if any stale owner
+  # remains unresolved. Updates apply the same guard per target immediately
+  # before creating its mutation reservation.
+  return 0
+}
+
 STATUS_MODEL_INIT() {
   STATUS_MODEL_HAS_HOST_RECORD=false
+  STATUS_MODEL_RECONCILE_CLUSTER_OWNERS || return 1
   : > "$STATUS_MODEL_RECORD_FILE" || return 1
   # Capture the target mutation epoch before any check command runs. A check
   # that started before an update must not clear that update's invalidation.
@@ -143,6 +610,8 @@ try:
                 active = None
             generations[str(target["id"])] = {
                 "generation": generation,
+                "owner_generation": target.get("owner_generation", 0),
+                "owner_generation_present": "owner_generation" in target,
                 "active": active,
                 "operation_id": target.get("package_mutation_operation_id"),
                 "target_id": str(target["id"]),
@@ -1015,6 +1484,69 @@ STATUS_MODEL_EXTERNAL_INVENTORY_CONTEXT() {
   printf 'authoritative\n%s' "$external_ids"
 }
 
+STATUS_MODEL_VALIDATE_RECORD_OWNERS() {
+  local record_file="$1" resources inventory_file rc=0
+  declare -F cluster_target_resources_json >/dev/null 2>&1 || return 0
+  resources=$(cluster_target_resources_json) || {
+    printf 'STATUS_MODEL_OWNER_VALIDATION rejected reason=cluster_inventory_unavailable\n' >&2
+    return 1
+  }
+  inventory_file=$(mktemp) || return 1
+  if ! printf '%s\n' "$resources" > "$inventory_file"; then
+    rm -f -- "$inventory_file"
+    return 1
+  fi
+  python3 - "$record_file" "$inventory_file" <<'PY' || rc=$?
+import base64
+import json
+import re
+import sys
+
+record_file, inventory_file = sys.argv[1:]
+try:
+    with open(inventory_file, encoding="utf-8") as source:
+        resources = json.load(source)
+    if not isinstance(resources, list):
+        raise ValueError("inventory_not_array")
+    inventory = {}
+    for item in resources:
+        if not isinstance(item, dict) or item.get("type") not in {"qemu", "lxc"}:
+            continue
+        raw_id = item.get("vmid", item.get("id"))
+        if isinstance(raw_id, str) and "/" in raw_id:
+            raw_id = raw_id.rsplit("/", 1)[-1]
+        target_id = str(raw_id or "")
+        if not re.fullmatch(r"[0-9]{1,9}", target_id):
+            continue
+        inventory.setdefault(target_id, []).append((
+            "vm" if item["type"] == "qemu" else "lxc",
+            str(item.get("node") or ""),
+        ))
+    def decode(value):
+        return base64.b64decode(value.encode("ascii"), validate=True).decode("utf-8")
+    with open(record_file, encoding="utf-8") as source:
+        for line in source:
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) < 12:
+                raise ValueError("record_fields_invalid")
+            target_id, target_type, target_node = decode(fields[0]), decode(fields[1]), decode(fields[11])
+            check_status = decode(fields[8])
+            if target_type not in {"vm", "lxc"} or not re.fullmatch(r"[0-9]{1,9}", target_id):
+                continue
+            if check_status == "history_only":
+                continue
+            matches = inventory.get(target_id, [])
+            expected = (target_type, target_node)
+            if len(matches) != 1 or matches[0] != expected:
+                raise ValueError(f"owner_changed_or_ambiguous:{target_id}")
+except (OSError, UnicodeError, ValueError, TypeError) as exc:
+    print(f"STATUS_MODEL_OWNER_VALIDATION rejected reason={exc}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+  rm -f -- "$inventory_file"
+  return "$rc"
+}
+
 STATUS_MODEL_FINISH() {
   local status_file="$STATUS_MODEL_FILE" record_file="$STATUS_MODEL_RECORD_FILE"
   local generation_file="$STATUS_MODEL_GENERATION_FILE"
@@ -1042,6 +1574,11 @@ STATUS_MODEL_FINISH() {
   if ! flock -x "$status_lock_fd"; then
     exec {status_lock_fd}>&-
     return 1
+  fi
+  if ! STATUS_MODEL_VALIDATE_RECORD_OWNERS "$record_file"; then
+    flock -u "$status_lock_fd" || true
+    exec {status_lock_fd}>&-
+    return 46
   fi
   if finish_context=$(STATUS_MODEL_FINISH_CONTEXT "$record_file"); then
     IFS=$'\t' read -r host_record_state fresh_package_count persisted_completed_operation_id \
@@ -1332,6 +1869,7 @@ def controller_snapshot_validation_reason(snapshot, existing_record, checked_at)
         "captured_at", "generation", "generation_present", "active", "active_present",
         "operation_id", "operation_present", "invalidated", "invalidated_present",
         "invalidated_at", "invalidated_at_present", "target_id", "target_type", "node",
+        "owner_generation", "owner_generation_present",
     }
     if not isinstance(snapshot, dict):
         return "missing"
@@ -1401,6 +1939,7 @@ def controller_snapshot_validation_reason(snapshot, existing_record, checked_at)
 
     comparisons = (
         ("generation", "generation_present", "package_mutation_generation", 0),
+        ("owner_generation", "owner_generation_present", "owner_generation", 0),
         ("active", "active_present", "package_mutation_in_progress", False),
         ("operation_id", "operation_present", "package_mutation_operation_id", None),
         ("invalidated", "invalidated_present", "package_data_invalidated", None),
@@ -1410,7 +1949,12 @@ def controller_snapshot_validation_reason(snapshot, existing_record, checked_at)
         present = snapshot.get(snapshot_presence)
         if type(present) is not bool:
             return "snapshot_presence_invalid"
-        record_present = record_key in existing_record
+        # A missing owner_generation in a legacy status file is the same
+        # logical epoch as an explicitly initialized zero.  Its materialized
+        # presence must not invalidate an otherwise unchanged check snapshot.
+        if record_key == "owner_generation":
+            present = True
+        record_present = record_key in existing_record or record_key == "owner_generation"
         if present != record_present:
             return "snapshot_state_changed"
         value = existing_record.get(record_key, default)
@@ -1418,6 +1962,8 @@ def controller_snapshot_validation_reason(snapshot, existing_record, checked_at)
             return "snapshot_state_changed"
     if snapshot["generation_present"] and not valid_generation(snapshot["generation"]):
         return "snapshot_generation_invalid"
+    if (type(snapshot["owner_generation"]) is not int or snapshot["owner_generation"] < 0):
+        return "snapshot_owner_generation_invalid"
     if snapshot["active_present"] and type(snapshot["active"]) is not bool:
         return "snapshot_mutation_state_invalid"
     if snapshot["invalidated_present"] and type(snapshot["invalidated"]) is not bool:
@@ -1652,6 +2198,26 @@ with open(record_file, encoding="utf-8") as records:
                 raise ValueError(f"target identity mismatch for {target_id}: external node")
             if existing_node and check_status != "history_only" and (not node or existing_node != node):
                 raise ValueError(f"target identity mismatch for {target_id}: node")
+        if imported_status_metadata and target_type in {"lxc", "vm"}:
+            owner_snapshot = controller_check_snapshot or controller_check_snapshots.get(target_id)
+            if isinstance(owner_snapshot, dict):
+                expected_epoch = owner_snapshot.get("owner_generation", 0)
+                expected_present = owner_snapshot.get("owner_generation_present", False)
+                existing_epoch = existing_record.get("owner_generation", 0) if isinstance(existing_record, dict) else 0
+                if (type(expected_epoch) is not int or expected_epoch < 0 or
+                        type(expected_present) is not bool or
+                        type(existing_epoch) is not int or existing_epoch < 0 or
+                        expected_epoch != existing_epoch):
+                    print(
+                        f"STATUS_MODEL_IMPORT_REJECTED target={target_id} reason=owner_generation_changed",
+                        file=sys.stderr,
+                    )
+                    continue
+        if target_type in {"lxc", "vm"}:
+            owner_generation = existing_record.get("owner_generation", 0) if isinstance(existing_record, dict) else 0
+            if type(owner_generation) is not int or owner_generation < 0:
+                raise ValueError(f"target owner generation is invalid for {target_id}")
+            record["owner_generation"] = owner_generation
         task_guard_blocked, task_guard_state = unresolved_proxmox_task_guard(
             target_id, target_type, node
         )
@@ -1682,6 +2248,8 @@ with open(record_file, encoding="utf-8") as records:
                 updater == "apt" or security_updates is not None
             ),
         })
+        if isinstance(existing_record, dict) and "owner_generation" in existing_record:
+            record["owner_generation"] = existing_record.get("owner_generation")
         if target_type == "host":
             # A quiescence proof is scoped to one successful host package
             # observation. Never let a previous proof survive a later check.
@@ -3079,11 +3647,13 @@ if len(matches) != 1:
     raise SystemExit(46)
 record = matches[0]
 generation = record.get("package_mutation_generation")
+owner_generation = record.get("owner_generation", 0)
 invalidated_at = record.get("package_data_invalidated_at")
 if (record.get("package_mutation_in_progress") is not True or
         record.get("package_data_invalidated") is not True or
         record.get("package_mutation_operation_id") != operation_id or
         type(generation) is not int or generation < 1 or
+        type(owner_generation) is not int or owner_generation < 0 or
         not isinstance(invalidated_at, str)):
     raise SystemExit(46)
 try:
@@ -3105,6 +3675,8 @@ context = {
         "package_data_invalidated_at": invalidated_at,
     }],
 }
+if target_type in {"lxc", "vm"}:
+    context["targets"][0]["owner_generation"] = owner_generation
 json.dump(context, sys.stdout, separators=(",", ":"), sort_keys=True)
 sys.stdout.write("\n")
 PY
@@ -3163,12 +3735,14 @@ for specification in specifications:
         raise SystemExit(46)
     record = matches[0]
     generation = record.get("package_mutation_generation")
+    owner_generation = record.get("owner_generation", 0)
     invalidated_at = record.get("package_data_invalidated_at")
     if (record.get("type") != target_type or record.get("node") != target_node or
             record.get("package_mutation_in_progress") is not True or
             record.get("package_data_invalidated") is not True or
             record.get("package_mutation_operation_id") != operation_id or
             type(generation) is not int or generation < 1 or
+            type(owner_generation) is not int or owner_generation < 0 or
             not isinstance(invalidated_at, str) or not invalidated_at):
         raise SystemExit(46)
     try:
@@ -3181,6 +3755,7 @@ for specification in specifications:
         "id": target_id,
         "type": target_type,
         "node": target_node,
+        "owner_generation": owner_generation,
         "package_mutation_generation": generation,
         "package_mutation_in_progress": True,
         "package_mutation_operation_id": operation_id,
@@ -3260,6 +3835,7 @@ for item in targets:
         "id": item["id"],
         "type": item.get("type"),
         "node": item.get("node"),
+        "owner_generation": item.get("owner_generation", 0),
         "generation_present": "package_mutation_generation" in item,
         "generation": item.get("package_mutation_generation"),
         "active_present": "package_mutation_in_progress" in item,

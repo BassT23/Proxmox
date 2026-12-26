@@ -4,6 +4,17 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Guest status now treats VMID plus guest type as the logical identity within
+  one Proxmox cluster and the node as a mutable owner. A verified owner change
+  is reconciled atomically with a monotonically increasing owner generation;
+  old package observations are invalidated while guest history and settings
+  are preserved. Active mutations, unresolved task guards, pending remote
+  handoffs, migration/configuration locks, ambiguous inventory, and unverified
+  owners remain blocking. Verified terminal guards are archived. Stale check
+  handbacks and separate `last_update` projections are rejected even after an
+  A-to-B-to-A move. Existing status files initialize the owner generation
+  automatically. A blocked guest no longer aborts checks for unrelated guests
+  or external targets.
 - Proxmox guest templates are identified only by the active native
   `template: 1` property. Checks, updates, backups, lifecycle actions, and
   explicit reboot jobs now skip confirmed templates and fail closed when the

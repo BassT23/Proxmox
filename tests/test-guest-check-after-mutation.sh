@@ -194,6 +194,7 @@ cluster_target_resolve() {
   CLUSTER_TARGET_LOCAL=true
   return 0
 }
+cluster_target_owner_ready() { CLUSTER_TARGET_OWNER_DIAGNOSTIC=verified; return 0; }
 CAPTURE_UPDATE_PENDING_BEFORE() { :; }
 CAPTURE_STARTED_GUEST_UPDATE_PENDING_BEFORE() { UU_UPDATE_PENDING_BEFORE_TARGET=110; UU_UPDATE_PENDING_BEFORE=76; return 0; }
 UPDATE_TARGET_CAPABILITY_GUARD() { return 0; }
@@ -508,6 +509,7 @@ source "$STATUS_MODEL_SCRIPT"
 source "$ROOT_DIR/cluster-target.sh"
 source "$WORK_DIR/production-functions.sh"
 cluster_target_resolve() { CLUSTER_TARGET_KIND=container; CLUSTER_TARGET_NODE=node1; CLUSTER_TARGET_LOCAL=true; }
+cluster_target_owner_ready() { CLUSTER_TARGET_OWNER_DIAGNOSTIC=verified; return 0; }
 CAPTURE_UPDATE_PENDING_BEFORE() { :; }
 MARK_PACKAGE_DATA_INVALIDATED 110 lxc
 set +e
