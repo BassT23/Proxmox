@@ -4,6 +4,14 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Fresh remote package checks immediately after a verified guest owner change
+  no longer mistake migration invalidation for a newly started package
+  reservation. The controller records the invalidation cause and exempts only
+  the owner-change case from reservation grace; owner epoch, unchanged
+  controller snapshot, exact target context, freshness, quiescence, mutation,
+  and task-guard checks remain required. Mutation, failed-check, remote,
+  legacy, and unknown invalidations retain the existing grace and fail-closed
+  behavior.
 - Guest status now treats VMID plus guest type as the logical identity within
   one Proxmox cluster and the node as a mutable owner. A verified owner change
   is reconciled atomically with a monotonically increasing owner generation;

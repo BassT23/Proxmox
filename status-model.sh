@@ -429,6 +429,7 @@ record["package_mutation_in_progress"] = False
 record["package_data_invalidated"] = True
 record["package_data_invalidated_at"] = datetime.now(timezone.utc).isoformat(
     timespec="microseconds").replace("+00:00", "Z")
+record["package_data_invalidation_reason"] = "guest_owner_changed"
 record["updates"] = {"available": None}
 record["normal_updates"] = None
 record["security_updates"] = None
@@ -624,6 +625,8 @@ try:
                 "invalidated_present": "package_data_invalidated" in target,
                 "invalidated_at": target.get("package_data_invalidated_at"),
                 "invalidated_at_present": "package_data_invalidated_at" in target,
+                "invalidation_reason": target.get("package_data_invalidation_reason"),
+                "invalidation_reason_present": "package_data_invalidation_reason" in target,
                 "captured_at": captured_at,
             }
 except (OSError, ValueError, TypeError):
@@ -661,9 +664,15 @@ try:
                 "generation": item.get("package_mutation_generation"),
                 "active": item.get("package_mutation_in_progress"),
                 "operation_id": item.get("package_mutation_operation_id"),
+                "invalidated": item.get("package_data_invalidated"),
+                "invalidated_at": item.get("package_data_invalidated_at"),
+                "invalidation_reason": item.get("package_data_invalidation_reason"),
                 "generation_present": "package_mutation_generation" in item,
                 "active_present": "package_mutation_in_progress" in item,
                 "operation_present": "package_mutation_operation_id" in item,
+                "invalidated_present": "package_data_invalidated" in item,
+                "invalidated_at_present": "package_data_invalidated_at" in item,
+                "invalidation_reason_present": "package_data_invalidation_reason" in item,
             }
             for item in payload.get("targets", [])
             if isinstance(item, dict) and item.get("id")
@@ -1868,7 +1877,8 @@ def controller_snapshot_validation_reason(snapshot, existing_record, checked_at)
     required = {
         "captured_at", "generation", "generation_present", "active", "active_present",
         "operation_id", "operation_present", "invalidated", "invalidated_present",
-        "invalidated_at", "invalidated_at_present", "target_id", "target_type", "node",
+        "invalidated_at", "invalidated_at_present", "invalidation_reason",
+        "invalidation_reason_present", "target_id", "target_type", "node",
         "owner_generation", "owner_generation_present",
     }
     if not isinstance(snapshot, dict):
@@ -1911,6 +1921,21 @@ def controller_snapshot_validation_reason(snapshot, existing_record, checked_at)
     # published the unit or process. The mutation timestamp is controller
     # state, so compare it with the controller snapshot time (not a remote
     # host's potentially skewed wall clock).
+    invalidation_reason_present = snapshot.get("invalidation_reason_present")
+    if type(invalidation_reason_present) is not bool:
+        return "snapshot_presence_invalid"
+    owner_reconciliation_invalidation = (
+        target_type in {"lxc", "vm"} and
+        invalidation_reason_present is True and
+        snapshot.get("invalidation_reason") == "guest_owner_changed" and
+        snapshot.get("invalidated_present") is True and
+        snapshot.get("invalidated") is True and
+        snapshot.get("active_present") is True and
+        snapshot.get("active") is False and
+        snapshot.get("owner_generation_present") is True and
+        type(snapshot.get("owner_generation")) is int and
+        snapshot.get("owner_generation", 0) > 0
+    )
     reservation_value = snapshot.get("invalidated_at")
     if snapshot.get("invalidated_at_present") is True:
         reservation_stamp = valid_timestamp(reservation_value)
@@ -1934,7 +1959,8 @@ def controller_snapshot_validation_reason(snapshot, existing_record, checked_at)
     except (AttributeError, TypeError, ValueError):
         return "reservation_timestamp_invalid"
     if (reservation_dt.tzinfo is None or
-            (captured_dt.astimezone(timezone.utc) - reservation_dt.astimezone(timezone.utc)).total_seconds() < 60):
+            (not owner_reconciliation_invalidation and
+             (captured_dt.astimezone(timezone.utc) - reservation_dt.astimezone(timezone.utc)).total_seconds() < 60)):
         return "reservation_grace_active"
 
     comparisons = (
@@ -1944,6 +1970,7 @@ def controller_snapshot_validation_reason(snapshot, existing_record, checked_at)
         ("operation_id", "operation_present", "package_mutation_operation_id", None),
         ("invalidated", "invalidated_present", "package_data_invalidated", None),
         ("invalidated_at", "invalidated_at_present", "package_data_invalidated_at", None),
+        ("invalidation_reason", "invalidation_reason_present", "package_data_invalidation_reason", None),
     )
     for snapshot_value, snapshot_presence, record_key, default in comparisons:
         present = snapshot.get(snapshot_presence)
@@ -2316,6 +2343,9 @@ with open(record_file, encoding="utf-8") as records:
             record["package_mutation_operation_id"] = existing_record["package_mutation_operation_id"]
         if existing_invalidated_at and record.get("package_data_invalidated") is True:
             record["package_data_invalidated_at"] = existing_invalidated_at
+        if (existing_invalidated and isinstance(existing_record, dict) and
+                "package_data_invalidation_reason" in existing_record):
+            record["package_data_invalidation_reason"] = existing_record["package_data_invalidation_reason"]
         incoming_generation = imported_package_check_generation
         incoming_started_during_mutation = imported_package_check_started_during_mutation
         generation_matches = valid_generation(incoming_generation) and incoming_generation == existing_generation
@@ -2560,7 +2590,8 @@ with open(record_file, encoding="utf-8") as records:
             # new package state. Preserve the previous package provenance.
             for key in ("updates", "normal_updates", "security_updates", "packages", "package_checked_at",
                         "package_mutation_generation", "package_mutation_in_progress",
-                        "package_mutation_operation_id", "package_data_invalidated", "package_data_invalidated_at"):
+                        "package_mutation_operation_id", "package_data_invalidated", "package_data_invalidated_at",
+                        "package_data_invalidation_reason"):
                 if key in existing_record:
                     record[key] = copy.deepcopy(existing_record[key])
         elif package_result_safe and package_timestamp is not None:
@@ -2575,6 +2606,7 @@ with open(record_file, encoding="utf-8") as records:
             record["package_mutation_in_progress"] = False
             record["package_data_invalidated"] = False
             record.pop("package_data_invalidated_at", None)
+            record.pop("package_data_invalidation_reason", None)
             if inactive_invalidation_clear or quiescent_invalidation_clear:
                 # This operation marker belongs to an orphaned reservation:
                 # an unchanged controller snapshot and a fresh, successful
@@ -2597,7 +2629,8 @@ with open(record_file, encoding="utf-8") as records:
             # null counts and a newer observation timestamp.
             for key in ("updates", "normal_updates", "security_updates", "packages", "package_checked_at",
                         "package_mutation_generation", "package_mutation_in_progress",
-                        "package_mutation_operation_id", "package_data_invalidated", "package_data_invalidated_at"):
+                        "package_mutation_operation_id", "package_data_invalidated", "package_data_invalidated_at",
+                        "package_data_invalidation_reason"):
                 if key in existing_record:
                     record[key] = copy.deepcopy(existing_record[key])
 
@@ -2655,6 +2688,7 @@ with open(record_file, encoding="utf-8") as records:
             record["package_data_invalidated_at"] = datetime.now(timezone.utc).isoformat(
                 timespec="microseconds"
             ).replace("+00:00", "Z")
+            record["package_data_invalidation_reason"] = "package_check_failed"
 
         if error_code == "TEMPLATE_TARGET" and check_status != "history_only":
             # A template is not an executable package target. Do not display
@@ -2670,6 +2704,9 @@ with open(record_file, encoding="utf-8") as records:
             incoming_invalidated_at = valid_timestamp(imported_package_data_invalidated_at)
             if imported_package_data_invalidated is True:
                 record["package_data_invalidated"] = True
+                record["package_data_invalidation_reason"] = (
+                    "package_mutation" if existing_mutation_active else "remote_status_invalidated"
+                )
                 if incoming_invalidated_at:
                     record["package_data_invalidated_at"] = incoming_invalidated_at
             elif imported_package_data_invalidated is False and not package_result_safe and existing_invalidated:
@@ -2692,6 +2729,8 @@ with open(record_file, encoding="utf-8") as records:
                 record["package_data_invalidated"] = existing_record["package_data_invalidated"]
             if "package_data_invalidated_at" in existing_record:
                 record["package_data_invalidated_at"] = existing_record["package_data_invalidated_at"]
+            if "package_data_invalidation_reason" in existing_record:
+                record["package_data_invalidation_reason"] = existing_record["package_data_invalidation_reason"]
         if target_type == "host":
             # Host identity comes from the cluster resolver, never from a
             # stale guest name carried by an older status record.
@@ -2828,7 +2867,8 @@ existing_package_state = {
     key: record[key] for key in (
         "updates", "normal_updates", "security_updates", "packages", "package_checked_at",
         "package_mutation_generation", "package_mutation_in_progress",
-        "package_mutation_operation_id", "package_data_invalidated", "package_data_invalidated_at"
+        "package_mutation_operation_id", "package_data_invalidated", "package_data_invalidated_at",
+        "package_data_invalidation_reason"
     ) if key in record
 }
 
@@ -2941,6 +2981,7 @@ if package_result_safe:
     record["package_mutation_in_progress"] = False
     record["package_data_invalidated"] = False
     record.pop("package_data_invalidated_at", None)
+    record.pop("package_data_invalidation_reason", None)
     try:
         package_details = json.loads(package_details_json) if package_details_json else None
     except (TypeError, ValueError):
@@ -2972,6 +3013,7 @@ if error_code in {"APT_CHECK_FAILED", "APT_REFRESH_PRIVILEGE_REQUIRED", "APT_COU
     record["package_data_invalidated_at"] = datetime.now(timezone.utc).isoformat(
         timespec="microseconds"
     ).replace("+00:00", "Z")
+    record["package_data_invalidation_reason"] = "package_check_failed"
 if package_result_ok and not package_result_safe:
     # A successful-looking result without a captured generation has no safe
     # relationship to the target's mutation epoch.
@@ -3418,6 +3460,7 @@ record["package_data_invalidated"] = True
 record["package_data_invalidated_at"] = (
     datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 )
+record["package_data_invalidation_reason"] = "package_mutation"
 
 directory = os.path.dirname(os.path.abspath(status_file)) or "."
 fd, temporary = tempfile.mkstemp(prefix=".status.", dir=directory, text=True)

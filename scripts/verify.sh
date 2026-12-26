@@ -99,6 +99,7 @@ shell_tests=(
   tests/test-webui-reboot-lifecycle.sh
   tests/test-proxmox-template-safety.sh
   tests/test-guest-owner-reconciliation.sh
+  tests/test-post-migration-package-reconciliation.sh
   tests/test-proxmox-output-debug.sh
   tests/test-vm-shared-os-detection.sh
   tests/test-job-runner-log-filter.sh
