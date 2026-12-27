@@ -2144,11 +2144,13 @@ CHECK_RECONCILE_EXISTING_TASK() {
   esac
   CHECK_REMOTE_TARGET_PHASE task_reconcile_guard_end "rc=0 verb=${PROXMOX_TASK_LAST_VERB:-unknown}"
   CHECK_RECOVERED_TASK_ORIGINAL_STATE="${PROXMOX_TASK_LAST_ORIGINAL_STATE:-unknown}"
-  if [[ "$status" == 'status: stopped' && "${PROXMOX_TASK_LAST_VERB:-}" == vzdump ]]; then
-    # A backup guard records the guest state when vzdump was submitted, which
-    # may be running even when this update job started the guest from stopped.
-    # The verified post-task PVE state is the safe recovery baseline for this
-    # check; STOPPED/STOPPED_VM still controls whether the check may start it.
+  if [[ "$status" == 'status: stopped' ]]; then
+    # A completed task guard describes an earlier operation, not this check's
+    # initial lifecycle state. In particular, a guard created by a transfer
+    # task can retain original_guest_state=running even though this new check
+    # observed the guest stopped. Use the freshly verified PVE state as this
+    # check's restoration baseline; the existing check policy still controls
+    # whether the guest may be started, and task/identity checks remain intact.
     CHECK_RECOVERED_TASK_ORIGINAL_STATE=stopped
   fi
   return 0

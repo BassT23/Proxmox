@@ -44,21 +44,26 @@ GUARD_CALLS=0
 CHECK_REMOTE_TARGET_PHASE() { :; }
 printf '%s\n' "$SCENARIO" > "$EVENTS"
 PCT_STATE=stopped QM_STATE=running
-if [[ "$SCENARIO" == lxc-stopped-after-backup* || "$SCENARIO" == lxc-unsafe-restore ]]; then
+if [[ "$SCENARIO" == lxc-stopped-after-backup* ||
+  "$SCENARIO" == lxc-stopped-after-completed-push* || "$SCENARIO" == lxc-unsafe-restore ]]; then
   PCT_STATE=stopped
   guard_target=984 guard_kind=lxc original=running
 else
-  QM_STATE=running
+  [[ "$SCENARIO" != vm-stopped-after-completed-push* ]] || QM_STATE=stopped
   guard_target=983 guard_kind=vm original=stopped
 fi
-python3 - "$UU_PROXMOX_TASK_GUARD_DIR/target-$guard_target.json" "$guard_target" "$guard_kind" "$original" <<'PY'
+guard_verb=start
+[[ "$SCENARIO" != lxc-stopped-after-backup* && "$SCENARIO" != lxc-unsafe-restore ]] || guard_verb=vzdump
+[[ "$SCENARIO" != lxc-stopped-after-completed-push* &&
+  "$SCENARIO" != vm-stopped-after-completed-push* ]] || guard_verb=push
+python3 - "$UU_PROXMOX_TASK_GUARD_DIR/target-$guard_target.json" "$guard_target" "$guard_kind" "$original" "$guard_verb" <<'PY'
 import json, sys
-path, target, kind, original = sys.argv[1:]
+path, target, kind, original, verb = sys.argv[1:]
 with open(path, "w", encoding="utf-8") as output:
     json.dump({
         "target_id": target, "target_type": kind, "owner_node": "Test-Node",
         "operation_id": "uu-op-20261212T200000000000000-1-2",
-        "state": "task-completed", "verb": "vzdump" if kind == "lxc" else "start",
+        "state": "task-completed", "verb": verb,
         "original_guest_state": original, "verification_state": "pending",
         "upid": "UPID:Test-Node:00000001:00000002:00000003:vzdump:983:root@pam:",
         "exitstatus": "OK", "started_at": "2026-12-12T20:00:00Z", "started_epoch": 1,
@@ -148,8 +153,18 @@ CHECK_GUEST_LIFECYCLE_PROBE() {
   fi
   printf 'UU_GUEST_READY|systemd|fixture-boot-marker\n'
 }
-CHECK_CONTAINER() { printf 'check-lxc %s\n' "$1" >> "$EVENTS"; CHECK_AFTER_CHECK=true; return 0; }
-CHECK_VM() { printf 'check-vm %s\n' "$1" >> "$EVENTS"; CHECK_AFTER_CHECK=true; return 0; }
+CHECK_CONTAINER() {
+  printf 'check-lxc %s\n' "$1" >> "$EVENTS"
+  CHECK_AFTER_CHECK=true
+  [[ "$SCENARIO" != *-check-fails ]] || return 7
+  return 0
+}
+CHECK_VM() {
+  printf 'check-vm %s\n' "$1" >> "$EVENTS"
+  CHECK_AFTER_CHECK=true
+  [[ "$SCENARIO" != *-check-fails ]] || return 7
+  return 0
+}
 WAIT_FOR_QGA() { return 0; }
 VM_IS_WINDOWS() { return 1; }
 PROXMOX_TASK_LAST_DIAGNOSTIC=none
@@ -158,8 +173,14 @@ PROXMOX_TASK_LAST_DIAGNOSTIC=none
 source "$FUNCTION_FILE"
 case "$SCENARIO" in
   lxc-stopped-after-backup|lxc-stopped-after-backup-transient) CHECK_SINGLE_CONTAINER 984 ;;
+  lxc-stopped-after-completed-push|lxc-stopped-after-completed-push-check-fails)
+    CHECK_SINGLE_CONTAINER 984
+    ;;
   lxc-unsafe-restore) CHECK_SINGLE_CONTAINER 984 || : ;;
   vm-original-stopped|vm-transient-restore|vm-guard-reconcile-failure) CHECK_VM_LIFECYCLE 983 ;;
+  vm-stopped-after-completed-push|vm-stopped-after-completed-push-check-fails)
+    CHECK_VM_LIFECYCLE 983
+    ;;
   vm-unsafe-restore) CHECK_VM_LIFECYCLE 983 || : ;;
 esac
 HARNESS
@@ -189,7 +210,7 @@ shutdown_line=$(grep -n -F 'pct shutdown 984' "$EVENTS_FILE" | cut -d: -f1)
 
 EVENTS_FILE="$WORK_DIR/lxc-unsafe.events"
 EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" lxc-unsafe-restore "$EVENTS_FILE" "$FUNCTIONS"
-grep -Fqx 'probe 2 unsafe' "$EVENTS_FILE"
+grep -Fqx 'probe 2 unsafe' "$EVENTS_FILE" || { cat "$EVENTS_FILE" >&2; exit 1; }
 ! grep -Fq 'pct shutdown 984' "$EVENTS_FILE"
 grep -Fq 'restore_readiness_probe_failed:rc=41' "$EVENTS_FILE"
 
@@ -227,5 +248,37 @@ check_line=$(grep -n -F 'check-vm 983' "$EVENTS_FILE" | cut -d: -f1)
 shutdown_line=$(grep -n -F 'qm shutdown 983' "$EVENTS_FILE" | cut -d: -f1)
 (( check_line < shutdown_line ))
 grep -Fqx 'reconcile vm 983 stopped' "$EVENTS_FILE"
+
+# A terminal task guard may describe a previous operation that observed the
+# guest running. Its historical original_guest_state must not override the
+# current, verified stopped state for this new check. This reproduces the
+# remote-check regression: the worker reconciles an old push task, temporarily
+# starts the stopped guest, checks it, and must restore it even if the package
+# check itself fails.
+for scenario in lxc-stopped-after-completed-push vm-stopped-after-completed-push; do
+  EVENTS_FILE="$WORK_DIR/$scenario.events"
+  EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" "$scenario" "$EVENTS_FILE" "$FUNCTIONS"
+  grep -Fqx "$( [[ "$scenario" == lxc-* ]] && printf 'check-lxc 984' || printf 'check-vm 983' )" "$EVENTS_FILE"
+  if [[ "$scenario" == lxc-* ]]; then
+    grep -Fqx 'pct start 984' "$EVENTS_FILE"
+    grep -Fqx 'pct shutdown 984' "$EVENTS_FILE" || { cat "$EVENTS_FILE" >&2; exit 1; }
+  else
+    grep -Fqx 'qm start 983' "$EVENTS_FILE"
+    grep -Fqx 'qm shutdown 983' "$EVENTS_FILE" || { cat "$EVENTS_FILE" >&2; exit 1; }
+  fi
+done
+
+for scenario in lxc-stopped-after-completed-push-check-fails vm-stopped-after-completed-push-check-fails; do
+  EVENTS_FILE="$WORK_DIR/$scenario.events"
+  if EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" "$scenario" "$EVENTS_FILE" "$FUNCTIONS"; then
+    printf 'expected package-check failure for %s\n' "$scenario" >&2
+    exit 1
+  else
+    rc=$?
+  fi
+  [[ "$rc" -eq 7 ]]
+  grep -Fq 'start ' "$EVENTS_FILE"
+  grep -Fq 'shutdown ' "$EVENTS_FILE"
+done
 
 printf 'individual check task recovery and original lifecycle: PASS\n'
