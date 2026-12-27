@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2317,SC2154
-# Remote node references of a cluster update (record-remote) have no local job
-# state, so the job retention never retired them and their worker workspaces
-# stayed in /tmp on the node. cleanup_remote_refs retires them by age, and runs
-# after record-remote. Fresh ones, ones with a local job state, ones being
-# refreshed, and ones whose node cannot be reached are left alone.
+# Remote references without accepted status handback stay pending regardless
+# of age. Cleanup may prune only references already terminally imported or
+# explicitly retired; it never deletes a pending worker artifact.
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -58,7 +56,19 @@ else
   exit 1
 fi
 EOF
-chmod 755 "$WORK_DIR/bin/ssh" "$WORK_DIR/bin/systemctl"
+cat > "$WORK_DIR/bin/journalctl" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+cat > "$WORK_DIR/check-cli" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  check|check-node|status-import) exit 0 ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod 755 "$WORK_DIR/bin/ssh" "$WORK_DIR/bin/systemctl" "$WORK_DIR/bin/journalctl" "$WORK_DIR/check-cli"
 export PATH="$WORK_DIR/bin:$PATH" SSH_LOG
 
 COUNTER=0
@@ -99,7 +109,10 @@ runner() {
   UU_JOB_STATE_DIR="$JOBS" UU_LOCAL_FILES="$ROOT_DIR" \
     UU_REMOTE_JOB_STATE_DIR="$REMOTE_JOBS" UU_COROSYNC_CONFIG_FILE="$COROSYNC_CONFIG" \
     UU_INTERNAL_SSH_CONFIG_FILE="$INTERNAL_SSH_CONFIG" \
+    UU_CHECK_CLI="$WORK_DIR/check-cli" \
     UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
+    STATUS_MODEL_RECORD_FILE="$WORK_DIR/status.records" \
+    STATUS_MODEL_GENERATION_FILE="$WORK_DIR/status.generations" \
     UU_REMOTE_REF_DONE_DAYS="${DONE_DAYS:-7}" \
     UU_REMOTE_REF_PENDING_DAYS="${PENDING_DAYS:-14}" \
     bash "$ROOT_DIR/job-runner.sh" "$@"
@@ -126,18 +139,18 @@ make_ref refreshing "done" 30 none; refreshing=$REF_UNIT
 mkdir "$REFS/$refreshing.ref.refresh.lock"
 make_ref foreign pending 20 foreign; foreign=$REF_UNIT
 
-# 1. The retention itself (nothing registered): old ones go, the rest stays. The
-#    unreachable node keeps its reference and workspace for a later retry.
+# 1. Done refs age out. Pending refs never age out, including when their owner
+#    is unreachable or the worker state says terminal but its artifact is not
+#    yet imported/reconciled.
 SSH_DOWN=true runner list >/dev/null 2>&1 || true
 present "$down_pending"
-present "$old_pending"        # the same unreachable run: nothing is removed without the node
+present "$old_pending"
 test -d "$WS_down_pending"
 runner list >/dev/null 2>&1 || true
 absent "$old_done"
-absent "$old_pending"
-test ! -e "$WS_old_pending"
+present "$old_pending"
+test -d "$WS_old_pending"
 test ! -e "$REFS/$old_done.cache"
-test ! -e "$REFS/$old_pending.cache"
 
 # 2. Everything that must survive.
 present "$new_done"
@@ -148,12 +161,13 @@ present "$refreshing"          # an import is running
 # A pending reference with a foreign path is retained and cannot trigger cleanup.
 present "$foreign"
 test -d "$WS_foreign"
-# The reference whose node was unreachable in the first pass is retired now that it answers.
-absent "$down_pending"
-test ! -e "$WS_down_pending"
+# Owner reachability alone does not age-retire an unresolved reference; normal
+# refresh/reconciliation must first account for its worker artifact.
+present "$down_pending"
+test -d "$WS_down_pending"
 
-# 3. A valid canonical node/host pair may remove the remote workspace. Unknown
-#    and contradictory pairs must remain untouched and must not invoke rm -rf.
+# 3. Pending workspaces are not removed by retention, even with valid owner
+#    identity. Unknown and contradictory owner pairs likewise remain untouched.
 JOBS="$WORK_DIR/identity-jobs"
 REFS="$JOBS/remote"
 mkdir -p "$REFS"
@@ -164,13 +178,15 @@ sed -i 's/^owner_node=.*/owner_node=unknown-node/' "$REFS/$unknown.ref"
 make_ref mismatch pending 20 real; mismatch=$REF_UNIT
 sed -i 's/^owner_host=.*/owner_host=127.0.0.2/' "$REFS/$mismatch.ref"
 runner list >/dev/null 2>&1 || true
-absent "$valid"
-test ! -e "$WS_valid"
+present "$valid"
+test -d "$WS_valid"
 present "$unknown"
 test -d "$WS_unknown"
 present "$mismatch"
 test -d "$WS_mismatch"
-test "$(wc -l < "$SSH_LOG")" -eq 1
+! grep -Fq "$WS_valid" "$SSH_LOG"
+! grep -Fq "$WS_unknown" "$SSH_LOG"
+! grep -Fq "$WS_mismatch" "$SSH_LOG"
 
 # 4. A legacy fallback without a verifiable cluster inventory fails closed.
 JOBS="$WORK_DIR/no-inventory-jobs"
@@ -184,7 +200,7 @@ test -d "$WS_no_inventory"
 test ! -s "$SSH_LOG"
 COROSYNC_CONFIG="$WORK_DIR/corosync.conf"
 
-# 5. The per-reference lock is atomic: two pruners produce one remote cleanup.
+# 5. Concurrent cleanup cannot delete or rewrite a pending reference.
 JOBS="$WORK_DIR/parallel-jobs"
 REFS="$JOBS/remote"
 mkdir -p "$REFS"
@@ -194,13 +210,13 @@ make_ref parallel pending 20 real; parallel=$REF_UNIT
 ( SSH_DELAY=0.2 runner list >/dev/null 2>&1 ) & second_pid=$!
 wait "$first_pid"
 wait "$second_pid"
-absent "$parallel"
-test ! -e "$WS_parallel"
-test "$(wc -l < "$SSH_LOG")" -eq 1
+present "$parallel"
+test -d "$WS_parallel"
+test ! -s "$SSH_LOG"
 test ! -e "$REFS/$parallel.ref.prune.lock"
 
-# 6. A failed remote cleanup leaves the reference for retry and removes its
-#    short-lived lock even though the SSH rm command failed.
+# 6. A pending reference with a remotely failing cleanup command is never sent
+#    a destructive cleanup command and remains available for regular recovery.
 JOBS="$WORK_DIR/error-jobs"
 REFS="$JOBS/remote"
 mkdir -p "$REFS"
@@ -210,7 +226,7 @@ SSH_RM_FAIL=true runner list >/dev/null 2>&1 || true
 present "$rm_error"
 test -d "$WS_rm_error"
 test ! -e "$REFS/$rm_error.ref.prune.lock"
-test "$(wc -l < "$SSH_LOG")" -eq 1
+test ! -s "$SSH_LOG"
 
 # An aged pending reference cannot authorize pruning while the remote worker's
 # persisted state and systemd both show it is still active.

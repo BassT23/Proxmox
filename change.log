@@ -44,6 +44,21 @@ Fixed:
   stale-state notice and automatic retry; safe server-side diagnostics identify
   runner availability, timeout, and exit-code failures without logging command
   output or secrets.
+- Remote-reference reconciliation and retention now share a stable per-reference
+  `flock`, while legacy `.refresh.lock` and `.prune.lock` directories remain
+  interoperability barriers. Kernel locks release on process exit or reboot;
+  stable lock files are never unlinked, avoiding split-inode races. Ownerless
+  legacy locks require an explicit operator recovery command and confirmation;
+  age alone never clears them or retires a pending reference. New worker states
+  persist the systemd invocation ID. If an old worker state or result workspace
+  is missing, recovery requires one exact invocation with a PID-1 journal start
+  event and a terminal unit-state event (successful or failed); a completed
+  systemd start job alone is insufficient. These records prove only that the
+  worker ended, never that its update succeeded.
+  An unrecoverable result is marked `retired` with a reason and followed by the
+  regular scoped check; unknown, conflicting, unreachable, or active cases stay
+  pending, and current mutation reservations and historical update results are
+  not cleared or rewritten.
 
 **v5.2-beta.6** (17.12.2026)
 

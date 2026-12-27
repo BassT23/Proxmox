@@ -106,6 +106,7 @@ started_at=2026-12-06T10:00:00Z
 finished_at=2026-12-06T10:05:00Z
 exit_code=0
 type=update
+operation_id=$operation_id
 message=
 source=webui
 guest_job_id=

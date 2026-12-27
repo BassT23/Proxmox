@@ -35,7 +35,11 @@ if [[ "$command_text" == *'os.lstat'* ]]; then
     unknown) printf '%s\n' unknown; exit 0 ;;
   esac
 fi
-bash -c "$command_text"
+output=$(bash -c "$command_text") || rc=$?
+rc=${rc:-0}
+printf 'rc=%s output=%q\n' "$rc" "$output" >> "$REMOTE_RESPONSE_LOG"
+printf '%s\n' "$output"
+exit "$rc"
 EOF
 cat > "$WORK_DIR/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
@@ -49,7 +53,23 @@ cat > "$WORK_DIR/bin/logger" <<'EOF'
 set -euo pipefail
 printf '%s\n' "$*" >> "$LOGGER_LOG"
 EOF
-chmod 755 "$WORK_DIR/bin/ssh" "$WORK_DIR/bin/systemctl" "$WORK_DIR/bin/logger"
+cat > "$WORK_DIR/bin/journalctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -f "${JOURNAL_FIXTURE_FILE:-}" ]] || exit 1
+cat -- "$JOURNAL_FIXTURE_FILE"
+EOF
+cat > "$WORK_DIR/bin/pvesh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${2:-}" in
+  /nodes/test-node2/lxc/*/config|/nodes/test-node2/qemu/*/config) printf '{}\n' ;;
+  /nodes/test-node2/tasks) printf '[]\n' ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod 755 "$WORK_DIR/bin/ssh" "$WORK_DIR/bin/systemctl" "$WORK_DIR/bin/logger" \
+  "$WORK_DIR/bin/journalctl" "$WORK_DIR/bin/pvesh"
 
 cat > "$WORK_DIR/status-model.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -102,9 +122,13 @@ export UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf"
 export UU_CLUSTER_RESOURCES_JSON='[{"type":"lxc","vmid":113,"node":"test-node2"},{"type":"qemu","vmid":114,"node":"test-node2"},{"type":"lxc","vmid":115,"node":"test-node2"},{"type":"qemu","vmid":116,"node":"test-node2"}]'
 export UU_INTERNAL_SSH_CONFIG_FILE="$WORK_DIR/internal-ssh.conf"
 export REMOTE_COMMAND_LOG="$WORK_DIR/remote-commands.log"
+export REMOTE_RESPONSE_LOG="$WORK_DIR/remote-responses.log"
+export JOURNAL_FIXTURE_FILE="$WORK_DIR/journal.jsonl"
 export CHECK_LOG="$WORK_DIR/check.log"
 export LOGGER_LOG="$WORK_DIR/logger.log"
 : > "$REMOTE_COMMAND_LOG"
+: > "$REMOTE_RESPONSE_LOG"
+: > "$JOURNAL_FIXTURE_FILE"
 : > "$CHECK_LOG"
 : > "$LOGGER_LOG"
 
@@ -119,6 +143,8 @@ setup_case() {
   STATUS_FILE="$CASE_DIR/status.json"
   mkdir -p "$REFS" "$REMOTE_JOBS"
   : > "$REMOTE_COMMAND_LOG"
+: > "$REMOTE_RESPONSE_LOG"
+: > "$JOURNAL_FIXTURE_FILE"
   : > "$CHECK_LOG"
 : > "$LOGGER_LOG"
 }
@@ -206,8 +232,35 @@ make_ref() {
       "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$refresh" "$workspace"
     [[ -z "$ref_operation" ]] || printf 'operation_id=%s\n' "$ref_operation"
   } > "$REFS/$unit.ref"
-  printf 'schema_version=1\nunit=%s\ntarget=113\nstate=%s\nstarted_at=2026-12-17T10:00:00Z\nfinished_at=2026-12-17T10:01:00Z\nexit_code=0\ntype=update\nsource=remote\ninteractive=false\n' \
-    "$unit" "$worker_state" > "$REMOTE_JOBS/$unit.state"
+  {
+    printf 'schema_version=1\nunit=%s\ntarget=113\nstate=%s\nstarted_at=2026-12-17T10:00:00Z\nfinished_at=2026-12-17T10:01:00Z\nexit_code=0\ntype=update\nsource=remote\nowner_node=test-node2\ninteractive=false\n' \
+      "$unit" "$worker_state"
+    [[ -z "$ref_operation" ]] || printf 'operation_id=%s\n' "$ref_operation"
+  } > "$REMOTE_JOBS/$unit.state"
+  if [[ "$workspace_mode" == missing ]]; then
+    python3 - "$JOURNAL_FIXTURE_FILE" "$unit" "$(printf '%032x' "$CASE_COUNT")" <<'PY'
+import datetime
+import json
+import sys
+path, unit, invocation = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc)
+start = int((now - datetime.timedelta(seconds=3)).timestamp() * 1_000_000)
+finish = int((now - datetime.timedelta(seconds=2)).timestamp() * 1_000_000)
+rows = [
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5", "JOB_TYPE": "start",
+     "_PID": "1", "_COMM": "systemd",
+     "_SOURCE_REALTIME_TIMESTAMP": str(start)},
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7ad2d189f7e94e70a38c781354912448", "UNIT_RESULT": "success",
+     "_PID": "1", "_COMM": "systemd",
+     "_SOURCE_REALTIME_TIMESTAMP": str(finish)},
+]
+with open(path, "w", encoding="utf-8") as output:
+    for row in rows:
+        output.write(json.dumps(row) + "\n")
+PY
+  fi
   printf '%s\t113\t%s\t2026-12-17T10:00:00Z\t2026-12-17T10:01:00Z\t0\tupdate\t\tremote\tfalse\n' \
     "$unit" "$worker_state" > "$REFS/$unit.cache"
   REF_UNIT="$unit"
@@ -231,7 +284,9 @@ runner() {
     UU_LOCAL_FILES="$WORK_DIR" UU_CLUSTER_TARGET_FILE="$ROOT_DIR/cluster-target.sh" \
     UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf" UU_CHECK_CLI="$WORK_DIR/check-cli" \
     UU_STATUS_MODEL_FILE="$STATUS_FILE" UU_STATUS_MODEL_SCRIPT="$WORK_DIR/status-model.sh" \
-    "$ROOT_DIR/job-runner.sh" "$@"
+    STATUS_MODEL_RECORD_FILE="$WORK_DIR/controller.records" \
+    STATUS_MODEL_GENERATION_FILE="$WORK_DIR/controller.generations" \
+    bash "$ROOT_DIR/job-runner.sh" "$@"
 }
 
 ref_value() { awk -F= -v key="$2" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$REFS/$1.ref"; }
@@ -247,12 +302,18 @@ assert_status_unchanged() {
 # removed. Retire only the ref, preserve mutation provenance, and attempt one
 # ordinary check; never label the missing artifact as a successful handback.
 setup_case beta5-orphan
-write_controller_status uu-op-20261214T160522000000000-100-1 true true 2026-12-14T16:05:22Z 233
+write_controller_status uu-op-20261214T160522000000000-100-1 true false 2026-12-14T16:05:22Z 233
 make_ref beta5 pending missing uu-op-20261214T160522000000000-100-1
 orphan_unit=$REF_UNIT
 cp "$STATUS_FILE" "$CASE_DIR/status.before"
 runner list > "$CASE_DIR/list.out" 2> "$CASE_DIR/runner.err"
-[[ "$(ref_value "$orphan_unit" status_refresh)" == retired ]]
+[[ "$(ref_value "$orphan_unit" status_refresh)" == retired ]] || {
+  printf 'orphan reference was not retired\n' >&2
+  cat "$CASE_DIR/list.out" "$CASE_DIR/runner.err" "$REMOTE_COMMAND_LOG" >&2
+  cat "$REMOTE_RESPONSE_LOG" >&2
+  tail -n 120 "$CASE_DIR/list.out" >&2
+  exit 1
+}
 [[ "$(ref_value "$orphan_unit" status_refresh_reason)" == workspace_missing ]]
 grep -Fq 'fresh-check check 113' "$CHECK_LOG"
 grep -Fq 'REMOTE_STATUS_REF_RETIRED target=113' "$LOGGER_LOG"
@@ -268,6 +329,229 @@ runner reconcile-remote-all >/dev/null 2> "$CASE_DIR/repeated-reconcile.err"
 [[ $(wc -l < "$CHECK_LOG") -eq "$checks_before" ]]
 assert_status_unchanged
 
+# Older workers may have no state file after systemd has collected the unit.
+# One invocation with paired start/terminal journal records proves terminality,
+# but not the missing updater result; retire only the ref and preserve status.
+setup_case journal-only-terminal
+write_controller_status uu-op-20261217T110000000000000-200-2 true false 2026-12-17T11:00:01Z 233
+make_ref journal-only pending missing
+journal_only_unit=$REF_UNIT
+unlink "$REMOTE_JOBS/$journal_only_unit.state"
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$journal_only_unit" status_refresh)" == retired ]] || {
+  cat "$CASE_DIR/runner.err" "$REMOTE_COMMAND_LOG" "$REMOTE_RESPONSE_LOG" "$JOURNAL_FIXTURE_FILE" >&2
+  exit 1
+}
+[[ "$(ref_value "$journal_only_unit" status_refresh_reason)" == terminal_artifact_unavailable ]]
+[[ "$(ref_value "$journal_only_unit" worker_invocation_id)" =~ ^[a-fA-F0-9]{32}$ ]]
+grep -Fq 'reason=terminal_artifact_unavailable' "$LOGGER_LOG"
+grep -Fq 'fresh_check_rc=0' "$LOGGER_LOG"
+assert_status_unchanged
+
+# A terminal systemd service failure is also proof that this invocation ended.
+# It retires only the reference and starts the ordinary fresh-check path; it
+# never imports or invents the missing updater result.
+setup_case journal-unit-failed
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref journal-failed pending missing
+journal_failed_unit=$REF_UNIT
+unlink "$REMOTE_JOBS/$journal_failed_unit.state"
+python3 - "$JOURNAL_FIXTURE_FILE" "$journal_failed_unit" <<'PY'
+import datetime
+import json
+import sys
+path, unit = sys.argv[1:]
+invocation = "c" * 32
+now = datetime.datetime.now(datetime.timezone.utc)
+start = int((now - datetime.timedelta(seconds=3)).timestamp() * 1_000_000)
+finish = int((now - datetime.timedelta(seconds=2)).timestamp() * 1_000_000)
+rows = [
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5", "JOB_TYPE": "start",
+     "_PID": "1", "_COMM": "systemd", "_SOURCE_REALTIME_TIMESTAMP": str(start)},
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "d9b373ed55a64feb8242e02dbe79a49c", "UNIT_RESULT": "exit-code",
+     "_PID": "1", "_COMM": "systemd", "_SOURCE_REALTIME_TIMESTAMP": str(finish)},
+]
+with open(path, "w", encoding="utf-8") as output:
+    for row in rows:
+        output.write(json.dumps(row) + "\n")
+PY
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$journal_failed_unit" status_refresh)" == retired ]]
+[[ "$(ref_value "$journal_failed_unit" status_refresh_reason)" == terminal_artifact_unavailable ]]
+grep -Fq 'fresh_check_rc=0' "$LOGGER_LOG"
+assert_status_unchanged
+
+# A successful systemd start job proves only that the unit entered its start
+# path, not that the service worker terminated. It must remain pending when
+# the unit's own terminal state record is missing.
+setup_case journal-start-job-only
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref journal-start-only pending missing
+journal_start_only_unit=$REF_UNIT
+unlink "$REMOTE_JOBS/$journal_start_only_unit.state"
+python3 - "$JOURNAL_FIXTURE_FILE" "$journal_start_only_unit" <<'PY'
+import datetime
+import json
+import sys
+path, unit = sys.argv[1:]
+invocation = "e" * 32
+now = datetime.datetime.now(datetime.timezone.utc)
+start = int((now - datetime.timedelta(seconds=3)).timestamp() * 1_000_000)
+finish = int((now - datetime.timedelta(seconds=2)).timestamp() * 1_000_000)
+rows = [
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5", "JOB_TYPE": "start",
+     "_PID": "1", "_COMM": "systemd", "_SOURCE_REALTIME_TIMESTAMP": str(start)},
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "39f53479d3a045ac8e11786248231fbf", "JOB_RESULT": "done",
+     "_PID": "1", "_COMM": "systemd", "_SOURCE_REALTIME_TIMESTAMP": str(finish)},
+]
+with open(path, "w", encoding="utf-8") as output:
+    for row in rows:
+        output.write(json.dumps(row) + "\n")
+PY
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$journal_start_only_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+# Terminal worker evidence cannot retire a reference while the controller
+# still records an active package mutation. Preserve the reservation and do
+# not launch a check until normal quiescence/reconciliation is established.
+setup_case journal-active-mutation
+write_controller_status uu-op-20261217T110000000000000-200-2 true true 2026-12-17T11:00:01Z 233
+make_ref journal-active pending missing
+journal_active_unit=$REF_UNIT
+unlink "$REMOTE_JOBS/$journal_active_unit.state"
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$journal_active_unit" status_refresh)" == pending ]]
+grep -Fq 'reason=package_mutation_active' "$LOGGER_LOG"
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+# No journal evidence, reused unit names with multiple invocations, a ref-to-
+# invocation mismatch, forged terminal metadata, or contradictory terminal
+# events must all stay pending.
+setup_case journal-missing
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref journal-missing pending missing
+journal_missing_unit=$REF_UNIT
+unlink "$REMOTE_JOBS/$journal_missing_unit.state"
+: > "$JOURNAL_FIXTURE_FILE"
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$journal_missing_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+setup_case journal-forged-terminal
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref journal-forged pending missing
+journal_forged_unit=$REF_UNIT
+unlink "$REMOTE_JOBS/$journal_forged_unit.state"
+python3 - "$JOURNAL_FIXTURE_FILE" "$journal_forged_unit" <<'PY'
+import datetime
+import json
+import sys
+path, unit = sys.argv[1:]
+invocation = "d" * 32
+now = datetime.datetime.now(datetime.timezone.utc)
+start = int((now - datetime.timedelta(seconds=3)).timestamp() * 1_000_000)
+finish = int((now - datetime.timedelta(seconds=2)).timestamp() * 1_000_000)
+rows = [
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5", "JOB_TYPE": "start",
+     "_PID": "1", "_COMM": "systemd", "_SOURCE_REALTIME_TIMESTAMP": str(start)},
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7ad2d189f7e94e70a38c781354912448", "UNIT_RESULT": "success",
+     "_PID": "1000", "_COMM": "worker", "_SOURCE_REALTIME_TIMESTAMP": str(finish)},
+]
+with open(path, "w", encoding="utf-8") as output:
+    for row in rows:
+        output.write(json.dumps(row) + "\n")
+PY
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$journal_forged_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+setup_case journal-reused-unit
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref journal-reused pending missing
+journal_reused_unit=$REF_UNIT
+unlink "$REMOTE_JOBS/$journal_reused_unit.state"
+python3 - "$JOURNAL_FIXTURE_FILE" "$journal_reused_unit" <<'PY'
+import datetime
+import json
+import sys
+path, unit = sys.argv[1:]
+invocation = "f" * 32
+later = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)
+start = int(later.timestamp() * 1_000_000)
+finish = start + 1_000_000
+rows = [
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5", "JOB_TYPE": "start",
+     "_PID": "1", "_COMM": "systemd",
+     "_SOURCE_REALTIME_TIMESTAMP": str(start)},
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7ad2d189f7e94e70a38c781354912448", "UNIT_RESULT": "success",
+     "_PID": "1", "_COMM": "systemd",
+     "_SOURCE_REALTIME_TIMESTAMP": str(finish)},
+]
+with open(path, "a", encoding="utf-8") as output:
+    for row in rows:
+        output.write(json.dumps(row) + "\n")
+PY
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$journal_reused_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+setup_case journal-invocation-mismatch
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref journal-mismatch pending missing
+journal_mismatch_unit=$REF_UNIT
+unlink "$REMOTE_JOBS/$journal_mismatch_unit.state"
+printf 'worker_invocation_id=%032d\n' 0 >> "$REFS/$journal_mismatch_unit.ref"
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$journal_mismatch_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+setup_case journal-conflicting-terminal
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref journal-conflict pending missing
+journal_conflict_unit=$REF_UNIT
+unlink "$REMOTE_JOBS/$journal_conflict_unit.state"
+python3 - "$JOURNAL_FIXTURE_FILE" "$journal_conflict_unit" <<'PY'
+import json
+import sys
+path, unit = sys.argv[1:]
+rows = []
+with open(path, encoding="utf-8") as source:
+    rows = [json.loads(line) for line in source if line.strip()]
+terminal = next(row for row in rows if row.get("UNIT_RESULT"))
+terminal["MESSAGE_ID"] = "d9b373ed55a64feb8242e02dbe79a49c"
+terminal["UNIT_RESULT"] = "exit-code"
+with open(path, "a", encoding="utf-8") as output:
+    output.write(json.dumps(terminal) + "\n")
+PY
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$journal_conflict_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
 # A cluster-host reference uses the canonical node identity and the node-check
 # entry point; the missing workspace still does not authorize mutation cleanup.
 setup_case beta5-orphan-host
@@ -279,7 +563,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         "id": "host:test-node2", "type": "host", "node": "test-node2",
         "name": "test-node2", "reachable": True, "check_status": "ok",
         "updates": {"available": 233}, "package_checked_at": "2026-12-14T16:05:22Z",
-        "package_data_invalidated": True, "package_mutation_in_progress": True,
+        "package_data_invalidated": True, "package_mutation_in_progress": False,
         "package_mutation_generation": 9,
         "package_mutation_operation_id": "uu-op-20261214T160522000000000-100-1",
         "last_update": {"status": "completed", "timestamp": "2026-12-14T16:05:22Z", "exit_code": 0},
@@ -325,10 +609,10 @@ runner list >/dev/null 2> "$CASE_DIR/runner.err"
 assert_status_unchanged
 
 # Missing legacy operation IDs are never guessed. When the terminal worker's
-# workspace is positively absent the ref is retired as unavailable, without
-# clearing the orphan marker; with a reachable workspace it remains retryable.
+# workspace is positively absent and there is no active reservation, the ref
+# is retired as unavailable, without clearing any package mutation marker.
 setup_case legacy-id-missing
-write_controller_status uu-op-20261217T110000000000000-200-2 true true 2026-12-17T11:00:01Z 233
+write_controller_status uu-op-20261217T110000000000000-200-2 true false 2026-12-17T11:00:01Z 233
 make_ref legacy pending missing
 legacy_unit=$REF_UNIT
 cp "$STATUS_FILE" "$CASE_DIR/status.before"
@@ -414,16 +698,16 @@ assert_status_unchanged
 
 # A selected-guests ref is compared against every selected guest, never the
 # host record. Here the host has a newer operation, one selected guest still
-# carries the reference operation with an active reservation, another has a
-# newer completed result, and a third selected guest has unresolved invalidated
-# data. Missing-workspace recovery checks exactly the selected IDs and preserves
-# every controller result/marker; guest 115 is deliberately excluded.
+# carries the reference operation, another has a newer completed result, and a
+# third selected guest has unresolved invalidated data. The reservations are
+# inactive, so missing-workspace recovery checks exactly selected IDs and
+# preserves every controller result/marker; guest 115 is deliberately excluded.
 setup_case selected-guest-provenance
 selected_ref_operation=uu-op-20261214T160522000000000-100-1
 selected_newer_operation=uu-op-20261217T110000000000000-200-2
 write_selected_controller_status \
   uu-op-20261217T120000000000000-300-1 \
-  "$selected_ref_operation" true true \
+  "$selected_ref_operation" true false \
   "$selected_newer_operation" false false \
   "$selected_ref_operation" true false
 make_selected_ref selected-mixed missing "$selected_ref_operation" 113,114,116
@@ -439,6 +723,23 @@ grep -Fq 'fresh-check check 116' "$CHECK_LOG"
 ! grep -Fq 'check-node' "$CHECK_LOG"
 ! grep -Fq 'check 115' "$CHECK_LOG"
 grep -Fq 'selected_targets=113,114,116 fresh_check_rc=46' "$LOGGER_LOG"
+assert_status_unchanged
+
+# A selected guest with an unresolved package mutation blocks the entire
+# selected-guests recovery. No selected check may race that mutation.
+setup_case selected-active-mutation
+write_selected_controller_status \
+  uu-op-20261217T120000000000000-300-1 \
+  "$selected_ref_operation" true true \
+  "$selected_ref_operation" true false \
+  "$selected_ref_operation" true false
+make_selected_ref selected-active missing "$selected_ref_operation" 113,114
+selected_active_unit=$REF_UNIT
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$selected_active_unit" status_refresh)" == pending ]]
+grep -Fq 'reason=package_mutation_active' "$LOGGER_LOG"
+[[ ! -s "$CHECK_LOG" ]]
 assert_status_unchanged
 
 # If every selected guest independently has a strictly newer, canonical
@@ -472,9 +773,9 @@ ambiguous_unit=$REF_UNIT
 cp "$STATUS_FILE" "$CASE_DIR/status.before"
 UU_CLUSTER_RESOURCES_JSON='[{"type":"lxc","vmid":113,"node":"test-node2"},{"type":"lxc","vmid":114,"node":"test-node2"},{"type":"qemu","vmid":114,"node":"test-node2"}]' \
   runner list >/dev/null 2> "$CASE_DIR/runner.err"
-[[ "$(ref_value "$ambiguous_unit" status_refresh_reason)" == workspace_missing ]]
+[[ "$(ref_value "$ambiguous_unit" status_refresh)" == pending ]]
 [[ ! -s "$CHECK_LOG" ]]
-grep -Fq 'selected_targets=113,114 fresh_check_rc=46' "$LOGGER_LOG"
+grep -Fq 'reason=controller_identity_unverified' "$LOGGER_LOG"
 assert_status_unchanged
 
 echo 'remote orphaned reference safety: PASS'

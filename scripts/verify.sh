@@ -85,6 +85,7 @@ shell_tests=(
   tests/test-target-scoped-status-refresh.sh
   tests/test-remote-status-reconciliation.sh
   tests/test-remote-orphaned-refs.sh
+  tests/test-remote-ref-durable-locks.sh
   tests/test-remote-status-aggregation.sh
   tests/test-remote-status-finish-process-boundary.sh
   tests/test-individual-remote-node-check-reconciliation.sh
