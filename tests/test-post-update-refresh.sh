@@ -5,6 +5,13 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
+for helper in STATUS_MODEL_APPLY_PRE_UPDATE_COUNTS STATUS_MODEL_PRESERVE_UPDATE_RESULTS; do
+  if ! bash -c 'source "$1" && declare -F "$2" >/dev/null' _ "$ROOT_DIR/status-model.sh" "$helper"; then
+    printf 'required production status-model helper is unavailable: %s\n' "$helper" >&2
+    exit 1
+  fi
+done
+
 # shellcheck disable=SC2016 # literal shell fragments are assertion targets.
 grep -Fq 'refresh_remote_target_status "$unit" "$owner_node" "$remote_target" "$remote_status" "$remote_started"' "$ROOT_DIR/job-runner.sh"
 # shellcheck disable=SC2016 # literal shell fragments are assertion targets.
@@ -45,7 +52,7 @@ payload = {"schema_version": 1, "targets": [{
     "package_checked_at": stamp, "package_data_invalidated": False,
     "package_mutation_in_progress": False,
     "last_update": {"status": "success", "timestamp": stamp, "exit_code": 0,
-                    "pending_before": 1, "run_id": run_id},
+                    "run_id": run_id},
 }]}
 with open(path, "w", encoding="utf-8") as output:
     json.dump(payload, output)
@@ -65,10 +72,50 @@ if [[ "$*" == host ]]; then
   # refresh when CHECK_WITH_HOST is disabled in the remote config.
   exit 17
 fi
+if [[ "$*" == check && "${POST_CHECK_REPLACE_RESULT:-false}" == true && "${POST_CHECK_RC:-0}" == 0 ]]; then
+  python3 - "${UU_STATUS_MODEL_FILE:?}" <<'PY'
+import json
+import sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as source:
+    payload = json.load(source)
+record = next(item for item in payload["targets"] if item["id"] == "host:node1")
+record["last_update"] = {"status": "unknown", "timestamp": None, "exit_code": None}
+with open(path, "w", encoding="utf-8") as output:
+    json.dump(payload, output)
+PY
+fi
 exit "${POST_CHECK_RC:-0}"
 EOF
 cat > "$WORK_DIR/status-model.sh" <<'EOF'
 #!/usr/bin/env bash
+source "${UU_TEST_REAL_STATUS_MODEL:?}"
+
+eval "$(declare -f STATUS_MODEL_APPLY_PRE_UPDATE_COUNTS | sed '1s/STATUS_MODEL_APPLY_PRE_UPDATE_COUNTS/UU_TEST_REAL_APPLY_PRE_UPDATE_COUNTS/')"
+eval "$(declare -f STATUS_MODEL_PRESERVE_UPDATE_RESULTS | sed '1s/STATUS_MODEL_PRESERVE_UPDATE_RESULTS/UU_TEST_REAL_PRESERVE_UPDATE_RESULTS/')"
+
+STATUS_MODEL_APPLY_PRE_UPDATE_COUNTS() {
+  local rc
+  if UU_TEST_REAL_APPLY_PRE_UPDATE_COUNTS "$@"; then rc=0; else rc=$?; fi
+  printf 'apply|argc=%s|baseline=%s|started=%s|run=%s|rc=%s\n' \
+    "$#" "${1:-}" "${2:-}" "${3:-}" "$rc" >> "$UU_TEST_HELPER_TRACE"
+  return "$rc"
+}
+
+STATUS_MODEL_PRESERVE_UPDATE_RESULTS() {
+  local rc
+  if [[ "${UU_TEST_PRESERVE_RC:-0}" != 0 ]]; then
+    rc=$UU_TEST_PRESERVE_RC
+  elif UU_TEST_REAL_PRESERVE_UPDATE_RESULTS "$@"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  printf 'preserve|argc=%s|snapshot=%s|started=%s|run=%s|rc=%s\n' \
+    "$#" "${1:-}" "${2:-}" "${3:-}" "$rc" >> "$UU_TEST_HELPER_TRACE"
+  return "$rc"
+}
+
 STATUS_MODEL_SEND_UPDATE_NOTIFICATION() {
   printf 'NOTIFICATION_AFTER_REFRESH\n' >> "$POST_REFRESH_LOG"
 }
@@ -94,6 +141,7 @@ EOF
 POST_REFRESH_LOG="$WORK_DIR/log" UU_JOB_STATE_DIR="$WORK_DIR/jobs" \
   UU_CHECK_SCRIPT="$WORK_DIR/check.sh" UU_UPDATE_SCOPE=host \
   UU_STATUS_MODEL_SCRIPT="$WORK_DIR/status-model.sh" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
+  UU_TEST_REAL_STATUS_MODEL="$ROOT_DIR/status-model.sh" UU_TEST_HELPER_TRACE="$WORK_DIR/helper-calls" \
   UU_UPDATE_CONFIG_FILE="$WORK_DIR/update.conf" \
   "$ROOT_DIR/job-runner.sh" run "$unit" host "$WORK_DIR/update.sh" >/dev/null
 
@@ -122,32 +170,120 @@ source=
 EOF
 POST_REFRESH_LOG="$WORK_DIR/log" POST_CHECK_RC=17 UU_JOB_STATE_DIR="$WORK_DIR/jobs" \
   UU_CHECK_SCRIPT="$WORK_DIR/check.sh" UU_UPDATE_SCOPE=host \
+  UU_STATUS_MODEL_SCRIPT="$WORK_DIR/status-model.sh" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
+  UU_TEST_REAL_STATUS_MODEL="$ROOT_DIR/status-model.sh" UU_TEST_HELPER_TRACE="$WORK_DIR/helper-calls" \
   "$ROOT_DIR/job-runner.sh" run "$unit" host "$WORK_DIR/update.sh" >/dev/null
 grep -Eq '^state=completed_with_warnings$' "$WORK_DIR/jobs/$unit.state"
 grep -Eq '^exit_code=0$' "$WORK_DIR/jobs/$unit.state"
 grep -Fq 'post-update host status refresh rc=17' "$WORK_DIR/jobs/$unit.state"
 
 unit=ultimate-updater-update-all-systems-test
+global_started=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+python3 - "$WORK_DIR/status.json" "$global_started" <<'PY'
+import json
+import sys
+path, stamp = sys.argv[1:]
+payload = {"schema_version": 1, "targets": [{
+    "id": "host:node1", "type": "host", "node": "node1", "transport": "local",
+    "reachable": True, "check_status": "updates_available", "updates": {"available": 5},
+    "normal_updates": 4, "security_updates": 1,
+    "last_check": stamp, "package_checked_at": stamp,
+    "package_data_invalidated": False, "package_mutation_in_progress": False,
+    "last_update": {"status": "unknown", "timestamp": None},
+}]}
+with open(path, "w", encoding="utf-8") as output:
+    json.dump(payload, output)
+PY
 cat > "$WORK_DIR/jobs/$unit.state" <<EOF
 schema_version=1
 unit=$unit
 target=all-systems
 state=running
-started_at=2026-08-18T00:00:00Z
+started_at=$global_started
 finished_at=
 exit_code=
 type=update
 message=
 source=
 EOF
-POST_REFRESH_LOG="$WORK_DIR/log" UU_JOB_STATE_DIR="$WORK_DIR/jobs" \
-  UU_LOCAL_FILES="$WORK_DIR" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
-  UU_CHECK_CLI="$WORK_DIR/check.sh" \
-  "$ROOT_DIR/job-runner.sh" run-global "$unit" "$WORK_DIR/update.sh" >/dev/null
+POST_REFRESH_LOG="$WORK_DIR/log" POST_CHECK_REPLACE_RESULT=true \
+  UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" \
+  UU_STATUS_MODEL_SCRIPT="$WORK_DIR/status-model.sh" \
+  UU_TEST_REAL_STATUS_MODEL="$ROOT_DIR/status-model.sh" UU_TEST_HELPER_TRACE="$WORK_DIR/helper-calls" \
+  UU_LOCAL_FILES="$WORK_DIR" UU_CHECK_CLI="$WORK_DIR/check.sh" \
+  "$ROOT_DIR/job-runner.sh" run-global "$unit" "$WORK_DIR/update.sh" \
+  >"$WORK_DIR/global-success-output" 2>&1
+if grep -Eiq 'command not found|result preservation failed \(exit code 127\)' "$WORK_DIR/global-success-output"; then
+  echo 'unexpected command-not-found or exit 127 in successful post-update path' >&2
+  exit 1
+fi
 grep -Fq 'CHECK_SCOPE= CHECK_ARGS=check' "$WORK_DIR/log"
-grep -Eq '^state=completed_with_warnings$' "$WORK_DIR/jobs/$unit.state"
+grep -Eq '^state=completed$' "$WORK_DIR/jobs/$unit.state"
 grep -Eq '^exit_code=0$' "$WORK_DIR/jobs/$unit.state"
 grep -Fq 'post-update full status refresh rc=0' "$WORK_DIR/jobs/$unit.state"
+grep -Fq "apply|argc=3|baseline=$WORK_DIR/status.json.pre-update." "$WORK_DIR/helper-calls"
+grep -Fq "preserve|argc=3|snapshot=$WORK_DIR/status.json.update-results." "$WORK_DIR/helper-calls"
+grep -Fq "|run=$unit|rc=0" "$WORK_DIR/helper-calls"
+python3 - "$WORK_DIR/status.json" "$unit" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    record = json.load(source)["targets"][0]
+assert record["last_update"]["status"] == "success", record
+assert record["last_update"]["run_id"] == sys.argv[2], record
+assert record["last_update"]["pending_before"] == 5, record
+PY
+if grep -Eiq 'command not found|exit code 127' "$WORK_DIR/log" "$WORK_DIR/jobs/$unit.state"; then
+  echo 'unexpected command-not-found or exit 127 in successful post-update path' >&2
+  exit 1
+fi
+
+# A genuine result-preservation error must be visible and cannot be reported
+# as an unqualified successful post-update refresh.
+unit=ultimate-updater-update-all-systems-preserve-failed
+global_started=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+python3 - "$WORK_DIR/status.json" "$global_started" <<'PY'
+import json
+import sys
+path, stamp = sys.argv[1:]
+payload = {"schema_version": 1, "targets": [{
+    "id": "host:node1", "type": "host", "node": "node1", "transport": "local",
+    "reachable": True, "check_status": "updates_available", "updates": {"available": 5},
+    "normal_updates": 4, "security_updates": 1, "last_check": stamp,
+    "package_checked_at": stamp, "package_data_invalidated": False,
+    "package_mutation_in_progress": False,
+    "last_update": {"status": "unknown", "timestamp": None},
+}]}
+with open(path, "w", encoding="utf-8") as output:
+    json.dump(payload, output)
+PY
+cat > "$WORK_DIR/jobs/$unit.state" <<EOF
+schema_version=1
+unit=$unit
+target=all-systems
+state=running
+started_at=$global_started
+finished_at=
+exit_code=
+type=update
+message=
+source=
+EOF
+POST_REFRESH_LOG="$WORK_DIR/log" POST_CHECK_REPLACE_RESULT=true \
+  UU_TEST_PRESERVE_RC=42 UU_JOB_STATE_DIR="$WORK_DIR/jobs" \
+  UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" UU_STATUS_MODEL_SCRIPT="$WORK_DIR/status-model.sh" \
+  UU_TEST_REAL_STATUS_MODEL="$ROOT_DIR/status-model.sh" UU_TEST_HELPER_TRACE="$WORK_DIR/helper-calls" \
+  UU_LOCAL_FILES="$WORK_DIR" UU_CHECK_CLI="$WORK_DIR/check.sh" \
+  "$ROOT_DIR/job-runner.sh" run-global "$unit" "$WORK_DIR/update.sh" \
+  >"$WORK_DIR/preserve-failed-output" 2>&1
+grep -Eq '^state=completed_with_warnings$' "$WORK_DIR/jobs/$unit.state"
+grep -Fq 'Post-update result preservation failed (exit code 42).' "$WORK_DIR/preserve-failed-output"
+grep -Fq "preserve|argc=3|snapshot=$WORK_DIR/status.json.update-results." "$WORK_DIR/helper-calls"
+grep -Fq "|run=$unit|rc=42" "$WORK_DIR/helper-calls"
+if grep -Eiq 'command not found|exit code 127' "$WORK_DIR/preserve-failed-output"; then
+  echo 'unexpected command-not-found or exit 127 in expected rc=42 failure fixture' >&2
+  exit 1
+fi
 
 # A guest update must consume the status captured before lifecycle restore.
 # It must not start a second normal check after the guest is stopped.
