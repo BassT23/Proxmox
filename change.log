@@ -54,7 +54,10 @@ Fixed:
   is missing, recovery requires one exact invocation with a PID-1 journal start
   event and a terminal unit-state event (successful or failed); a completed
   systemd start job alone is insufficient. These records prove only that the
-  worker ended, never that its update succeeded.
+  worker ended, never that its update succeeded. A legacy worker state without
+  an invocation ID may corroborate only a consistent terminal state against
+  that independently verified invocation; an existing result artifact is still
+  not imported without matching provenance.
   An unrecoverable result is marked `retired` with a reason and followed by the
   regular scoped check; unknown, conflicting, unreachable, or active cases stay
   pending, and current mutation reservations and historical update results are

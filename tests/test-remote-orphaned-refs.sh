@@ -290,6 +290,32 @@ runner() {
 }
 
 ref_value() { awk -F= -v key="$2" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$REFS/$1.ref"; }
+set_expected_invocation() {
+  local unit="$1" invocation="$2"
+  printf 'worker_invocation_id=%s\n' "$invocation" >> "$REFS/$unit.ref"
+}
+set_journal_terminal_result() {
+  local unit="$1" invocation="$2" result="$3"
+  python3 - "$JOURNAL_FIXTURE_FILE" "$unit" "$invocation" "$result" <<'PY'
+import json
+import sys
+
+path, unit, invocation, result = sys.argv[1:]
+success_id = "7ad2d189f7e94e70a38c781354912448"
+failed_id = "d9b373ed55a64feb8242e02dbe79a49c"
+terminal_id = success_id if result == "done" else failed_id
+rows = []
+with open(path, encoding="utf-8") as source:
+    rows = [json.loads(line) for line in source if line.strip()]
+for row in rows:
+    if row.get("UNIT") == unit + ".service" and row.get("INVOCATION_ID") == invocation and row.get("MESSAGE_ID") in {success_id, failed_id}:
+        row["MESSAGE_ID"] = terminal_id
+        row["UNIT_RESULT"] = "success" if result == "done" else "exit-code"
+with open(path, "w", encoding="utf-8") as output:
+    for row in rows:
+        output.write(json.dumps(row) + "\n")
+PY
+}
 assert_status_unchanged() {
   cmp -s "$STATUS_FILE" "$CASE_DIR/status.before" || {
     printf 'controller status changed unexpectedly in %s\n' "$CASE_DIR" >&2
@@ -383,6 +409,248 @@ runner list >/dev/null 2> "$CASE_DIR/runner.err"
 [[ "$(ref_value "$journal_failed_unit" status_refresh)" == retired ]]
 [[ "$(ref_value "$journal_failed_unit" status_refresh_reason)" == terminal_artifact_unavailable ]]
 grep -Fq 'fresh_check_rc=0' "$LOGGER_LOG"
+assert_status_unchanged
+
+# A pre-invocation-ID worker state is not itself an identity proof. When the
+# controller has independently recorded the exact invocation and PID 1 has a
+# unique, matching terminal journal, the old terminal state may establish only
+# that the worker ended. Its result is never imported when the workspace is
+# gone; the ref is retired and a normal fresh check is used instead.
+setup_case legacy-state-failed-no-invocation
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-failed pending missing '' failed
+legacy_failed_unit=$REF_UNIT
+legacy_failed_invocation=$(printf '%032x' "$CASE_COUNT")
+sed -i 's/^exit_code=0$/exit_code=1/' "$REMOTE_JOBS/$legacy_failed_unit.state"
+set_expected_invocation "$legacy_failed_unit" "$legacy_failed_invocation"
+set_journal_terminal_result "$legacy_failed_unit" "$legacy_failed_invocation" failed
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_failed_unit" status_refresh)" == retired ]] || {
+  printf 'legacy failed worker state with exact terminal journal was not retired\n' >&2
+  cat "$CASE_DIR/runner.err" "$REMOTE_COMMAND_LOG" "$REMOTE_RESPONSE_LOG" "$JOURNAL_FIXTURE_FILE" >&2
+  exit 1
+}
+[[ "$(ref_value "$legacy_failed_unit" status_refresh_reason)" == workspace_missing ]]
+[[ "$(ref_value "$legacy_failed_unit" worker_invocation_id)" == "$legacy_failed_invocation" ]]
+! grep -Fq 'import ' "$CHECK_LOG"
+grep -Fq 'fresh-check check 113' "$CHECK_LOG"
+grep -Fq 'reason=workspace_missing fresh_check_rc=0' "$LOGGER_LOG"
+assert_status_unchanged
+
+setup_case legacy-state-warning-no-invocation
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-warning pending missing '' completed_with_warnings
+legacy_warning_unit=$REF_UNIT
+legacy_warning_invocation=$(printf '%032x' "$CASE_COUNT")
+set_expected_invocation "$legacy_warning_unit" "$legacy_warning_invocation"
+set_journal_terminal_result "$legacy_warning_unit" "$legacy_warning_invocation" "done"
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_warning_unit" status_refresh)" == retired ]] || {
+  printf 'legacy completed-with-warnings state with exact terminal journal was not retired\n' >&2
+  cat "$CASE_DIR/runner.err" "$REMOTE_COMMAND_LOG" "$REMOTE_RESPONSE_LOG" "$JOURNAL_FIXTURE_FILE" >&2
+  exit 1
+}
+[[ "$(ref_value "$legacy_warning_unit" status_refresh_reason)" == workspace_missing ]]
+! grep -Fq 'import ' "$CHECK_LOG"
+grep -Fq 'reason=workspace_missing fresh_check_rc=0' "$LOGGER_LOG"
+assert_status_unchanged
+
+setup_case legacy-state-completed-no-invocation
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-completed pending missing '' completed
+legacy_completed_unit=$REF_UNIT
+legacy_completed_invocation=$(printf '%032x' "$CASE_COUNT")
+set_expected_invocation "$legacy_completed_unit" "$legacy_completed_invocation"
+set_journal_terminal_result "$legacy_completed_unit" "$legacy_completed_invocation" "done"
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_completed_unit" status_refresh)" == retired ]] || {
+  printf 'legacy completed worker state with exact terminal journal was not retired\n' >&2
+  cat "$CASE_DIR/runner.err" "$REMOTE_COMMAND_LOG" "$REMOTE_RESPONSE_LOG" "$JOURNAL_FIXTURE_FILE" >&2
+  exit 1
+}
+[[ "$(ref_value "$legacy_completed_unit" status_refresh_reason)" == workspace_missing ]]
+[[ "$(ref_value "$legacy_completed_unit" worker_invocation_id)" == "$legacy_completed_invocation" ]]
+! grep -Fq 'import ' "$CHECK_LOG"
+grep -Fq 'fresh-check check 113' "$CHECK_LOG"
+assert_status_unchanged
+
+# A terminal journal cannot rehabilitate a stale/contradictory worker state.
+# A `running` marker or a failed state with exit 0 remains pending.
+setup_case legacy-state-running-conflict
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-running-conflict pending missing '' running
+legacy_running_unit=$REF_UNIT
+legacy_running_invocation=$(printf '%032x' "$CASE_COUNT")
+set_expected_invocation "$legacy_running_unit" "$legacy_running_invocation"
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_running_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+setup_case legacy-state-exit-conflict
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-failed-zero-exit pending missing '' failed
+legacy_failed_zero_unit=$REF_UNIT
+legacy_failed_zero_invocation=$(printf '%032x' "$CASE_COUNT")
+set_expected_invocation "$legacy_failed_zero_unit" "$legacy_failed_zero_invocation"
+set_journal_terminal_result "$legacy_failed_zero_unit" "$legacy_failed_zero_invocation" failed
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_failed_zero_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+setup_case legacy-state-journal-result-conflict
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-completed-but-unit-failed pending missing '' completed
+legacy_journal_conflict_unit=$REF_UNIT
+legacy_journal_conflict_invocation=$(printf '%032x' "$CASE_COUNT")
+set_expected_invocation "$legacy_journal_conflict_unit" "$legacy_journal_conflict_invocation"
+set_journal_terminal_result "$legacy_journal_conflict_unit" "$legacy_journal_conflict_invocation" failed
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_journal_conflict_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+setup_case legacy-state-missing-journal
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-no-journal pending missing '' failed
+legacy_no_journal_unit=$REF_UNIT
+legacy_no_journal_invocation=$(printf '%032x' "$CASE_COUNT")
+sed -i 's/^exit_code=0$/exit_code=1/' "$REMOTE_JOBS/$legacy_no_journal_unit.state"
+set_expected_invocation "$legacy_no_journal_unit" "$legacy_no_journal_invocation"
+: > "$JOURNAL_FIXTURE_FILE"
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_no_journal_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+setup_case legacy-state-reused-worker-unit
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-reused pending missing '' failed
+legacy_reused_unit=$REF_UNIT
+legacy_reused_invocation=$(printf '%032x' "$CASE_COUNT")
+sed -i 's/^exit_code=0$/exit_code=1/' "$REMOTE_JOBS/$legacy_reused_unit.state"
+set_expected_invocation "$legacy_reused_unit" "$legacy_reused_invocation"
+set_journal_terminal_result "$legacy_reused_unit" "$legacy_reused_invocation" failed
+python3 - "$JOURNAL_FIXTURE_FILE" "$legacy_reused_unit" <<'PY'
+import datetime
+import json
+import sys
+
+path, unit = sys.argv[1:]
+invocation = "e" * 32
+now = datetime.datetime.now(datetime.timezone.utc)
+start = int((now - datetime.timedelta(seconds=3)).timestamp() * 1_000_000)
+finish = int((now - datetime.timedelta(seconds=2)).timestamp() * 1_000_000)
+rows = [
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5", "JOB_TYPE": "start",
+     "_PID": "1", "_COMM": "systemd", "_SOURCE_REALTIME_TIMESTAMP": str(start)},
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7ad2d189f7e94e70a38c781354912448", "UNIT_RESULT": "success",
+     "_PID": "1", "_COMM": "systemd", "_SOURCE_REALTIME_TIMESTAMP": str(finish)},
+]
+with open(path, "a", encoding="utf-8") as output:
+    for row in rows:
+        output.write(json.dumps(row) + "\n")
+PY
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_reused_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+setup_case legacy-state-worker-invocation-mismatch
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-mismatch pending missing '' failed
+legacy_mismatch_unit=$REF_UNIT
+legacy_mismatch_invocation=$(printf '%032x' "$CASE_COUNT")
+legacy_other_invocation=ffffffffffffffffffffffffffffffff
+sed -i 's/^exit_code=0$/exit_code=1/' "$REMOTE_JOBS/$legacy_mismatch_unit.state"
+printf 'worker_invocation_id=%s\n' "$legacy_other_invocation" >> "$REMOTE_JOBS/$legacy_mismatch_unit.state"
+set_expected_invocation "$legacy_mismatch_unit" "$legacy_mismatch_invocation"
+set_journal_terminal_result "$legacy_mismatch_unit" "$legacy_mismatch_invocation" failed
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_mismatch_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+# A legacy state with a missing invocation ID is not sufficient to import an
+# otherwise present artifact, even when the exact terminal invocation is
+# journal-verified. Keep it pending for explicit artifact provenance recovery.
+setup_case legacy-state-present-unattributed-artifact
+write_controller_status uu-op-20261214T160522000000000-100-1 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-artifact pending valid uu-op-20261214T160522000000000-100-1 failed
+legacy_artifact_unit=$REF_UNIT
+legacy_artifact_invocation=$(printf '%032x' "$CASE_COUNT")
+sed -i 's/^exit_code=0$/exit_code=1/' "$REMOTE_JOBS/$legacy_artifact_unit.state"
+set_expected_invocation "$legacy_artifact_unit" "$legacy_artifact_invocation"
+python3 - "$JOURNAL_FIXTURE_FILE" "$legacy_artifact_unit" "$legacy_artifact_invocation" <<'PY'
+import datetime
+import json
+import sys
+
+path, unit, invocation = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc)
+start = int((now - datetime.timedelta(seconds=3)).timestamp() * 1_000_000)
+finish = int((now - datetime.timedelta(seconds=2)).timestamp() * 1_000_000)
+rows = [
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5", "JOB_TYPE": "start",
+     "_PID": "1", "_COMM": "systemd", "_SOURCE_REALTIME_TIMESTAMP": str(start)},
+    {"UNIT": unit + ".service", "INVOCATION_ID": invocation,
+     "MESSAGE_ID": "d9b373ed55a64feb8242e02dbe79a49c", "UNIT_RESULT": "exit-code",
+     "_PID": "1", "_COMM": "systemd", "_SOURCE_REALTIME_TIMESTAMP": str(finish)},
+]
+with open(path, "w", encoding="utf-8") as output:
+    for row in rows:
+        output.write(json.dumps(row) + "\n")
+PY
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_artifact_unit" status_refresh)" == pending ]]
+! grep -Fq 'import ' "$CHECK_LOG"
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+# A worker state claiming success cannot be paired with a terminal failed
+# systemd invocation, even if the invocation ID itself matches.
+setup_case legacy-state-systemd-failed
+write_controller_status uu-op-20261217T110000000000000-200-2 false false 2026-12-17T11:00:01Z 2
+make_ref legacy-success-systemd-failed pending missing '' completed
+legacy_systemd_failed_unit=$REF_UNIT
+legacy_systemd_failed_invocation=$(printf '%032x' "$CASE_COUNT")
+set_expected_invocation "$legacy_systemd_failed_unit" "$legacy_systemd_failed_invocation"
+set_journal_terminal_result "$legacy_systemd_failed_unit" "$legacy_systemd_failed_invocation" failed
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_systemd_failed_unit" status_refresh)" == pending ]]
+[[ ! -s "$CHECK_LOG" ]]
+assert_status_unchanged
+
+# Even with exact terminal journal evidence, a newer active package mutation
+# remains a hard block and cannot be displaced by legacy-state compatibility.
+setup_case legacy-state-active-reservation
+write_controller_status uu-op-20261217T110000000000000-200-2 false true 2026-12-17T11:00:01Z 2
+make_ref legacy-active pending missing uu-op-20261217T110000000000000-200-2 failed
+legacy_active_unit=$REF_UNIT
+legacy_active_invocation=$(printf '%032x' "$CASE_COUNT")
+sed -i 's/^exit_code=0$/exit_code=1/' "$REMOTE_JOBS/$legacy_active_unit.state"
+set_expected_invocation "$legacy_active_unit" "$legacy_active_invocation"
+set_journal_terminal_result "$legacy_active_unit" "$legacy_active_invocation" failed
+cp "$STATUS_FILE" "$CASE_DIR/status.before"
+runner list >/dev/null 2> "$CASE_DIR/runner.err"
+[[ "$(ref_value "$legacy_active_unit" status_refresh)" == pending ]]
+grep -Fq 'reason=package_mutation_active' "$LOGGER_LOG"
+[[ ! -s "$CHECK_LOG" ]]
 assert_status_unchanged
 
 # A successful systemd start job proves only that the unit entered its start
