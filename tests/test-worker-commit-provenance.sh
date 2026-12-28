@@ -21,6 +21,7 @@ STATUS_MODEL_DIAGNOSTICS_FILE="$WORK_DIR/diagnostics"
 UU_CONTROLLER_COMMIT="$controller"
 UU_WORKER_BUILD_METADATA="$WORK_DIR/worker-build-metadata"
 UU_INSTALLED_BUILD_METADATA="$WORK_DIR/installed-build-metadata"
+export STATUS_MODEL_DIAGNOSTICS_FILE UU_CONTROLLER_COMMIT UU_WORKER_BUILD_METADATA UU_INSTALLED_BUILD_METADATA
 UU_WORKER_PROVENANCE_DIAGNOSTIC 930 lxc test-node2
 grep -Fqx "REMOTE_WORKER_PROVENANCE target=930 kind=lxc owner_node=test-node2 controller_commit=$controller remote_installed_commit=$installed worker_commit=$worker" \
   "$WORK_DIR/diagnostics"
