@@ -238,8 +238,11 @@ state_value() {
 write_state() {
   local unit="$1" target="$2" state="$3" started="$4" finished="$5"
   local exit_code="$6" message="${7:-}" type="${8:-${UU_JOB_TYPE:-update}}"
-  local source="${9:-${UU_JOB_SOURCE:-}}" skip_retention="${10:-false}" file temp
+  local source="${9:-${UU_JOB_SOURCE:-}}" skip_retention="${10:-false}" file temp remote_provenance='[]'
+  local controller_commit remote_installed_commit worker_commit
   file=$(state_file "$unit")
+  remote_provenance=$(state_value "$file" remote_worker_provenance 2>/dev/null || printf '[]')
+  [[ "$remote_provenance" =~ ^\[.*\]$ ]] || remote_provenance='[]'
   temp="$file.tmp.$$"
   {
     printf 'schema_version=1\n'
@@ -260,6 +263,21 @@ write_state() {
     # terminal run from a later reuse of the same unit name.
     printf 'worker_invocation_id=%s\n' "${INVOCATION_ID:-}"
     printf 'interactive=%s\n' "${UU_JOB_INTERACTIVE:-false}"
+    printf 'remote_worker_provenance=%s\n' "$remote_provenance"
+    if [[ "${UU_TEMPORARY_WORKER:-false}" == true && "${UU_WORKER_EXECUTION_STARTED:-false}" == true ]]; then
+      controller_commit="${UU_CONTROLLER_COMMIT:-unknown}"
+      [[ "$controller_commit" =~ ^[0-9a-f]{40}$ ]] || controller_commit=unknown
+      if declare -F UU_BUILD_METADATA_COMMIT >/dev/null 2>&1; then
+        remote_installed_commit=$(UU_BUILD_METADATA_COMMIT "${UU_INSTALLED_BUILD_METADATA:-/etc/ultimate-updater/build-metadata}") || remote_installed_commit=unknown
+        worker_commit=$(UU_BUILD_METADATA_COMMIT "${UU_WORKER_BUILD_METADATA:-$LOCAL_FILES/build-metadata}") || worker_commit=unknown
+      else
+        remote_installed_commit=unknown
+        worker_commit=unknown
+      fi
+      printf 'controller_commit=%s\n' "$controller_commit"
+      printf 'remote_installed_commit=%s\n' "$remote_installed_commit"
+      printf 'worker_commit=%s\n' "$worker_commit"
+    fi
     if [[ "${UU_JOB_INTERACTIVE:-false}" == true ]]; then
       printf 'socket_path=%s\n' "$(interactive_socket "$unit")"
     fi
@@ -276,6 +294,102 @@ write_state() {
       fi
       ;;
   esac
+}
+
+record_worker_provenance() {
+  local unit="$1" target="$2" kind="$3" owner_node="$4" operation_id="${5:-}"
+  local controller_commit="${6:-unknown}" remote_installed_commit="${7:-unknown}" worker_commit="${8:-unknown}"
+  local file
+  valid_unit "$unit" || return 2
+  [[ "$target" =~ ^([0-9]{1,9}|host:[A-Za-z0-9][A-Za-z0-9_.-]{0,62})$ &&
+    "$kind" =~ ^(host|lxc|vm)$ &&
+    "$owner_node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ &&
+    ( -z "$operation_id" || "$operation_id" == none || "$operation_id" =~ ^uu-op-[A-Za-z0-9T_.:-]{8,160}$ ) ]] || return 2
+  for file in "$controller_commit" "$remote_installed_commit" "$worker_commit"; do
+    [[ "$file" == unknown || "$file" =~ ^[0-9a-f]{40}$ ]] || return 2
+  done
+  file=$(state_file "$unit")
+  [[ -f "$file" && ! -L "$file" ]] || return 4
+  python3 - "$file" "$unit" "$target" "$kind" "$owner_node" "${operation_id:-none}" \
+    "$controller_commit" "$remote_installed_commit" "$worker_commit" <<'PY'
+import fcntl
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+path = Path(sys.argv[1])
+unit, target, kind, owner, operation_id, controller, installed, worker = sys.argv[2:]
+lock_path = Path(str(path) + ".lock")
+with lock_path.open("a", encoding="ascii") as lock:
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    try:
+        original_stat = path.stat()
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        raise SystemExit(4)
+    values = {}
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key] = value
+    if values.get("unit") != unit or values.get("state") not in {
+            "running", "completed", "completed_with_warnings", "skipped",
+            "failed", "interrupted", "cancelled", "unresolved"}:
+        raise SystemExit(4)
+    try:
+        records = json.loads(values.get("remote_worker_provenance", "[]"))
+    except (TypeError, ValueError):
+        raise SystemExit(1)
+    if not isinstance(records, list):
+        raise SystemExit(1)
+    record = {
+        "job_unit": unit,
+        "target": target,
+        "kind": kind,
+        "owner_node": owner,
+        "operation_id": operation_id,
+        "controller_commit": controller,
+        "remote_installed_commit": installed,
+        "worker_commit": worker,
+        "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+    identity = tuple(record[key] for key in (
+        "target", "kind", "owner_node", "operation_id", "controller_commit",
+        "remote_installed_commit", "worker_commit"))
+    if not any(tuple(item.get(key) for key in (
+            "target", "kind", "owner_node", "operation_id", "controller_commit",
+            "remote_installed_commit", "worker_commit")) == identity
+            for item in records if isinstance(item, dict)):
+        records.append(record)
+    encoded = json.dumps(records, separators=(",", ":"), ensure_ascii=True)
+    output = []
+    replaced = False
+    for line in lines:
+        if line.startswith("remote_worker_provenance="):
+            if not replaced:
+                output.append("remote_worker_provenance=" + encoded)
+                replaced = True
+        else:
+            output.append(line)
+    if not replaced:
+        output.append("remote_worker_provenance=" + encoded)
+    fd, temporary = tempfile.mkstemp(prefix=path.name + ".tmp.", dir=path.parent)
+    try:
+        os.fchmod(fd, original_stat.st_mode & 0o777)
+        with os.fdopen(fd, "w", encoding="utf-8") as destination:
+            destination.write("\n".join(output) + "\n")
+            destination.flush()
+            os.fsync(destination.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+PY
 }
 
 cancel_requested() {
@@ -601,6 +715,11 @@ PY
     printf 'registered_at=%s\n' "$(now)"
     printf 'status_refresh=pending\n'
     printf 'workspace=%s\n' "$workspace"
+    # Provenance is populated only from a worker state that was fetched and
+    # accepted for this exact remote reference. Legacy references stay unknown.
+    printf 'controller_commit=unknown\n'
+    printf 'remote_installed_commit=unknown\n'
+    printf 'worker_commit=unknown\n'
     [[ -z "$operation_id" ]] || printf 'operation_id=%s\n' "$operation_id"
     [[ -z "$status_scope" ]] || printf 'status_scope=%s\n' "$status_scope"
     [[ -z "$selected_targets" ]] || printf 'selected_targets=%s\n' "$selected_targets"
@@ -1409,7 +1528,7 @@ remote_ref_legacy_recovery_locked() {
   status_scope="$REMOTE_CONTEXT_STATUS_SCOPE"
   selected_targets="$REMOTE_CONTEXT_SELECTED_TARGETS"
   state_line=$(remote_state_line "$unit" "$target" "$owner_node" "$owner_host" "$port") || return 1
-  IFS=$'\t' read -r _ _ remote_status _ _ _ _ _ remote_source _ _ remote_invocation_id <<< "$state_line"
+  IFS=$'\t' read -r _ _ remote_status _ _ _ _ _ remote_source _ _ remote_invocation_id _ _ _ <<< "$state_line"
   case "$remote_status" in
     completed|completed_with_warnings|skipped|failed|interrupted) ;;
     unresolved)
@@ -1428,6 +1547,10 @@ remote_ref_legacy_recovery_locked() {
     }
   [[ -z "$remote_invocation_id" || "$remote_invocation_id" == "$REMOTE_VERIFIED_WORKER_INVOCATION_ID" ]] || return 1
   remote_ref_retirement_preflight "$target" "$owner_node" "$status_scope" "$selected_targets" || return 1
+  if ! remote_ref_persist_worker_provenance_locked "$unit" "$target" "$owner_node" \
+      "$(state_value "$ref_file" operation_id 2>/dev/null || printf '')"; then
+    remote_status_log "REMOTE_WORKER_PROVENANCE_PERSIST_REJECTED target=$target unit=$unit reason=reference_identity_mismatch"
+  fi
 
   remote_ref_remove_ownerless_legacy_sentinel "$ref_file.refresh.lock" || return 1
   remote_ref_remove_ownerless_legacy_sentinel "$ref_file.prune.lock" || return 1
@@ -1750,6 +1873,9 @@ refresh_remote_target_status_locked() {
   operation_id="$REMOTE_CONTEXT_OPERATION_ID"
   status_scope="$REMOTE_CONTEXT_STATUS_SCOPE"
   selected_targets="$REMOTE_CONTEXT_SELECTED_TARGETS"
+  if ! remote_ref_persist_worker_provenance_locked "$unit" "$target" "$owner_node" "$operation_id"; then
+    remote_status_log "REMOTE_WORKER_PROVENANCE_PERSIST_REJECTED target=$target unit=$unit reason=reference_identity_mismatch"
+  fi
   [[ "$status_scope" == selected-guests ]] && selected_guest_handoff=true
   if [[ "$remote_state" == unresolved ]]; then
     local verified_terminal_line verified_terminal_status verified_terminal_source verified_terminal_id
@@ -2109,6 +2235,7 @@ remote_state_line() {
   local ref_file registered_at state_payload systemd_payload systemd_query systemd_details line expected_invocation
   local expected_target expected_operation_id
   local remote_target remote_status remote_started remote_finished remote_exit_code remote_type remote_source remote_interactive worker_invocation_id
+  local worker_provenance="" controller_commit="" remote_installed_commit="" worker_commit=""
   local remote_invocation_id
   local active_state load_state main_pid result exec_main_code exec_main_status started_epoch age_seconds
   local systemd_active systemd_terminal terminal_exit_code cached_file cached_line cached_status
@@ -2185,9 +2312,24 @@ fi' \
           (values["state"] == "running" && values["interactive"] == "true" ? "true" : "false"),
           values["worker_invocation_id"]
       }' <<< "$state_payload") || remote_line=""
+    worker_provenance=$(awk -F= '
+      { key=$1; value=$0; sub(/^[^=]*=/, "", value); values[key]=value }
+      END {
+        if (values["controller_commit"] != "" && values["remote_installed_commit"] != "" && values["worker_commit"] != "")
+          printf "%s\t%s\t%s", values["controller_commit"], values["remote_installed_commit"], values["worker_commit"]
+      }' <<< "$state_payload")
+    if [[ -n "$worker_provenance" ]]; then
+      IFS=$'\t' read -r controller_commit remote_installed_commit worker_commit <<< "$worker_provenance"
+      for worker_commit_value in "$controller_commit" "$remote_installed_commit" "$worker_commit"; do
+        [[ "$worker_commit_value" == unknown || "$worker_commit_value" =~ ^[0-9a-f]{40}$ ]] || {
+          worker_provenance=""
+          break
+        }
+      done
+    fi
     if [[ -n "$remote_line" ]]; then
       IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit_code \
-        remote_type _ remote_source remote_interactive _ worker_invocation_id <<< "$remote_line"
+        remote_type _ remote_source remote_interactive _ worker_invocation_id _ _ _ <<< "$remote_line"
       remote_invocation_id="$worker_invocation_id"
       if [[ -n "$expected_invocation" && -n "$worker_invocation_id" &&
             "$expected_invocation" != "$worker_invocation_id" ]]; then
@@ -2233,7 +2375,7 @@ fi' \
     fi
     if [[ -n "$remote_line" ]]; then
       IFS=$'\t' read -r _ remote_target remote_status remote_started _ _ _ \
-        remote_type _ remote_source remote_interactive _ <<< "$remote_line"
+        remote_type _ remote_source remote_interactive _ _ _ _ <<< "$remote_line"
       systemd_query=${systemd_payload%%$'\n'*}
       systemd_details=${systemd_payload#*$'\n'}
       if [[ "$remote_status" == running && "$systemd_query" == query=ok ]]; then
@@ -2306,7 +2448,8 @@ fi' \
           esac
         fi
       fi
-      cache_remote_state_line "$unit" "$remote_line" || true
+      cache_remote_state_line "$unit" "$remote_line" "$controller_commit" \
+        "$remote_installed_commit" "$worker_commit" "$owner_node" "$expected_operation_id" || true
       printf '%s\n' "$remote_line"
       return 0
     fi
@@ -2333,13 +2476,30 @@ fi' \
 }
 
 cache_remote_state_line() {
-  local unit="$1" remote_line="$2" file temp
+  local unit="$1" remote_line="$2" file temp controller_commit="${3:-}" remote_installed_commit="${4:-}" worker_commit="${5:-}"
+  local owner_node="${6:-}" operation_id="${7:-}" remote_target="" provenance_line="" cached_provenance="" commit_value
   valid_unit "$unit" || return 2
   [[ -n "$remote_line" && "$remote_line" != *$'\n'* ]] || return 1
   mkdir -p "$REMOTE_REF_DIR" || return 1
   file=$(remote_cache_file "$unit")
   temp="$file.tmp.$$"
+  IFS=$'\t' read -r _ remote_target _ <<< "$remote_line"
+  if [[ -n "$controller_commit" && -n "$remote_installed_commit" && -n "$worker_commit" &&
+        -n "$owner_node" ]]; then
+    for commit_value in "$controller_commit" "$remote_installed_commit" "$worker_commit"; do
+      [[ "$commit_value" == unknown || "$commit_value" =~ ^[0-9a-f]{40}$ ]] || return 0
+    done
+    provenance_line=$(printf 'REMOTE_WORKER_PROVENANCE\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+      "$unit" "$remote_target" "$owner_node" "${operation_id:-none}" \
+      "$controller_commit" "$remote_installed_commit" "$worker_commit")
+  elif [[ -r "$file" ]]; then
+    cached_provenance=$(sed -n '2p' "$file")
+    if [[ "$cached_provenance" =~ ^REMOTE_WORKER_PROVENANCE$'\t'"$unit"$'\t'"$remote_target"$'\t'"$owner_node"$'\t'"${operation_id:-none}"$'\t'(unknown|[0-9a-f]{40})$'\t'(unknown|[0-9a-f]{40})$'\t'(unknown|[0-9a-f]{40})$ ]]; then
+      provenance_line="$cached_provenance"
+    fi
+  fi
   printf '%s\n' "$remote_line" > "$temp" || return 1
+  [[ -z "$provenance_line" ]] || printf '%s\n' "$provenance_line" >> "$temp" || { rm -f -- "$temp"; return 1; }
   chmod 0644 "$temp" || return 1
   mv -f -- "$temp" "$file"
 }
@@ -2350,6 +2510,89 @@ remote_cached_state_line() {
   line=$(head -n 1 -- "$file") || return 1
   [[ "$line" == "$unit"$'\t'* ]] || return 1
   printf '%s\n' "$line"
+}
+
+# Called only from the per-reference locked reconciliation path. The cache's
+# provenance line was created from a worker state that matched this exact
+# reference; revalidate its identity and operation before atomically copying
+# it into the durable reference.
+remote_ref_persist_worker_provenance_locked() {
+  local unit="$1" target="$2" owner_node="$3" operation_id="${4:-}"
+  local ref_file cache_file
+  ref_file=$(remote_ref_file "$unit") || return 2
+  cache_file=$(remote_cache_file "$unit") || return 2
+  [[ -f "$ref_file" && ! -L "$ref_file" && -f "$cache_file" && ! -L "$cache_file" ]] || return 0
+  python3 - "$ref_file" "$cache_file" "$unit" "$target" "$owner_node" "${operation_id:-none}" <<'PY'
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+reference, cache, unit, target, owner, operation_id = sys.argv[1:]
+try:
+    cache_lines = Path(cache).read_text(encoding="utf-8").splitlines()
+    if len(cache_lines) < 2:
+        raise SystemExit(0)
+    state_fields = cache_lines[0].split("\t")
+    provenance = cache_lines[1].split("\t")
+    if (len(state_fields) < 2 or state_fields[0] != unit or state_fields[1] != target or
+            len(provenance) != 8 or provenance[0] != "REMOTE_WORKER_PROVENANCE" or
+            provenance[1:5] != [unit, target, owner, operation_id]):
+        raise SystemExit(1)
+    commits = provenance[5:]
+    if any(value != "unknown" and not re.fullmatch(r"[0-9a-f]{40}", value) for value in commits):
+        raise SystemExit(1)
+    path = Path(reference)
+    original = path.stat()
+    lines = path.read_text(encoding="utf-8").splitlines()
+except (OSError, UnicodeError, ValueError):
+    raise SystemExit(1)
+values = {}
+for line in lines:
+    key, separator, value = line.partition("=")
+    if separator:
+        if key in values:
+            raise SystemExit(1)
+        values[key] = value
+if (values.get("unit") != unit or values.get("target") != target or
+        values.get("owner_node") != owner or values.get("status_refresh") != "pending" or
+        values.get("operation_id", "none") != operation_id):
+    raise SystemExit(1)
+keys = ("controller_commit", "remote_installed_commit", "worker_commit")
+for key, incoming in zip(keys, commits):
+    current = values.get(key, "unknown")
+    if current not in {"", "unknown", incoming}:
+        raise SystemExit(1)
+updated = dict(zip(keys, commits))
+output = []
+seen = set()
+for line in lines:
+    key, separator, _ = line.partition("=")
+    if separator and key in updated:
+        if key not in seen:
+            output.append(f"{key}={updated[key]}")
+            seen.add(key)
+    else:
+        output.append(line)
+for key in keys:
+    if key not in seen:
+        output.append(f"{key}={updated[key]}")
+directory = path.parent
+fd, temporary = tempfile.mkstemp(prefix=path.name + ".tmp.", dir=directory)
+try:
+    os.fchmod(fd, original.st_mode & 0o777)
+    with os.fdopen(fd, "w", encoding="utf-8") as destination:
+        destination.write("\n".join(output) + "\n")
+        destination.flush()
+        os.fsync(destination.fileno())
+    os.replace(temporary, path)
+finally:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+PY
 }
 
 cached_local_state_line() {
@@ -3174,7 +3417,7 @@ cleanup_remote_ref_locked() {
         remote_state_line_value=$(remote_state_line "$unit" \
           "$(state_value "$file" target 2>/dev/null || printf '')" \
           "$owner_node" "$owner_host" "$port") || return 0
-        IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ \
+        IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ _ _ _ _ _ _ _ _ \
           <<< "$remote_state_line_value"
         case "$remote_status" in
           completed|completed_with_warnings|skipped|failed|interrupted|cancelled) ;;
@@ -3232,6 +3475,12 @@ start_job() {
   systemd_env+=("--setenv=UU_DEFER_UPDATE_MAIL=true")
   [[ "${UU_TEMPORARY_WORKER:-false}" == true ]] &&
     systemd_env+=("--setenv=UU_TEMPORARY_WORKER=true")
+  for identity_key in CONTROLLER_COMMIT WORKER_BUILD_METADATA INSTALLED_BUILD_METADATA; do
+    identity_var="UU_${identity_key}"
+    identity_value="${!identity_var-}"
+    [[ -n "$identity_value" ]] || continue
+    systemd_env+=("--setenv=$identity_var=$identity_value")
+  done
   [[ "${UU_NONINTERACTIVE:-false}" == true ]] && systemd_env+=("--setenv=UU_NONINTERACTIVE=true")
   [[ "${UU_API_ACTION:-}" == update ]] && systemd_env+=(
     "--setenv=UU_API_ACTION=update"
@@ -3272,6 +3521,7 @@ start_job() {
   )
   [[ -n "${UU_REMOTE_WORK_DIR:-}" ]] && systemd_env+=("--setenv=UU_REMOTE_WORK_DIR=$UU_REMOTE_WORK_DIR")
   [[ -n "${UU_PACKAGE_MUTATION_OPERATION_ID:-}" ]] && systemd_env+=("--setenv=UU_PACKAGE_MUTATION_OPERATION_ID=$UU_PACKAGE_MUTATION_OPERATION_ID")
+  [[ -n "${UU_JOB_OPERATION_ID:-}" ]] && systemd_env+=("--setenv=UU_JOB_OPERATION_ID=$UU_JOB_OPERATION_ID")
   if [[ "${UU_UPDATE_PENDING_BEFORE_TARGET+x}" == x ]]; then
     systemd_env+=("--setenv=UU_UPDATE_PENDING_BEFORE_TARGET=$UU_UPDATE_PENDING_BEFORE_TARGET")
   fi
@@ -3659,8 +3909,13 @@ run_job() {
   local unit="$1" target="$2" update_script="$3" file started exit_code lock_file
   local post_check_rc=0 post_check_message="" captured_status_file captured_status_rc unresolved_file unresolved_job terminal_state job_exit_code local_result_class
   valid_target "$target" || return 2
+  UU_WORKER_EXECUTION_STARTED=true
   file=$(state_file "$unit")
   started=$(state_value "$file" started_at)
+  if [[ "${UU_TEMPORARY_WORKER:-false}" == true ]]; then
+    write_state "$unit" "$target" running "$started" '' '' \
+      "$(state_value "$file" message 2>/dev/null || printf '')" update "${UU_JOB_SOURCE:-}" true || return 1
+  fi
   command -v flock >/dev/null 2>&1 || {
     write_state "$unit" "$target" failed "$started" "$(now)" 5 "flock is unavailable"
     return 5
@@ -3675,9 +3930,9 @@ run_job() {
     return 75
   fi
   if [[ "${UU_JOB_INTERACTIVE:-false}" == true ]]; then
-    UU_DEFER_UPDATE_MAIL=true "$update_script" "$target"
+    UU_JOB_UNIT="$unit" UU_DEFER_UPDATE_MAIL=true "$update_script" "$target"
   else
-    UU_DEFER_UPDATE_MAIL=true "$update_script" "$target" </dev/null
+    UU_JOB_UNIT="$unit" UU_DEFER_UPDATE_MAIL=true "$update_script" "$target" </dev/null
   fi
   exit_code=$?
   job_exit_code="$exit_code"
@@ -3931,9 +4186,14 @@ run_global_job() {
   local unit="$1" update_script="$2" target=all-systems file started exit_code lock_file
   local post_check_rc=0 preserve_rc=0 targeted_refresh_rc=0 post_check_message="" update_result_snapshot="" pre_update_snapshot="" terminal_state job_exit_code local_result_class global_result_class
   valid_unit "$unit" || return 2
+  UU_WORKER_EXECUTION_STARTED=true
   valid_global_target "$target" || return 2
   file=$(state_file "$unit")
   started=$(state_value "$file" started_at)
+  if [[ "${UU_TEMPORARY_WORKER:-false}" == true ]]; then
+    write_state "$unit" "$target" running "$started" '' '' \
+      "$(state_value "$file" message 2>/dev/null || printf '')" update "${UU_JOB_SOURCE:-}" true || return 1
+  fi
   command -v flock >/dev/null 2>&1 || {
     write_state "$unit" "$target" failed "$started" "$(now)" 5 "flock is unavailable"
     return 5
@@ -3956,7 +4216,7 @@ run_global_job() {
       }
     fi
   fi
-  UU_DEFER_UPDATE_MAIL=true UU_UPDATE_RUN_ID="$unit" UU_UPDATE_RUN_STARTED_AT="$started" "$update_script"
+  UU_JOB_UNIT="$unit" UU_DEFER_UPDATE_MAIL=true UU_UPDATE_RUN_ID="$unit" UU_UPDATE_RUN_STARTED_AT="$started" "$update_script"
   exit_code=$?
   job_exit_code="$exit_code"
   trace_external_event after_global_dispatch "$exit_code"
@@ -4692,11 +4952,11 @@ run_check_job() {
   fi
   case "$mode" in
     target)
-      if [[ "$interactive" == true ]]; then UU_CHECK_JOB_EXECUTION=true "$cli" check "$target"; else UU_CHECK_JOB_EXECUTION=true "$cli" check "$target" </dev/null; fi ;;
+      if [[ "$interactive" == true ]]; then UU_JOB_UNIT="$unit" UU_CHECK_JOB_EXECUTION=true "$cli" check "$target"; else UU_JOB_UNIT="$unit" UU_CHECK_JOB_EXECUTION=true "$cli" check "$target" </dev/null; fi ;;
     node)
-      if [[ "$interactive" == true ]]; then UU_CHECK_JOB_EXECUTION=true "$cli" check-node "$target"; else UU_CHECK_JOB_EXECUTION=true "$cli" check-node "$target" </dev/null; fi ;;
+      if [[ "$interactive" == true ]]; then UU_JOB_UNIT="$unit" UU_CHECK_JOB_EXECUTION=true "$cli" check-node "$target"; else UU_JOB_UNIT="$unit" UU_CHECK_JOB_EXECUTION=true "$cli" check-node "$target" </dev/null; fi ;;
     all)
-      if [[ "$interactive" == true ]]; then UU_CHECK_JOB_EXECUTION=true "$cli" check; else UU_CHECK_JOB_EXECUTION=true "$cli" check </dev/null; fi ;;
+      if [[ "$interactive" == true ]]; then UU_JOB_UNIT="$unit" UU_CHECK_JOB_EXECUTION=true "$cli" check; else UU_JOB_UNIT="$unit" UU_CHECK_JOB_EXECUTION=true "$cli" check </dev/null; fi ;;
   esac
   exit_code=$?
   if cancel_requested "$unit"; then
@@ -4955,7 +5215,7 @@ list_jobs() {
       # controller reference is node-nodeX.
       cached_file=$(remote_cache_file "$unit")
       if remote_state=$(remote_cached_state_line "$unit" "$cached_file"); then
-        IFS=$'\t' read -r _ cached_target remote_status remote_started remote_finished remote_exit _ _ cached_source _ _ remote_invocation_id <<< "$remote_state"
+        IFS=$'\t' read -r _ cached_target remote_status remote_started remote_finished remote_exit _ _ cached_source _ _ remote_invocation_id _ _ _ <<< "$remote_state"
         remote_source="$cached_source"
         if [[ "$target" == node-* && "$cached_target" != host && "$cached_target" != "$target" ||
               "$target" != node-* && "$cached_target" != "$target" ]]; then
@@ -4987,7 +5247,7 @@ list_jobs() {
     remote_state=$(remote_state_line "$unit" "$target" "$owner_node" "$owner_host" "$port")
     printf '%s\n' "$remote_state"
     IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ \
-      _ remote_source _ _ remote_invocation_id <<< "$remote_state"
+      _ remote_source _ _ remote_invocation_id _ _ _ <<< "$remote_state"
     if [[ "$remote_status" == completed || "$remote_status" == completed_with_warnings ||
           "$remote_status" == skipped || "$remote_status" == failed ||
           "$remote_status" == interrupted || "$remote_status" == unresolved ]]; then
@@ -5157,7 +5417,7 @@ reconcile_remote_job() {
   [[ "$refresh_state" == "done" || "$refresh_state" == "retired" ]] && return 0
   remote_state=$(remote_state_line "$unit" "$target" "$owner_node" "$owner_host" "$port") || return 1
   printf '%s\n' "$remote_state"
-  IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ _ remote_source _ _ remote_invocation_id <<< "$remote_state"
+  IFS=$'\t' read -r _ remote_target remote_status remote_started remote_finished remote_exit _ _ remote_source _ _ remote_invocation_id _ _ _ <<< "$remote_state"
   if [[ "$remote_status" == completed || "$remote_status" == completed_with_warnings || "$remote_status" == skipped ||
     "$remote_status" == failed || "$remote_status" == interrupted || "$remote_status" == unresolved ]]; then
     refresh_remote_target_status "$unit" "$owner_node" "$remote_target" "$remote_status" "$remote_started" \
@@ -5334,6 +5594,11 @@ case "${1:-}" in
     record_rc=$?
     [[ "$record_rc" -ne 0 ]] || cleanup_remote_refs || true
     exit "$record_rc"
+    ;;
+  record-worker-provenance)
+    [[ $# -eq 9 ]] || { usage >&2; exit 2; }
+    record_worker_provenance "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"
+    exit $?
     ;;
   remote-log)
     [[ $# -eq 2 ]] || { usage >&2; exit 2; }

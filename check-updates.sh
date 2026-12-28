@@ -294,6 +294,41 @@ else
   }
 fi
 
+PERSIST_REMOTE_WORKER_PROVENANCE_FROM_FILE() {
+  local diagnostics_file="$1" wanted_target="$2" wanted_kind="$3" wanted_node="$4"
+  local line controller_commit installed_commit worker_commit operation_id runner matched=false
+  [[ -n "${UU_JOB_UNIT:-}" && -r "$diagnostics_file" ]] || return 0
+  runner="${UU_JOB_RUNNER:-$LOCAL_FILES/job-runner.sh}"
+  [[ -x "$runner" ]] || {
+    STATUS_MODEL_DIAGNOSTIC "REMOTE_WORKER_PROVENANCE_PERSIST_FAILED target=$wanted_target owner_node=$wanted_node reason=runner_unavailable"
+    return 1
+  }
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^REMOTE_WORKER_PROVENANCE\ target=([^[:space:]]+)\ kind=(host|lxc|vm)\ owner_node=([A-Za-z0-9][A-Za-z0-9_.-]{0,62})\ controller_commit=(unknown|[0-9a-f]{40})\ remote_installed_commit=(unknown|[0-9a-f]{40})\ worker_commit=(unknown|[0-9a-f]{40})$ ]]; then
+      local provenance_target="${BASH_REMATCH[1]}" provenance_kind="${BASH_REMATCH[2]}"
+      local provenance_node="${BASH_REMATCH[3]}"
+      controller_commit="${BASH_REMATCH[4]}"
+      installed_commit="${BASH_REMATCH[5]}"
+      worker_commit="${BASH_REMATCH[6]}"
+      [[ "$provenance_target" == "$wanted_target" && "$provenance_kind" == "$wanted_kind" &&
+        "$provenance_node" == "$wanted_node" ]] || continue
+      matched=true
+      operation_id="${UU_JOB_OPERATION_ID:-none}"
+      UU_JOB_STATE_DIR="${UU_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}" \
+        "$runner" record-worker-provenance "$UU_JOB_UNIT" "$wanted_target" "$wanted_kind" \
+        "$wanted_node" "$operation_id" "$controller_commit" "$installed_commit" "$worker_commit" || {
+          STATUS_MODEL_DIAGNOSTIC "REMOTE_WORKER_PROVENANCE_PERSIST_FAILED target=$wanted_target owner_node=$wanted_node job=$UU_JOB_UNIT"
+          return 1
+        }
+      STATUS_MODEL_DIAGNOSTIC "REMOTE_WORKER_PROVENANCE_PERSISTED target=$wanted_target owner_node=$wanted_node job=$UU_JOB_UNIT worker_commit=$worker_commit"
+    fi
+  done < "$diagnostics_file"
+  if [[ "$matched" != true ]]; then
+    STATUS_MODEL_DIAGNOSTIC "REMOTE_WORKER_PROVENANCE_MISSING target=$wanted_target owner_node=$wanted_node"
+    return 1
+  fi
+}
+
 # The aggregate runner uses run-scoped sidecars to distinguish a central
 # lifecycle failure from a completed collection containing target-level
 # errors. The authoritative status.json remains shared and lock-protected.
@@ -1143,6 +1178,7 @@ CHECK_HOST () {
   local remote_job_timeout="${UU_CHECK_REMOTE_JOB_TIMEOUT:-300}"
   local remote_cleanup_state=pending remote_diag_level=success remote_failure_class=none
   local remote_guest_helper_env=""
+  local controller_commit=unknown provenance_env
   HOST_NODE=$(CLUSTER_HOST_NODE "$HOST")
   REMOTE_TRACE "host=host:$HOST_NODE step=check_host_enter"
   CENTRAL_REMOTE_PHASE "CENTRAL_REMOTE_START node=$HOST_NODE host=$HOST"
@@ -1259,6 +1295,18 @@ CHECK_HOST () {
     return 1
   fi
   remote_guest_helper_env=" INTERNAL_SSH_FILE='$remote_check_dir/internal-ssh.sh' INTERNAL_SSH_CONFIG_FILE='$remote_check_dir/internal-ssh.conf'"
+  if [[ -r "$LOCAL_FILES/build-metadata" ]]; then
+    controller_commit=$(awk -F'"' '$1 == "commit=" { print $2; exit }' "$LOCAL_FILES/build-metadata" 2>/dev/null || true)
+    [[ "$controller_commit" =~ ^[0-9a-f]{40}$ ]] || controller_commit=unknown
+    CHECK_REMOTE_SCP -q -o BatchMode=yes -o ConnectTimeout=5 -P "$SSH_PORT" \
+      "$LOCAL_FILES/build-metadata" "$HOST:$remote_check_dir/build-metadata" >/dev/null 2>&1 || {
+        controller_commit=unknown
+        STATUS_MODEL_DIAGNOSTIC "REMOTE_WORKER_PROVENANCE_STAGE_FAILED node=$HOST_NODE"
+      }
+  fi
+  printf -v provenance_env ' UU_REMOTE_WORKER_PROVENANCE=true UU_REMOTE_PROVENANCE_TARGET=%q UU_REMOTE_PROVENANCE_KIND=host UU_REMOTE_PROVENANCE_OWNER_NODE=%q UU_CONTROLLER_COMMIT=%q UU_WORKER_BUILD_METADATA=%q UU_INSTALLED_BUILD_METADATA=/etc/ultimate-updater/build-metadata' \
+    "host:$HOST_NODE" "$HOST_NODE" "$controller_commit" "$remote_check_dir/build-metadata"
+  remote_status_env+="$provenance_env"
   [[ "${UU_REMOTE_TRACE:-false}" == true ]] && remote_status_env=" UU_REMOTE_TRACE=true$remote_status_env"
   [[ "${UU_WINDOWS_HISTORY_ONLY:-false}" == true ]] && remote_status_env=" UU_WINDOWS_HISTORY_ONLY=true$remote_status_env"
   REMOTE_TRACE "host=host:$HOST_NODE step=helper_copy rc=0"
@@ -1375,6 +1423,7 @@ CHECK_HOST () {
   if [[ -e "$remote_diagnostics_local_file" ]]; then
     remote_diagnostics_found=true
     remote_diagnostics_size=$(stat -c '%s' "$remote_diagnostics_local_file" 2>/dev/null || printf '0')
+    PERSIST_REMOTE_WORKER_PROVENANCE_FROM_FILE "$remote_diagnostics_local_file" "host:$HOST_NODE" host "$HOST_NODE" || true
   fi
   if [[ -e "$remote_status_file" ]]; then
     remote_status_found=true
@@ -3646,6 +3695,14 @@ else
 fi
 CHECK_REMOTE_TARGET_PHASE status_model_init_end "rc=$status_model_init_rc enabled=$STATUS_MODEL_ENABLED"
 STATUS_MODEL_DIAGNOSTIC "STATUS_MODEL_INIT node=${STATUS_MODEL_NODE:-${HOSTNAME:-unknown}} script=${STATUS_MODEL_SCRIPT:-unknown} file=${STATUS_MODEL_FILE:-unknown} records=${STATUS_MODEL_RECORD_FILE:-unknown} enabled=$STATUS_MODEL_ENABLED rc=$status_model_init_rc"
+if [[ "${UU_REMOTE_WORKER_PROVENANCE:-false}" == true ]] &&
+  declare -F UU_WORKER_PROVENANCE_DIAGNOSTIC >/dev/null 2>&1; then
+  UU_WORKER_PROVENANCE_DIAGNOSTIC \
+    "${UU_REMOTE_PROVENANCE_TARGET:-${2:-host:${STATUS_MODEL_NODE:-unknown}}}" \
+    "${UU_REMOTE_PROVENANCE_KIND:-host}" \
+    "${UU_REMOTE_PROVENANCE_OWNER_NODE:-${STATUS_MODEL_NODE:-unknown}}" ||
+    STATUS_MODEL_DIAGNOSTIC "REMOTE_WORKER_PROVENANCE target=unknown kind=unknown owner_node=unknown controller_commit=unknown remote_installed_commit=unknown worker_commit=unknown reason=invalid_context"
+fi
 # Owner reconciliation is enforced per Proxmox guest immediately before its
 # check preflight.  A blocked guest must not prevent unrelated guests, hosts,
 # or external targets in the same check run from being processed.

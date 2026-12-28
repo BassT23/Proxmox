@@ -240,7 +240,7 @@ grep -Fqx 'pct start 910' "$WORK_DIR/events.log"
 grep -Fqx 'pct shutdown 910' "$WORK_DIR/events.log"
 grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=worker_start node=node2' "$WORK_DIR/remote-check.log"
 grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_end rc=0 error=0' "$WORK_DIR/remote-check.log"
-grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_worker_commit' "$WORK_DIR/remote-check.log"
+grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_controller_commit' "$WORK_DIR/remote-check.log"
 if grep -Fq 'STATUS_MODEL_DIAGNOSTIC: command not found' "$WORK_DIR/remote-check.log"; then
   echo 'remote status finalizer did not load the diagnostic helper' >&2
   exit 1
@@ -313,7 +313,7 @@ assert_no_shutdown() {
 assert_no_shutdown
 grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=worker_start node=node2' "$WORK_DIR/recovered-remote-check.log"
 grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_end rc=0 error=0' "$WORK_DIR/recovered-remote-check.log"
-grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_worker_commit' "$WORK_DIR/recovered-remote-check.log"
+grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_controller_commit' "$WORK_DIR/recovered-remote-check.log"
 if grep -Fq 'STATUS_MODEL_DIAGNOSTIC: command not found' "$WORK_DIR/recovered-remote-check.log"; then
   echo 'remote recovered-check finalizer did not load the diagnostic helper' >&2
   exit 1

@@ -47,9 +47,9 @@ source "$WORK_DIR/diagnostics.sh"
 remote_target_check_collect_diagnostics \
   /tmp/ultimate-updater-check-target-123-456-789 983 Proxmox-Test-2 0123456789abcdef0123456789abcdef01234567 \
   2> "$WORK_DIR/active.log"
-grep -Fq 'node=Proxmox-Test-2 commit=0123456789abcdef0123456789abcdef01234567 REMOTE_TARGET_CHECK_PHASE target=983 phase=qga_osinfo_end rc=124' "$WORK_DIR/active.log"
+grep -Fq 'node=Proxmox-Test-2 controller_commit=0123456789abcdef0123456789abcdef01234567 REMOTE_TARGET_CHECK_PHASE target=983 phase=qga_osinfo_end rc=124' "$WORK_DIR/active.log"
 grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=983 phase=qga_readiness_exec_end transport_rc=0 guest_rc=0 error=none' "$WORK_DIR/active.log"
-grep -Fq 'REMOTE_TARGET_CHECK_PROCESS pid=234 ppid=1 state=S comm=bash wchan=futex_wait elapsed=301' "$WORK_DIR/active.log"
+grep -Fq 'controller_commit=0123456789abcdef0123456789abcdef01234567 REMOTE_TARGET_CHECK_PROCESS pid=234 ppid=1 state=S comm=bash wchan=futex_wait elapsed=301' "$WORK_DIR/active.log"
 ! grep -Fq 'target=999' "$WORK_DIR/active.log"
 grep -Fq 'workspace_cleanup=deferred_active_worker' "$WORK_DIR/active.log"
 [[ "$CLEANED" == false ]]

@@ -24,10 +24,15 @@ grep -Fq "chmod 750 '\$remote_update_dir/job-runner.sh' '\$remote_update_dir/upd
 grep -Fq "'\$remote_update_dir/job-pty-bridge.py'" "$UPDATER"
 grep -Fq 'CONFIG_FILE="${UU_UPDATE_CONFIG_FILE:-$LOCAL_FILES/update.conf}"' "$ROOT_DIR/update-extras.sh"
 
-# Build identity is used by the remote update job and must be part of the
-# temporary payload; otherwise the staged update.sh calls an undefined helper.
+# Build identity is staged with the temporary worker so its terminal state can
+# report the build that actually ran, separately from the remote installation.
 grep -Fq 'local product_metadata_file="$LOCAL_FILES/product-metadata.sh"' "$UPDATER"
 grep -Fq '"$LOCAL_FILES/windows-update.sh" "$product_metadata_file" "$package_count_file"' "$UPDATER"
+grep -Fq '"$LOCAL_FILES/build-metadata"' "$UPDATER"
+grep -Fq 'UU_WORKER_BUILD_METADATA=%q UU_INSTALLED_BUILD_METADATA=/etc/ultimate-updater/build-metadata' "$UPDATER"
+grep -Fq 'systemd_env+=("--setenv=$identity_var=$identity_value")' "$ROOT_DIR/job-runner.sh"
+grep -Fq 'UU_PACKAGE_MUTATION_OPERATION_ID=%q UU_JOB_OPERATION_ID=%q' "$UPDATER"
+grep -Fq '"--setenv=UU_JOB_OPERATION_ID=$UU_JOB_OPERATION_ID"' "$ROOT_DIR/job-runner.sh"
 grep -Fq 'local apt_count_file rpm_count_file package_count_file product_metadata_file source' "$ROOT_DIR/update.sh"
 grep -Fq '"$product_metadata_file"; do' "$ROOT_DIR/update.sh"
 grep -Fq 'Could not stage product metadata for remote update on %s.' "$UPDATER"

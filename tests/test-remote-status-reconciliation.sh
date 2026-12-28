@@ -94,6 +94,12 @@ EOF
 }
 
 make_remote_job ultimate-updater-update-986-reconcile completed 0 success
+cat >> "$WORK_DIR/jobs/remote/ultimate-updater-update-986-reconcile.state" <<'EOF'
+owner_node=test-node1
+controller_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+remote_installed_commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+worker_commit=cccccccccccccccccccccccccccccccccccccccc
+EOF
 UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_REMOTE_JOB_STATE_DIR="$WORK_DIR/jobs/remote" UU_LOCAL_FILES="$WORK_DIR" UU_CHECK_CLI="$WORK_DIR/check.sh" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" UU_STATUS_MODEL_SCRIPT="$WORK_DIR/status-model.sh" \
   "$ROOT_DIR/job-runner.sh" list > "$WORK_DIR/list-success"
 grep -Fq $'ultimate-updater-update-986-reconcile\t986\tcompleted' "$WORK_DIR/list-success"
@@ -101,6 +107,9 @@ SSH_DOWN=true UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_REMOTE_JOB_STATE_DIR="$WORK_D
   "$ROOT_DIR/job-runner.sh" list --cached > "$WORK_DIR/list-cached"
 grep -Fq $'ultimate-updater-update-986-reconcile\t986\tcompleted' "$WORK_DIR/list-cached"
 grep -Fxq 'status_refresh=done' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-reconcile.ref"
+grep -Fxq 'controller_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-reconcile.ref"
+grep -Fxq 'remote_installed_commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-reconcile.ref"
+grep -Fxq 'worker_commit=cccccccccccccccccccccccccccccccccccccccc' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-reconcile.ref"
 grep -Eq '"status"[[:space:]]*:[[:space:]]*"success"' "$WORK_DIR/status.json"
 test ! -e "$REMOTE_DIR"
 grep -Fq 'rm -rf --' "$SSH_LOG"
@@ -165,9 +174,32 @@ make_remote_job ultimate-updater-update-986-failed failed 7 failed
 UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_REMOTE_JOB_STATE_DIR="$WORK_DIR/jobs/remote" UU_LOCAL_FILES="$WORK_DIR" UU_CHECK_CLI="$WORK_DIR/check.sh" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" UU_STATUS_MODEL_SCRIPT="$WORK_DIR/status-model.sh" \
   "$ROOT_DIR/job-runner.sh" list >/dev/null
 grep -Fxq 'status_refresh=done' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-failed.ref"
+! grep -q '^worker_commit=' "$WORK_DIR/jobs/remote/ultimate-updater-update-986-failed.ref"
 grep -Eq '"status"[[:space:]]*:[[:space:]]*"failed"' "$WORK_DIR/status.json"
 grep -Eq '"exit_code"[[:space:]]*:[[:space:]]*7' "$WORK_DIR/status.json"
 rm -f "$WORK_DIR/jobs/remote/ultimate-updater-update-986-failed.ref" "$WORK_DIR/jobs/remote/ultimate-updater-update-986-failed.state"
+
+# Provenance is not attached when the worker state belongs to another
+# operation, even if its identity and terminal state otherwise look valid.
+mismatch_operation_unit=ultimate-updater-update-986-mismatch-operation
+make_remote_job "$mismatch_operation_unit" completed 0 success
+cat >> "$WORK_DIR/jobs/remote/$mismatch_operation_unit.ref" <<'EOF'
+operation_id=uu-op-20261011T091100000000001-1
+EOF
+cat >> "$WORK_DIR/jobs/remote/$mismatch_operation_unit.state" <<'EOF'
+operation_id=uu-op-20261011T091100000000002-2
+owner_node=test-node1
+controller_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+remote_installed_commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+worker_commit=cccccccccccccccccccccccccccccccccccccccc
+EOF
+UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_REMOTE_JOB_STATE_DIR="$WORK_DIR/jobs/remote" UU_LOCAL_FILES="$WORK_DIR" UU_CHECK_CLI="$WORK_DIR/check.sh" UU_STATUS_MODEL_FILE="$WORK_DIR/status.json" UU_STATUS_MODEL_SCRIPT="$WORK_DIR/status-model.sh" \
+  "$ROOT_DIR/job-runner.sh" reconcile-remote "$mismatch_operation_unit" >/dev/null
+grep -Fxq 'status_refresh=pending' "$WORK_DIR/jobs/remote/$mismatch_operation_unit.ref"
+! grep -q '^worker_commit=' "$WORK_DIR/jobs/remote/$mismatch_operation_unit.ref"
+[[ ! -e "$WORK_DIR/jobs/remote/$mismatch_operation_unit.cache" ]] ||
+  ! grep -Fq 'REMOTE_WORKER_PROVENANCE' "$WORK_DIR/jobs/remote/$mismatch_operation_unit.cache"
+rm -f "$WORK_DIR/jobs/remote/$mismatch_operation_unit.ref" "$WORK_DIR/jobs/remote/$mismatch_operation_unit.state" "$WORK_DIR/jobs/remote/$mismatch_operation_unit.cache"
 
 # A transport failure remains pending and can be reconciled later.
 make_remote_job ultimate-updater-update-986-retry completed 0 success

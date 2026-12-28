@@ -23,6 +23,15 @@ controller. The controller remains the source of truth for job visibility,
 while execution, logs, status records, and result handback remain bound to the
 actual owner and target.
 
+For dispatched remote work, the executing worker reads its staged build
+metadata and the remote host's installed build metadata, then records both
+alongside the separately identified controller commit. Update-worker builds
+are retained in the terminal worker state and copied into the matching remote
+reference after the existing operation and identity checks pass. Remote check
+provenance is attached to the controller job record. Missing provenance in
+older records remains unknown; it is never inferred from a current controller
+or host version and is not, by itself, a reason to block an operation.
+
 The Web UI presents cluster nodes and their LXC/VM guests in one overview.
 Remote status is imported into the central status model only with matching
 target identity, owner node, operation ID, generation, and package-check

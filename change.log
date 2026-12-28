@@ -4,6 +4,11 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Remote worker provenance is now reported by the executing worker and
+  persisted with its job state or controller-side remote reference. Controller,
+  installed remote, and staged worker commits are recorded separately for
+  successful and failed operations; older records without this evidence remain
+  unknown and do not block later work.
 - Remote version parsing now reads the downloaded update script directly
   instead of piping its full contents through `printf` to an early-exiting
   parser. Large responses no longer cause a producer-side broken pipe; real

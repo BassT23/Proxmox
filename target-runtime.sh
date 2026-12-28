@@ -27,6 +27,43 @@ UU_SHELL_QUOTE_POSIX() {
   printf "'%s'" "${value//\'/$sq}"
 }
 
+# Read a commit only from build metadata that the current execution context
+# can actually access. Missing or malformed historical metadata is unknown;
+# never substitute the controller's commit for a worker's report.
+UU_BUILD_METADATA_COMMIT() {
+  local metadata_file="${1:-}" commit=""
+  if [[ -n "$metadata_file" && -r "$metadata_file" ]]; then
+    commit=$(awk -F'"' '/^commit="[0-9a-f]+"$/ { print $2; exit }' "$metadata_file" 2>/dev/null) || commit=""
+  fi
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || commit=unknown
+  printf '%s\n' "$commit"
+}
+
+# Emit a bounded diagnostic from inside the executing worker. The worker reads
+# its own staged build and the remote host's installed build; only the
+# separately labelled controller value is supplied by the dispatcher.
+UU_WORKER_PROVENANCE_DIAGNOSTIC() {
+  local target="$1" kind="$2" owner_node="$3"
+  local controller_commit="${UU_CONTROLLER_COMMIT:-unknown}"
+  local installed_file="${UU_INSTALLED_BUILD_METADATA:-/etc/ultimate-updater/build-metadata}"
+  local worker_file="${UU_WORKER_BUILD_METADATA:-${LOCAL_FILES:-${UU_LOCAL_FILES:-/etc/ultimate-updater}}/build-metadata}"
+  local installed_commit worker_commit line
+  [[ "$target" =~ ^([0-9]{1,9}|host:[A-Za-z0-9][A-Za-z0-9_.-]{0,62})$ &&
+    "$kind" =~ ^(host|lxc|vm)$ &&
+    "$owner_node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || return 2
+  [[ "$controller_commit" =~ ^[0-9a-f]{40}$ ]] || controller_commit=unknown
+  installed_commit=$(UU_BUILD_METADATA_COMMIT "$installed_file") || installed_commit=unknown
+  worker_commit=$(UU_BUILD_METADATA_COMMIT "$worker_file") || worker_commit=unknown
+  line="REMOTE_WORKER_PROVENANCE target=$target kind=$kind owner_node=$owner_node controller_commit=$controller_commit remote_installed_commit=$installed_commit worker_commit=$worker_commit"
+  if declare -F STATUS_MODEL_DIAGNOSTIC >/dev/null 2>&1; then
+    STATUS_MODEL_DIAGNOSTIC "$line"
+  elif [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]]; then
+    printf '%s\n' "$line" >> "$STATUS_MODEL_DIAGNOSTICS_FILE"
+  else
+    printf '%s\n' "$line" >&2
+  fi
+}
+
 # Keep the caller-provided task context separate from the value this module
 # updates after each task. Otherwise a later target can inherit an earlier
 # task's operation ID from the same shell.
