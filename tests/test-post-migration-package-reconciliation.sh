@@ -302,4 +302,36 @@ assert record["updates"]["available"] == 8, record
 PY
 done
 
+# A normal remote check with no pending invalidation must not be diagnosed as
+# an invalid reservation. The worker has no host record in this target-only
+# scope, so host-level operation-ID/quiescence reporting is not applicable.
+case_dir="$WORK_DIR/no-pending-invalidation"
+mkdir -p "$case_dir/controller"
+STATUS_MODEL_FILE="$case_dir/controller/status.json"
+STATUS_MODEL_RECORD_FILE="$case_dir/controller/status.records"
+STATUS_MODEL_GENERATION_FILE="$case_dir/controller/status.generations"
+export STATUS_MODEL_FILE STATUS_MODEL_RECORD_FILE STATUS_MODEL_GENERATION_FILE
+seed_controller 916 vm nodeB ""
+set_inventory 916 vm nodeB
+write_remote_check_result "$case_dir" 916 vm nodeB
+grep -Fq 'operation_id=not_applicable reason=not_applicable_no_host_record' \
+  "$case_dir/remote/finish.log" || { cat "$case_dir/remote/finish.log" >&2; exit 1; }
+if grep -Fq 'operation_id=none reason=no_host_record' "$case_dir/remote/finish.log"; then
+  echo 'target-only remote check reported an irrelevant missing host reservation' >&2
+  exit 1
+fi
+import_remote_check_result "$case_dir" 916 vm nodeB
+grep -Fq 'controller_snapshot_unchanged=not_required snapshot_reason=not_required' \
+  "$case_dir/controller/finish.log" || { cat "$case_dir/controller/finish.log" >&2; exit 1; }
+python3 - "$STATUS_MODEL_FILE" <<'PY'
+import json
+import sys
+record = json.load(open(sys.argv[1], encoding="utf-8"))["targets"][0]
+assert record["check_status"] == "updates_available", record
+assert record["updates"] == {"available": 3}, record
+assert record["package_data_invalidated"] is False, record
+assert record["package_mutation_in_progress"] is False, record
+assert record["last_update"]["status"] == "success", record
+PY
+
 echo 'post-migration package status reconciliation: PASS'

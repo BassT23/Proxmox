@@ -4,6 +4,12 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Remote check finalization now loads the shared status-model diagnostic
+  helper before recording worker provenance, so diagnostic markers execute
+  instead of producing `command not found`. Target-only checks without a
+  pending package invalidation no longer report an irrelevant missing host
+  reservation; snapshot and operation-ID checks remain mandatory wherever an
+  invalidation or mutation requires them.
 - Each check now uses its own freshly verified Proxmox guest state as the
   lifecycle baseline after reconciling a terminal task guard. A historical
   `original_guest_state` can no longer trigger shutdown of a guest that is

@@ -282,6 +282,16 @@ else
   STATUS_MODEL_RECORD() { :; }
   STATUS_MODEL_IMPORT_FILE() { :; }
   STATUS_MODEL_FINISH() { :; }
+  # Retain diagnostic output for an older installation that does not yet have
+  # the optional status-model module. Current installations use the shared
+  # implementation from status-model.sh.
+  STATUS_MODEL_DIAGNOSTIC() {
+    local message="$*"
+    if [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]]; then
+      printf '%s\n' "$message" >> "$STATUS_MODEL_DIAGNOSTICS_FILE" 2>/dev/null || true
+    fi
+    [[ "${DEBUG:-false}" != true ]] || printf '%s\n' "$message" >&2
+  }
 fi
 
 # The aggregate runner uses run-scoped sidecars to distinguish a central
@@ -356,16 +366,6 @@ if records:
 with open(meta_file, "w", encoding="utf-8") as output:
     json.dump({"checked": checked, "available": available if known else None}, output)
 PY
-}
-
-STATUS_MODEL_DIAGNOSTIC() {
-  local message="$*"
-  if [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]]; then
-    printf '%s\n' "$message" >> "$STATUS_MODEL_DIAGNOSTICS_FILE" 2>/dev/null || true
-  fi
-  if [[ "${DEBUG:-false}" == true ]]; then
-    printf '%s\n' "$message" >&2
-  fi
 }
 
 # Central remote phases are diagnostic data. Keep them in the structured

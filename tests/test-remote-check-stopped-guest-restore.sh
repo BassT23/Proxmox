@@ -163,15 +163,6 @@ remote_ref_file() { printf '%s/%s.ref\n' "$WORK_DIR/refs" "$1"; }
 now() { printf '2026-12-27T23:00:00Z\n'; }
 mkdir -p "$WORK_DIR/refs"
 
-# The repository currently has a separately tracked missing diagnostic helper
-# (UU-L). Supply only that helper in this fixture so the test stays focused on
-# the remote lifecycle and status handback under UU-I.
-STATUS_MODEL_DIAGNOSTIC() {
-  [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]] || return 0
-  printf '%s\n' "$*" >> "$STATUS_MODEL_DIAGNOSTICS_FILE"
-}
-export -f STATUS_MODEL_DIAGNOSTIC
-
 STATUS_MODEL_INIT
 STATUS_MODEL_RECORD 910 lxc pct false "" "" null null not_checked STOPPED_READ_ONLY \
   "LXC 910 was stopped before the remote check" node2 uu-i-remote-ct
@@ -249,6 +240,11 @@ grep -Fqx 'pct start 910' "$WORK_DIR/events.log"
 grep -Fqx 'pct shutdown 910' "$WORK_DIR/events.log"
 grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=worker_start node=node2' "$WORK_DIR/remote-check.log"
 grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_end rc=0 error=0' "$WORK_DIR/remote-check.log"
+grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_worker_commit' "$WORK_DIR/remote-check.log"
+if grep -Fq 'STATUS_MODEL_DIAGNOSTIC: command not found' "$WORK_DIR/remote-check.log"; then
+  echo 'remote status finalizer did not load the diagnostic helper' >&2
+  exit 1
+fi
 python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/guards/target-910.json" <<'PY'
 import json
 import sys
@@ -317,6 +313,11 @@ assert_no_shutdown() {
 assert_no_shutdown
 grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=worker_start node=node2' "$WORK_DIR/recovered-remote-check.log"
 grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_end rc=0 error=0' "$WORK_DIR/recovered-remote-check.log"
+grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_worker_commit' "$WORK_DIR/recovered-remote-check.log"
+if grep -Fq 'STATUS_MODEL_DIAGNOSTIC: command not found' "$WORK_DIR/recovered-remote-check.log"; then
+  echo 'remote recovered-check finalizer did not load the diagnostic helper' >&2
+  exit 1
+fi
 python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/guards/target-910.json" <<'PY'
 import json
 import sys

@@ -9,6 +9,19 @@ STATUS_MODEL_RECORD_FILE="${STATUS_MODEL_RECORD_FILE:-$LOCAL_FILES/.status-recor
 STATUS_MODEL_GENERATION_FILE="${STATUS_MODEL_GENERATION_FILE:-${STATUS_MODEL_RECORD_FILE}.generations}"
 STATUS_MODEL_NODE="${STATUS_MODEL_NODE:-${HOSTNAME:-}}"
 
+# Diagnostics are also written by the separately launched remote status
+# finalizer. Keep this helper in the status-model module so both the streamed
+# worker and its finalizer use the same implementation.
+STATUS_MODEL_DIAGNOSTIC() {
+  local message="$*"
+  if [[ -n "${STATUS_MODEL_DIAGNOSTICS_FILE:-}" ]]; then
+    printf '%s\n' "$message" >> "$STATUS_MODEL_DIAGNOSTICS_FILE" 2>/dev/null || true
+  fi
+  if [[ "${DEBUG:-false}" == true ]]; then
+    printf '%s\n' "$message" >&2
+  fi
+}
+
 # Update baselines must come from a recent, successful package observation.
 # Keep this window aligned with the API package-freshness default while
 # allowing the already supported bounded API override to be used by local
@@ -1569,7 +1582,8 @@ STATUS_MODEL_FINISH() {
   local remote_target_node="${UU_REMOTE_TARGET_CHECK_TARGET_NODE:-}"
   local persisted_completed_operation_id=none operation_id_state=unknown
   local completed_operation_id="${STATUS_MODEL_CHECK_COMPLETED_OPERATION_ID:-}"
-  local quiescence_executed=false quiescence_result=skipped quiescence_reason=no_host_record
+  local quiescence_executed=false quiescence_result=skipped
+  local quiescence_reason=not_applicable_no_host_record
   local external_inventory_context external_inventory_mode external_inventory_ids
   external_inventory_context=$(STATUS_MODEL_EXTERNAL_INVENTORY_CONTEXT) || external_inventory_context=$'unavailable\n'
   external_inventory_mode="${external_inventory_context%%$'\n'*}"
@@ -1633,6 +1647,10 @@ STATUS_MODEL_FINISH() {
     fi
   elif [[ "$host_record_state" == unknown ]]; then
     quiescence_reason=record_context_unreadable
+  else
+    # A target-only check has no host package record by design. Do not report
+    # the absent host operation as a missing reservation or operation ID.
+    operation_id_state=not_applicable
   fi
   printf 'STATUS_MODEL_QUIESCENCE executed=%s host_record=%s host_record_shell_hint=%s result=%s fresh_package_count=%s operation_id=%s reason=%s\n' \
     "$quiescence_executed" "$host_record_state" \
@@ -2372,10 +2390,20 @@ with open(record_file, encoding="utf-8") as records:
             controller_check_snapshot if imported_status_metadata else
             controller_check_snapshots.get(target_id)
         )
-        controller_snapshot_reason = controller_snapshot_validation_reason(
-            controller_snapshot, existing_record, package_timestamp
-        )
-        controller_snapshot_unchanged = controller_snapshot_reason == "none"
+        controller_snapshot_required = existing_invalidated
+        if controller_snapshot_required:
+            controller_snapshot_reason = controller_snapshot_validation_reason(
+                controller_snapshot, existing_record, package_timestamp
+            )
+            controller_snapshot_unchanged = controller_snapshot_reason == "none"
+            controller_snapshot_state = str(controller_snapshot_unchanged).lower()
+        else:
+            # Normal checks with no outstanding invalidation do not need a
+            # mutation-reservation snapshot. Avoid presenting an irrelevant
+            # missing operation ID as an identity or reservation failure.
+            controller_snapshot_reason = "not_required"
+            controller_snapshot_unchanged = True
+            controller_snapshot_state = "not_required"
         remote_target_check_context_valid = (
             imported_status_metadata and
             isinstance(imported_remote_target_check_context, dict) and
@@ -2578,7 +2606,7 @@ with open(record_file, encoding="utf-8") as records:
             print(
                 "PACKAGE_STATUS_RECONCILIATION "
                 f"target={safe_target_id} "
-                f"controller_snapshot_unchanged={str(controller_snapshot_unchanged).lower()} "
+                f"controller_snapshot_unchanged={controller_snapshot_state} "
                 f"snapshot_reason={controller_snapshot_reason} "
                 f"remote_quiescence={'proven' if package_quiescence_proven else 'unproven'} "
                 f"fresh_package_count={package_count_for_log} "

@@ -208,7 +208,8 @@ cat > "$WORK_DIR/legacy-owner-epoch-remote.json" <<JSON
 JSON
 STATUS_MODEL_IMPORT_FILE "$WORK_DIR/legacy-owner-epoch-remote.json" cluster-check
 STATUS_MODEL_PARTIAL=true STATUS_MODEL_FINISH 2> "$WORK_DIR/legacy-owner-epoch-finish.log"
-grep -Fq 'controller_snapshot_unchanged=true' "$WORK_DIR/legacy-owner-epoch-finish.log" || {
+grep -Fq 'controller_snapshot_unchanged=not_required snapshot_reason=not_required' \
+  "$WORK_DIR/legacy-owner-epoch-finish.log" || {
   cat "$WORK_DIR/legacy-owner-epoch-finish.log" >&2
   exit 1
 }

@@ -56,6 +56,12 @@ ssh() {
     printf '{"schema_version":1,"targets":[{"id":"930","type":"lxc","transport":"ssh","reachable":true,"check_status":"ok"}]}\n'
     return 0
   fi
+  if [[ "$command" == *'bash -s -- cvm 931'* ]]; then
+    REMOTE_COMMAND_CAPTURE="$command"
+    bash -n -c "$REMOTE_COMMAND_CAPTURE"
+    printf '{"schema_version":1,"targets":[{"id":"931","type":"vm","transport":"qga","reachable":true,"check_status":"ok"}]}\n'
+    return 0
+  fi
   if [[ "$command" == *'grep -E "^REMOTE_TARGET_CHECK_PHASE "'* ]]; then
     printf 'REMOTE_TARGET_CHECK_PHASE target=930 phase=qga_osinfo_end rc=124\n'
     return 0
@@ -120,7 +126,24 @@ status_model_file=${status_model_file%;}
   printf 'status finalizer does not test the staged status-model script\n' >&2; exit 1;
 }
 
+# The same production dispatcher must stage the shared status-model helper for
+# remote VM workers and preserve the VM-specific target identity in handback.
+UU_API_EXPECTED_TARGET_ID=931
+UU_API_EXPECTED_TARGET_KIND=vm
+IMPORT_ARGS=""
+remote_target_check 931 vm node2 ignored-host
+[[ "$REMOTE_COMMAND_CAPTURE" == *'UU_API_EXPECTED_TARGET_ID=931'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'UU_API_EXPECTED_TARGET_KIND=vm'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'UU_REMOTE_TARGET_CHECK_TARGET_KIND=vm'* ]]
+[[ "$REMOTE_COMMAND_CAPTURE" == *'bash -s -- cvm 931 >/dev/null 2>'* ]]
+[[ "$IMPORT_ARGS" == *'remote-target-check 931 vm node2' ]] || {
+  printf 'remote VM status import did not receive target identity context: %s\n' "$IMPORT_ARGS" >&2
+  exit 1
+}
+
 TIMEOUT_WITH_ARTIFACT=true
+UU_API_EXPECTED_TARGET_ID=930
+UU_API_EXPECTED_TARGET_KIND=lxc
 IMPORT_COUNT=0
 if remote_target_check 930 container node2 ignored-host; then
   echo 'a timed-out remote check with a nonempty artifact was accepted' >&2
