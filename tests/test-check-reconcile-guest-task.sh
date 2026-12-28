@@ -49,9 +49,15 @@ if [[ "$SCENARIO" == lxc-stopped-after-backup* ||
   PCT_STATE=stopped
   guard_target=984 guard_kind=lxc original=running
 else
-  [[ "$SCENARIO" != vm-stopped-after-completed-push* ]] || QM_STATE=stopped
+  [[ "$SCENARIO" != vm-stopped-after-completed-push* &&
+    "$SCENARIO" != vm-transient-restore && "$SCENARIO" != vm-unsafe-restore &&
+    "$SCENARIO" != vm-guard-reconcile-failure ]] || QM_STATE=stopped
   guard_target=983 guard_kind=vm original=stopped
 fi
+case "$SCENARIO" in
+  lxc-running-historical-stopped*) PCT_STATE=running; guard_target=984; guard_kind=lxc; original=stopped ;;
+  vm-running-historical-stopped*) QM_STATE=running; guard_target=983; guard_kind=vm; original=stopped ;;
+esac
 guard_verb=start
 [[ "$SCENARIO" != lxc-stopped-after-backup* && "$SCENARIO" != lxc-unsafe-restore ]] || guard_verb=vzdump
 [[ "$SCENARIO" != lxc-stopped-after-completed-push* &&
@@ -177,7 +183,13 @@ case "$SCENARIO" in
     CHECK_SINGLE_CONTAINER 984
     ;;
   lxc-unsafe-restore) CHECK_SINGLE_CONTAINER 984 || : ;;
+  lxc-running-historical-stopped|lxc-running-historical-stopped-check-fails)
+    CHECK_SINGLE_CONTAINER 984
+    ;;
   vm-original-stopped|vm-transient-restore|vm-guard-reconcile-failure) CHECK_VM_LIFECYCLE 983 ;;
+  vm-running-historical-stopped|vm-running-historical-stopped-check-fails)
+    CHECK_VM_LIFECYCLE 983
+    ;;
   vm-stopped-after-completed-push|vm-stopped-after-completed-push-check-fails)
     CHECK_VM_LIFECYCLE 983
     ;;
@@ -185,6 +197,18 @@ case "$SCENARIO" in
 esac
 HARNESS
 chmod 750 "$WORK_DIR/harness.sh"
+
+assert_event_absent() {
+  local needle="$1" file="$2" rc=0
+  if grep -Fq -- "$needle" "$file"; then
+    printf 'unexpected lifecycle action %q in %s\n' "$needle" "$file" >&2
+    cat "$file" >&2
+    return 1
+  else
+    rc=$?
+  fi
+  [[ "$rc" -eq 1 ]]
+}
 
 EVENTS_FILE="$WORK_DIR/lxc.events"
 EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" lxc-stopped-after-backup "$EVENTS_FILE" "$FUNCTIONS"
@@ -211,7 +235,7 @@ shutdown_line=$(grep -n -F 'pct shutdown 984' "$EVENTS_FILE" | cut -d: -f1)
 EVENTS_FILE="$WORK_DIR/lxc-unsafe.events"
 EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" lxc-unsafe-restore "$EVENTS_FILE" "$FUNCTIONS"
 grep -Fqx 'probe 2 unsafe' "$EVENTS_FILE" || { cat "$EVENTS_FILE" >&2; exit 1; }
-! grep -Fq 'pct shutdown 984' "$EVENTS_FILE"
+assert_event_absent 'pct shutdown 984' "$EVENTS_FILE"
 grep -Fq 'restore_readiness_probe_failed:rc=41' "$EVENTS_FILE"
 
 EVENTS_FILE="$WORK_DIR/vm-transient.events"
@@ -227,8 +251,8 @@ shutdown_line=$(grep -n -F 'qm shutdown 983' "$EVENTS_FILE" | cut -d: -f1)
 EVENTS_FILE="$WORK_DIR/vm-unsafe.events"
 EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-unsafe-restore "$EVENTS_FILE" "$FUNCTIONS"
 grep -Fqx 'probe 2 unsafe' "$EVENTS_FILE"
-! grep -Fq 'qm shutdown 983' "$EVENTS_FILE"
-grep -Fq 'restore_readiness_probe_failed:rc=41' "$EVENTS_FILE"
+assert_event_absent 'qm shutdown 983' "$EVENTS_FILE"
+grep -Fq 'LIFECYCLE_RESTORE_FAILED' "$EVENTS_FILE"
 
 EVENTS_FILE="$WORK_DIR/vm-guard-rejected.events"
 if EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-guard-reconcile-failure "$EVENTS_FILE" "$FUNCTIONS" 2>>"$EVENTS_FILE"; then
@@ -237,17 +261,42 @@ if EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-guard-reconc
 fi
 grep -Fqx 'guard rejected vm 983' "$EVENTS_FILE"
 grep -Fq 'PROXMOX_TASK_RECONCILIATION_REJECTED target=vm:983 reason=active_mutation_operation_mismatch rc=1' "$EVENTS_FILE"
-! grep -Fq 'qm shutdown 983' "$EVENTS_FILE"
-[[ $(grep -c '^probe ' "$EVENTS_FILE") -eq 2 ]]
+assert_event_absent 'qm shutdown 983' "$EVENTS_FILE"
+[[ $(grep -c '^probe ' "$EVENTS_FILE") -eq 1 ]]
 
 EVENTS_FILE="$WORK_DIR/vm.events"
 EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" vm-original-stopped "$EVENTS_FILE" "$FUNCTIONS"
 grep -Fqx 'check-vm 983' "$EVENTS_FILE"
-grep -Fqx 'qm shutdown 983' "$EVENTS_FILE"
-check_line=$(grep -n -F 'check-vm 983' "$EVENTS_FILE" | cut -d: -f1)
-shutdown_line=$(grep -n -F 'qm shutdown 983' "$EVENTS_FILE" | cut -d: -f1)
-(( check_line < shutdown_line ))
-grep -Fqx 'reconcile vm 983 stopped' "$EVENTS_FILE"
+assert_event_absent 'qm shutdown 983' "$EVENTS_FILE"
+grep -Fqx 'reconcile vm 983 fixture-boot-marker' "$EVENTS_FILE"
+
+# A historical start guard may say that an earlier operation began while the
+# guest was stopped. The new check must instead use its own freshly observed
+# running state and must never issue a restore shutdown for this already-running
+# guest, whether the package check succeeds or fails.
+for scenario in lxc-running-historical-stopped vm-running-historical-stopped; do
+  for result in success check-fails; do
+    current_scenario="$scenario"
+    [[ "$result" != check-fails ]] || current_scenario="$scenario-check-fails"
+    EVENTS_FILE="$WORK_DIR/$current_scenario.events"
+    if EVENTS="$EVENTS_FILE" bash "$WORK_DIR/harness.sh" "$WORK_DIR" "$current_scenario" "$EVENTS_FILE" "$FUNCTIONS"; then
+      [[ "$result" == success ]] || { printf 'expected check failure for %s\n' "$current_scenario" >&2; exit 1; }
+    else
+      rc=$?
+      [[ "$result" == check-fails && "$rc" -eq 7 ]] || exit "$rc"
+    fi
+    if [[ "$scenario" == lxc-* ]]; then
+      grep -Fqx 'check-lxc 984' "$EVENTS_FILE"
+      assert_event_absent 'pct shutdown 984' "$EVENTS_FILE"
+      assert_event_absent 'pct start 984' "$EVENTS_FILE"
+    else
+      grep -Fqx 'check-vm 983' "$EVENTS_FILE"
+      assert_event_absent 'qm shutdown 983' "$EVENTS_FILE"
+      assert_event_absent 'qm start 983' "$EVENTS_FILE"
+    fi
+    grep -Fq "reconcile $([[ "$scenario" == lxc-* ]] && printf lxc || printf vm)" "$EVENTS_FILE"
+  done
+done
 
 # A terminal task guard may describe a previous operation that observed the
 # guest running. Its historical original_guest_state must not override the

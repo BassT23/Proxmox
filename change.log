@@ -4,12 +4,13 @@ Changelog:
 **Unreleased**
 
 Fixed:
-- A remote check now uses the currently verified stopped state as its
-  lifecycle baseline after reconciling a terminal task guard. Historical
-  `original_guest_state` from an earlier transfer or other operation can no
-  longer leave a guest running after the new check; guarded graceful restore
-  still runs after successful and failed checks, while uncertain ownership,
-  active mutations, and unresolved tasks remain fail-closed.
+- Each check now uses its own freshly verified Proxmox guest state as the
+  lifecycle baseline after reconciling a terminal task guard. A historical
+  `original_guest_state` can no longer trigger shutdown of a guest that is
+  already running or override the configured policy for a currently stopped
+  guest. A guest temporarily started by the current check is still restored
+  through the existing guarded path; uncertain ownership, active mutations,
+  and unresolved tasks remain fail-closed.
 - Fresh remote package checks immediately after a verified guest owner change
   no longer mistake migration invalidation for a newly started package
   reservation. The controller records the invalidation cause and exempts only

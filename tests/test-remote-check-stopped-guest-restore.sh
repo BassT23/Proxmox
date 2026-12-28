@@ -12,6 +12,8 @@ mkdir -p "$WORK_DIR/local/VMs" "$WORK_DIR/remote" "$WORK_DIR/controller" "$WORK_
 
 awk '/^remote_target_check_collect_diagnostics\(\)/,/^remote_target_update\(\)/ { if ($0 !~ /^remote_target_update\(\)/) print }' \
   "$ROOT_DIR/ultimate-updater" > "$WORK_DIR/remote-dispatch.sh"
+awk '/^mark_remote_status_refresh_retired\(\)/,/^}/ { print }' \
+  "$ROOT_DIR/job-runner.sh" > "$WORK_DIR/remote-retirement.sh"
 
 for file in update.conf tag-filter.sh target-selection.sh cluster-target.sh target-runtime.sh \
   apt-count.py apt-count.sh rpm-count.py package-count.sh qga-guest-exec.sh \
@@ -155,6 +157,11 @@ source "$ROOT_DIR/cluster-target.sh"
 source "$ROOT_DIR/status-model.sh"
 source "$ROOT_DIR/target-runtime.sh"
 source "$WORK_DIR/remote-dispatch.sh"
+source "$WORK_DIR/remote-retirement.sh"
+
+remote_ref_file() { printf '%s/%s.ref\n' "$WORK_DIR/refs" "$1"; }
+now() { printf '2026-12-27T23:00:00Z\n'; }
+mkdir -p "$WORK_DIR/refs"
 
 # The repository currently has a separately tracked missing diagnostic helper
 # (UU-L). Supply only that helper in this fixture so the test stays focused on
@@ -260,4 +267,70 @@ assert guard["state"] == "task-completed", guard
 assert guard["verification_state"] == "guest-stopped", guard
 PY
 
-printf 'remote dispatcher restores a stopped guest after reconciling a historical task guard: PASS\n'
+# Reproduce UU-N.6's sequencing: a terminal missing-workspace reference is
+# retired, then a targeted fresh check enters the real remote dispatcher. The
+# prior start guard belongs to an earlier operation and must not shut down a
+# guest that is running at this check's start.
+recovery_unit=ultimate-updater-update-remote-node-2-910-legacy
+printf 'target=910\nstatus_refresh=pending\n' > "$(remote_ref_file "$recovery_unit")"
+mark_remote_status_refresh_retired "$recovery_unit" workspace_missing
+grep -Fqx 'status_refresh=retired' "$(remote_ref_file "$recovery_unit")"
+grep -Fqx 'status_refresh_reason=workspace_missing' "$(remote_ref_file "$recovery_unit")"
+
+printf 'running\n' > "$WORK_DIR/pct-state"
+: > "$WORK_DIR/events.log"
+python3 - "$WORK_DIR/guards/target-910.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as source:
+    guard = json.load(source)
+guard.update({
+    "operation_id": "uu-op-historical-stopped-start-910",
+    "upid": "UPID:node2:00000002:00000002:00000002:vzstart:910:root@pam:",
+    "task_type": "start",
+    "verb": "start",
+    "original_guest_state": "stopped",
+    "verification_state": "guest-ready",
+    "state": "task-completed",
+    "exitstatus": "OK",
+})
+with open(path, "w", encoding="utf-8") as output:
+    json.dump(guard, output)
+    output.write("\n")
+PY
+
+remote_target_check 910 container node2 remote-test-node 2> "$WORK_DIR/recovered-remote-check.log"
+[[ "$(<"$WORK_DIR/pct-state")" == running ]]
+assert_no_shutdown() {
+  local rc=0
+  if grep -Fq 'pct shutdown 910' "$WORK_DIR/events.log"; then
+    printf 'remote fresh check shut down an initially running LXC\n' >&2
+    cat "$WORK_DIR/events.log" >&2
+    return 1
+  else
+    rc=$?
+  fi
+  [[ "$rc" -eq 1 ]]
+}
+assert_no_shutdown
+grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=worker_start node=node2' "$WORK_DIR/recovered-remote-check.log"
+grep -Fq 'REMOTE_TARGET_CHECK_PHASE target=910 phase=status_finish_end rc=0 error=0' "$WORK_DIR/recovered-remote-check.log"
+python3 - "$STATUS_MODEL_FILE" "$WORK_DIR/guards/target-910.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    payload = json.load(source)
+record = next(item for item in payload["targets"] if item["id"] == "910")
+assert record["check_status"] == "ok", record
+assert record["package_checked_at"], record
+assert record["package_mutation_in_progress"] is False, record
+with open(sys.argv[2], encoding="utf-8") as source:
+    guard = json.load(source)
+assert guard["original_guest_state"] == "stopped", guard
+assert guard["verb"] == "start", guard
+PY
+
+printf 'remote recovery retirement and targeted fresh check preserve an initially running guest: PASS\n'

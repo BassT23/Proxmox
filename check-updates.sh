@@ -2091,7 +2091,8 @@ CHECK_RECOVERED_TASK_BOOT_MARKER=""
 # transitions a guest. A stopped guest is reconciled only from an exact PVE
 # stopped state; a running guest must pass the same guest-readiness probe used
 # before package mutation. The guard helper retains identity, UPID, operation,
-# competing-task, and controller-snapshot validation.
+# competing-task, and controller-snapshot validation. The reconciled guard's
+# historical original_guest_state is not this check's lifecycle baseline.
 CHECK_RECONCILE_EXISTING_TASK() {
   local kind="$1" target="$2" guard_dir="${UU_PROXMOX_TASK_GUARD_DIR:-${UU_JOB_STATE_DIR:-${UU_REMOTE_JOB_STATE_DIR:-/var/lib/ultimate-updater/jobs}}/proxmox-task-guards}"
   local guard_file="$guard_dir/target-$target.json" status="" probe="" rc=0 owner status_rc=0
@@ -2144,15 +2145,17 @@ CHECK_RECONCILE_EXISTING_TASK() {
   esac
   CHECK_REMOTE_TARGET_PHASE task_reconcile_guard_end "rc=0 verb=${PROXMOX_TASK_LAST_VERB:-unknown}"
   CHECK_RECOVERED_TASK_ORIGINAL_STATE="${PROXMOX_TASK_LAST_ORIGINAL_STATE:-unknown}"
-  if [[ "$status" == 'status: stopped' ]]; then
-    # A completed task guard describes an earlier operation, not this check's
-    # initial lifecycle state. In particular, a guard created by a transfer
-    # task can retain original_guest_state=running even though this new check
-    # observed the guest stopped. Use the freshly verified PVE state as this
-    # check's restoration baseline; the existing check policy still controls
-    # whether the guest may be started, and task/identity checks remain intact.
-    CHECK_RECOVERED_TASK_ORIGINAL_STATE=stopped
-  fi
+  # A completed task guard describes an earlier operation, not this check's
+  # initial lifecycle state. Use the exact PVE state verified for this new
+  # check in both directions: an old stopped baseline must not shut down a
+  # guest that is running now, and an old running baseline must not prevent the
+  # configured stopped-guest policy from applying. Keep the historical guard
+  # record unchanged; task recovery and all identity/quiescence gates above
+  # remain in force.
+  case "$status" in
+    'status: running') CHECK_RECOVERED_TASK_ORIGINAL_STATE=running ;;
+    'status: stopped') CHECK_RECOVERED_TASK_ORIGINAL_STATE=stopped ;;
+  esac
   return 0
 }
 
@@ -2478,7 +2481,7 @@ CHECK_VM_LIFECYCLE () {
   fi
   CHECK_REMOTE_TARGET_PHASE task_reconcile_start
   if CHECK_RECONCILE_EXISTING_TASK vm "$VM"; then
-    CHECK_REMOTE_TARGET_PHASE task_reconcile_end "rc=0 recovered=${CHECK_RECOVERED_TASK_ORIGINAL_STATE:-unknown}"
+    CHECK_REMOTE_TARGET_PHASE task_reconcile_end "rc=0 baseline=${CHECK_RECOVERED_TASK_ORIGINAL_STATE:-unknown}"
   else
     local reconcile_rc=$?
     CHECK_REMOTE_TARGET_PHASE task_reconcile_end "rc=$reconcile_rc reason=${PROXMOX_TASK_LAST_DIAGNOSTIC:-unverified}"
