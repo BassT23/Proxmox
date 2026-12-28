@@ -4,6 +4,10 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Remote version parsing now reads the downloaded update script directly
+  instead of piping its full contents through `printf` to an early-exiting
+  parser. Large responses no longer cause a producer-side broken pipe; real
+  download, parse, and output-write failures remain visible to callers.
 - Remote check finalization now loads the shared status-model diagnostic
   helper before recording worker provenance, so diagnostic markers execute
   instead of producing `command not found`. Target-only checks without a

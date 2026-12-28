@@ -89,7 +89,7 @@ VERSION_CACHE_FILE=${VERSION_CACHE_FILE:-/var/cache/ultimate-updater/versions}
 VERSION_CACHE_TTL=${VERSION_CACHE_TTL:-21600}
 
 FETCH_REMOTE_VERSION() {
-  local branch=$1 component=$2 max_time=${3:-10} content version headers body http_code retry_after attempt
+  local branch=$1 component=$2 max_time=${3:-10} version headers body http_code retry_after attempt
 
   headers=$(mktemp "${TMPDIR:-/tmp}/ultimate-updater-version.headers.XXXXXX") || return 1
   body=$(mktemp "${TMPDIR:-/tmp}/ultimate-updater-version.body.XXXXXX") || { rm -f -- "$headers"; return 1; }
@@ -118,9 +118,14 @@ FETCH_REMOTE_VERSION() {
     rm -f -- "$headers" "$body"
     return 1
   fi
-  content=$(<"$body")
+  # Read the downloaded file directly.  Piping a large script through printf
+  # into awk, which exits after the first VERSION line, can close the pipe
+  # while printf is still writing (SIGPIPE/EPIPE, especially with pipefail).
+  if ! version=$(awk -F'"' '/^VERSION=/ {print $2; exit}' "$body"); then
+    rm -f -- "$headers" "$body"
+    return 1
+  fi
   rm -f -- "$headers" "$body"
-  version=$(printf '%s\n' "$content" | awk -F'"' '/^VERSION=/ {print $2; exit}')
   [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
   printf '%s\n' "$version"
 }

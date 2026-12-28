@@ -44,6 +44,7 @@ shell_tests=(
   tests/test-remote-handoff-self-update.sh
   tests/test-ui-remote-host-update-self-update.sh
   tests/test-branch-selection.sh
+  tests/test-tag-filter-version-fetch.sh
   tests/test-target-selection.sh
   tests/test-config-merge.sh
   tests/test-initial-inventory-readonly.sh
