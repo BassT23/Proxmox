@@ -4,6 +4,7 @@
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
@@ -55,11 +56,8 @@ explicit = server.update_config_text(
 assert 'DOCKER_CLEANUP="false"' in explicit
 assert 'DOCKER_CLEANUP_VOLUMES="true"' in explicit
 
-work = ROOT / "tests/.config-coverage-work"
-if work.exists():
-    raise AssertionError(f"unexpected test directory exists: {work}")
-work.mkdir()
-try:
+with tempfile.TemporaryDirectory(prefix="uu-config-coverage-") as temporary:
+    work = Path(temporary)
     user = work / "update.conf"
     user.write_text(legacy, encoding="utf-8")
     subprocess.run(
@@ -105,7 +103,3 @@ try:
     assert 'DOCKER_CLEANUP="false"' in preserved
     assert 'DOCKER_CLEANUP_VOLUMES="true"' in preserved
     print("config coverage, migration and save-safety tests: PASS")
-finally:
-    for path in sorted(work.glob("*"), reverse=True):
-        path.unlink()
-    work.rmdir()

@@ -293,9 +293,12 @@ test -d "$REFS/$unit.ref.refresh.lock"
 
 # A completed terminal journal with a missing workspace is retired without
 # importing or manufacturing an updater result. Flock files remain stable.
-unit='ultimate-updater-update-113-lock-basic-5'
-create_ref "$unit" 113 /tmp/ultimate-updater-update-node-13-14-15 33333333333333333333333333333333
-REMOTE_LOCK_PATH="$REFS/.locks/$unit.lock" runner "$unit" 113 >/dev/null
+unit='ultimate-updater-update-114-lock-basic-5'
+# Keep this positive retirement case on the other fixture target. The target
+# 113 refs above intentionally include a still-blocked mutation; combining
+# them made this assertion depend on filesystem iteration order.
+create_ref "$unit" 114 /tmp/ultimate-updater-update-node-13-14-15 33333333333333333333333333333333
+REMOTE_LOCK_PATH="$REFS/.locks/$unit.lock" runner "$unit" 114 >/dev/null
 grep -Fxq 'status_refresh=retired' "$REFS/$unit.ref"
 test -f "$REFS/.locks/$unit.lock"
 test ! -s "$LOCK_FD_LEAK_LOG"

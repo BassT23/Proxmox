@@ -23,14 +23,17 @@ REQUIRED_FIELDS = {
     "filesystem_effects",
     "system_mutation",
     "ci_eligible",
+    "execution_order",
     "timeout_seconds",
     "known_limitations",
 }
 CLASSIFICATIONS = set("ABCDEFGH")
 NETWORK_VALUES = {"none", "loopback", "external", "test-cluster", "unknown"}
 MUTATION_VALUES = {"none", "mocked", "read-only", "mutating-live", "unknown"}
-VERIFY_GROUPS = {"verify-python", "verify-shell", "manifest-validation"}
+VERIFY_GROUPS = {"verify-python", "verify-shell"}
 RESOURCE_KINDS = {"documentation", "fixture", "golden", "manifest"}
+COMMAND_DEPENDENCY = re.compile(r"^command:([A-Za-z0-9._+-]+)$")
+NOTE_DEPENDENCY = re.compile(r"^note:.+$")
 
 
 def validate_manifest_data(root: Path, payload: Any) -> list[str]:
@@ -65,54 +68,103 @@ def validate_manifest_data(root: Path, payload: Any) -> list[str]:
         if not (root / path).is_file():
             errors.append(f"{prefix}.path does not exist: {relative}")
 
-        if entry["classification"] not in CLASSIFICATIONS:
-            errors.append(f"{prefix}.classification must be one of A-H")
         for field in ("kind", "component", "purpose", "execution_group", "filesystem_effects"):
             if not isinstance(entry[field], str) or not entry[field].strip():
                 errors.append(f"{prefix}.{field} must be a non-empty string")
+        classification_value = entry["classification"]
+        classification = classification_value if isinstance(classification_value, str) else ""
+        if classification not in CLASSIFICATIONS:
+            errors.append(f"{prefix}.classification must be one of A-H")
+        kind_value = entry["kind"]
+        kind = kind_value if isinstance(kind_value, str) else ""
+        group_value = entry["execution_group"]
+        group = group_value if isinstance(group_value, str) else ""
         for field in ("dependencies", "known_limitations"):
             if not isinstance(entry[field], list) or any(not isinstance(item, str) for item in entry[field]):
                 errors.append(f"{prefix}.{field} must be an array of strings")
+        for dependency in entry["dependencies"] if isinstance(entry["dependencies"], list) else []:
+            if isinstance(dependency, str) and dependency.startswith(("command:", "note:")) and not (
+                COMMAND_DEPENDENCY.fullmatch(dependency) or NOTE_DEPENDENCY.fullmatch(dependency)
+            ):
+                errors.append(f"{prefix} has an invalid dependency declaration: {dependency}")
         if not isinstance(entry["requires_root"], bool) and not (
-            entry["classification"] == "H" and entry["requires_root"] is None
+            classification == "H" and entry["requires_root"] is None
         ):
             errors.append(f"{prefix}.requires_root must be boolean")
-        if entry["network_access"] not in NETWORK_VALUES:
+        network_value = entry["network_access"]
+        network_access = network_value if isinstance(network_value, str) else ""
+        if network_access not in NETWORK_VALUES:
             errors.append(f"{prefix}.network_access has an invalid value")
-        if entry["system_mutation"] not in MUTATION_VALUES:
+        mutation_value = entry["system_mutation"]
+        system_mutation = mutation_value if isinstance(mutation_value, str) else ""
+        if system_mutation not in MUTATION_VALUES:
             errors.append(f"{prefix}.system_mutation has an invalid value")
         if not isinstance(entry["ci_eligible"], bool):
             errors.append(f"{prefix}.ci_eligible must be boolean")
         timeout = entry["timeout_seconds"]
         if timeout is not None and (type(timeout) is not int or timeout <= 0):
             errors.append(f"{prefix}.timeout_seconds must be null or a positive integer")
+        order = entry["execution_order"]
+        if order is not None and (type(order) is not int or order < 0):
+            errors.append(f"{prefix}.execution_order must be null or a non-negative integer")
 
-        classification = entry["classification"]
-        group = entry["execution_group"]
-        if group not in declared_groups:
+        skip_reason = entry.get("skip_reason")
+        if isinstance(group_value, str) and group not in declared_groups:
             errors.append(f"{prefix} uses an undeclared execution group: {group}")
         if entry["ci_eligible"] and (
             classification in {"D", "E", "H"}
-            or entry["system_mutation"] in {"mutating-live", "unknown"}
-            or entry["network_access"] in {"test-cluster", "external", "unknown"}
+            or system_mutation in {"mutating-live", "unknown"}
+            or network_access in {"test-cluster", "external", "unknown"}
         ):
             errors.append(f"{prefix} is not safe for CI but is marked ci_eligible")
         if group in VERIFY_GROUPS and (
             classification in {"D", "E", "H"}
-            or entry["system_mutation"] in {"mutating-live", "unknown"}
-            or entry["network_access"] in {"test-cluster", "external", "unknown"}
+            or system_mutation in {"mutating-live", "unknown"}
+            or network_access in {"test-cluster", "external", "unknown"}
         ):
             errors.append(f"{prefix} is unsafe for an automatic CI execution group")
+        if group in {"verify-python", "verify-shell"}:
+            expected_kind = "python-test" if group == "verify-python" else "shell-test"
+            required_interpreter = "command:python3" if group == "verify-python" else "command:bash"
+            if kind != expected_kind:
+                errors.append(f"{prefix} has the wrong kind for {group}")
+            if classification not in {"A", "B"}:
+                errors.append(f"{prefix} classification {classification} is not eligible for automatic execution")
+            if not entry["ci_eligible"] and skip_reason is None:
+                errors.append(f"{prefix} is selected for {group} but is not CI eligible or explicitly skipped")
+            if entry["requires_root"] is True:
+                errors.append(f"{prefix} requires root and cannot run in an automatic verification group")
+            if any(not (COMMAND_DEPENDENCY.fullmatch(dep) or NOTE_DEPENDENCY.fullmatch(dep))
+                   for dep in entry["dependencies"] if isinstance(dep, str)):
+                errors.append(f"{prefix} dependencies must use command: or note: declarations")
+            if entry["ci_eligible"] and required_interpreter not in entry["dependencies"]:
+                errors.append(f"{prefix} does not declare its required interpreter {required_interpreter}")
+            if entry["ci_eligible"] and (timeout is None or type(timeout) is not int or timeout <= 0):
+                errors.append(f"{prefix} requires a positive per-test timeout")
+            if order is None or type(order) is not int or order < 0:
+                errors.append(f"{prefix} requires a non-negative execution_order")
+        if skip_reason is not None and (not isinstance(skip_reason, str) or not skip_reason.strip()):
+            errors.append(f"{prefix}.skip_reason must be a non-empty string when present")
+        if skip_reason is not None and entry["ci_eligible"]:
+            errors.append(f"{prefix} cannot have skip_reason while CI eligible")
         if entry["ci_eligible"] and group not in VERIFY_GROUPS:
             errors.append(f"{prefix} has an unsupported CI execution group: {group}")
         if classification == "H" and (entry["ci_eligible"] or group in VERIFY_GROUPS):
             errors.append(f"{prefix} is unclassified and must not run automatically")
-        if entry["kind"] in RESOURCE_KINDS and entry["ci_eligible"]:
+        if kind in RESOURCE_KINDS and entry["ci_eligible"]:
             errors.append(f"{prefix} is a non-executable resource and cannot be a CI test")
 
     duplicates = sorted({path for path in paths if paths.count(path) > 1})
     if duplicates:
         errors.append(f"duplicate paths: {', '.join(duplicates)}")
+    for group in ("verify-python", "verify-shell"):
+        group_orders = [
+            item.get("execution_order") for item in entries
+            if isinstance(item, dict) and item.get("execution_group") == group
+        ]
+        valid_orders = [order for order in group_orders if type(order) is int]
+        if len(valid_orders) != len(set(valid_orders)):
+            errors.append(f"duplicate execution_order values in {group}")
 
     inventory = {
         path.relative_to(root).as_posix()
@@ -132,28 +184,19 @@ def validate_manifest_data(root: Path, payload: Any) -> list[str]:
         except (OSError, UnicodeError) as error:
             errors.append(f"verify.sh unreadable while comparing manifest groups: {error}")
         else:
-            shell_match = re.search(r"(?ms)^shell_tests=\(\s*(.*?)^\)", verify_text)
-            if not shell_match:
-                errors.append("verify.sh shell allowlist is not statically recognizable")
-            else:
-                shell_allowlist = set(re.findall(r"(?m)^\s*(tests/[^\s]+\.sh)\s*$", shell_match.group(1)))
-                manifest_shell = {
-                    item.get("path") for item in entries
-                    if isinstance(item, dict) and item.get("execution_group") == "verify-shell"
-                }
-                if shell_allowlist != manifest_shell:
-                    errors.append("verify.sh shell allowlist differs from verify-shell manifest entries")
-            if "for test in tests/test-*.py" not in verify_text:
-                errors.append("verify.sh no longer declares the documented Python test pattern")
-            manifest_python = {
-                item.get("path") for item in entries
-                if isinstance(item, dict) and item.get("execution_group") == "verify-python"
-            }
-            actual_python = {
-                path.relative_to(root).as_posix() for path in (root / "tests").glob("test-*.py")
-            }
-            if manifest_python != actual_python:
-                errors.append("verify.sh Python filename pattern differs from verify-python manifest entries")
+            runner_calls = re.findall(
+                r"(?m)^\s*python3 scripts/test-runner\.py((?:\s+--group\s+[A-Za-z0-9_-]+)+)\s*$",
+                verify_text,
+            )
+            runner_groups = [
+                group
+                for call in runner_calls
+                for group in re.findall(r"--group\s+([A-Za-z0-9_-]+)", call)
+            ]
+            if runner_groups != ["verify-python", "verify-shell"] or len(runner_calls) != 1:
+                errors.append("verify.sh must select exactly verify-python and verify-shell through test-runner.py")
+            if "shell_tests=(" in verify_text or "tests/test-*.py" in verify_text:
+                errors.append("verify.sh contains a duplicate test-selection list instead of using the manifest runner")
     return errors
 
 

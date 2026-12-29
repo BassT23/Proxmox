@@ -46,19 +46,28 @@ as resources rather than executed as tests.
 
 Run `bash scripts/verify.sh` for the bounded, repository-owned source-test
 entrypoint. It compiles the native Web UI source, checks the core shell
-entrypoints with `bash -n`, runs all repository Python source tests, and runs
-only an explicit allowlist of non-destructive shell fixtures. It validates the
-manifest before the test loops. Missing required fixtures or manifest entries
-fail the verifier instead of being silently skipped. The allowlist remains
-explicit; adding a manifest entry does not automatically add a test to CI.
+entrypoints with `bash -n`, then invokes the manifest runner for the explicitly
+approved `verify-python` and `verify-shell` groups. The manifest is the only
+test-selection source; adding a file without classifying it makes verification
+fail. The runner validates safety metadata and required command dependencies
+before execution, uses the manifest's stable order and per-test timeout, and
+continues after an individual failure while preserving a failed overall result.
+
+The runner captures stdout and stderr separately for every test and prints a
+status, elapsed time, and exit code where applicable. A machine-readable report
+can be written outside the repository with, for example,
+`python3 scripts/test-runner.py --group verify-python --group verify-shell
+--json-report /tmp/uu-verify.json`. The runner rejects report paths inside the
+repository. It does not execute manual, live, mutating, or unclassified groups.
 
 The verifier sets `PYTHONDONTWRITEBYTECODE=1` and does not invoke host-control,
 guest-control, package-manager, deployment, or network commands itself. The
 selected fixtures use local mocks and loopback-only test servers where needed;
 live-cluster and end-to-end lab tests remain outside this entrypoint. The
-existing complete local suite remains the broader regression gate.
-There is currently no per-fixture timeout in this runner; `null` in the
-manifest means no timeout is enforced.
+current complete source suite remains the broader regression gate. Each
+automatically selected fixture currently has a 300-second timeout; manually
+reviewed or live entries do not receive an automatic timeout because they are
+not selected by this runner.
 
 This entrypoint is an Ultimate Updater adaptation of the source-only testing
 proposal and implementation direction from X1/X1pheR in Issue #375 and PR
