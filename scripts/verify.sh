@@ -22,6 +22,8 @@ for source in install.sh update.sh status-model.sh job-runner.sh check-updates.s
   bash -n "$source"
 done
 
+python3 scripts/validate-test-manifest.py
+
 python_count=0
 for test in tests/test-*.py; do
   [[ -f "$test" ]] || { printf 'Required Python test missing: %s\n' "$test" >&2; exit 1; }
@@ -142,6 +144,9 @@ shell_tests=(
   tests/test-welcome-reboot-required.sh
   tests/test-welcome-none-pending.sh
   tests/test-web-ui-enabled.sh
+  tests/test-web-ui-port.sh
+  tests/test-lxc-lifecycle.sh
+  tests/test-global-update-result-preservation.sh
   tests/test-update-invalidation-fail-closed.sh
   tests/test-status-import-error-invalidation.sh
   tests/test-legacy-status-invalidation.sh

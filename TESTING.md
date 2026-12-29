@@ -37,17 +37,28 @@ audit and the endpoint identity is freshly verified.
 
 ## Repository-owned source verification
 
+The file-by-file inventory is maintained in [`tests/manifest.json`](tests/manifest.json);
+field meanings and execution boundaries are summarized in
+[`tests/TEST_MANIFEST.md`](tests/TEST_MANIFEST.md). New files under `tests/`
+must be classified there. Entries marked H are unresolved and are not eligible
+for automatic execution. Documentation and golden/config fixtures are catalogued
+as resources rather than executed as tests.
+
 Run `bash scripts/verify.sh` for the bounded, repository-owned source-test
 entrypoint. It compiles the native Web UI source, checks the core shell
 entrypoints with `bash -n`, runs all repository Python source tests, and runs
-only an explicit allowlist of non-destructive shell fixtures. Missing required
-fixtures fail the verifier instead of being silently skipped.
+only an explicit allowlist of non-destructive shell fixtures. It validates the
+manifest before the test loops. Missing required fixtures or manifest entries
+fail the verifier instead of being silently skipped. The allowlist remains
+explicit; adding a manifest entry does not automatically add a test to CI.
 
 The verifier sets `PYTHONDONTWRITEBYTECODE=1` and does not invoke host-control,
 guest-control, package-manager, deployment, or network commands itself. The
 selected fixtures use local mocks and loopback-only test servers where needed;
 live-cluster and end-to-end lab tests remain outside this entrypoint. The
 existing complete local suite remains the broader regression gate.
+There is currently no per-fixture timeout in this runner; `null` in the
+manifest means no timeout is enforced.
 
 This entrypoint is an Ultimate Updater adaptation of the source-only testing
 proposal and implementation direction from X1/X1pheR in Issue #375 and PR

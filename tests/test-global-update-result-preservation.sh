@@ -53,13 +53,21 @@ exit_code=0
 type=update
 source=remote
 interactive=false
+operation_id=uu-op-20260922T100000000000000-1-1
+owner_node=node2
+worker_invocation_id=0123456789abcdef0123456789abcdef
+controller_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+remote_installed_commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+worker_commit=cccccccccccccccccccccccccccccccccccccccc
 STATE
 
 cat > "$WORK_DIR/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
 set -euo pipefail
 command="${@: -1}"
+printf '%s\n' "$command" >> "$WORK_DIR/ssh-commands"
 case "$command" in
+  *python3\ -c\ *"$REMOTE_WORKSPACE"*) printf 'present\n' ;;
   *".state"*)
     cat "$WORK_DIR/remote-state"
     printf '\n__UU_SYSTEMD_STATUS__\nquery=not-needed\n'
@@ -71,6 +79,16 @@ case "$command" in
 esac
 SSH
 chmod 755 "$WORK_DIR/bin/ssh"
+cat > "$WORK_DIR/bin/pvesh" <<'PVESH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  *'/config'*) printf '{}\n' ;;
+  *'/tasks'*) printf '[]\n' ;;
+  *) printf 'unexpected fake pvesh request: %s\n' "$*" >&2; exit 1 ;;
+esac
+PVESH
+chmod 755 "$WORK_DIR/bin/pvesh"
 
 export PATH="$WORK_DIR/bin:$PATH" WORK_DIR
 export REMOTE_WORKSPACE="/tmp/ultimate-updater-update-node-123-1-1"
@@ -83,10 +101,20 @@ export UU_STATUS_MODEL_FILE="$WORK_DIR/local/status.json"
 export UU_STATUS_MODEL_SCRIPT="$WORK_DIR/local/status-model.sh"
 export UU_CHECK_CLI="$WORK_DIR/local/ultimate-updater"
 export UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf"
+export UU_CLUSTER_LOCAL_NODE=node1
+export UU_CLUSTER_RESOURCES_JSON='[{"type":"qemu","vmid":200,"node":"node2","name":"vm-200"},{"type":"lxc","vmid":"201","node":"node2","name":"ct-201"}]'
 
 "$ROOT_DIR/job-runner.sh" record-remote \
-  ultimate-updater-update-node-node2-test node-node2 node2 remote-node 22 "$REMOTE_WORKSPACE"
+  ultimate-updater-update-node-node2-test node-node2 node2 remote-node 22 "$REMOTE_WORKSPACE" \
+  uu-op-20260922T100000000000000-1-1 host
 "$ROOT_DIR/job-runner.sh" list >/dev/null
+
+remote_ref="$WORK_DIR/jobs/remote/ultimate-updater-update-node-node2-test.ref"
+grep -Fxq 'status_refresh=done' "$remote_ref"
+grep -Fxq 'controller_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$remote_ref"
+grep -Fxq 'remote_installed_commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$remote_ref"
+grep -Fxq 'worker_commit=cccccccccccccccccccccccccccccccccccccccc' "$remote_ref"
+grep -Fq 'python3 -c ' "$WORK_DIR/ssh-commands"
 
 # shellcheck disable=SC1091
 source "$ROOT_DIR/status-model.sh"
@@ -101,6 +129,9 @@ payload = json.load(open(sys.argv[1], encoding="utf-8"))
 targets = {item["id"]: item for item in payload["targets"]}
 assert set(targets) == {"host:node1", "host:node2", "101", "200", "201", "external-linux"}, set(targets)
 assert targets["host:node1"]["last_update"]["status"] == "success", targets["host:node1"].get("last_update")
+assert targets["host:node2"]["package_mutation_in_progress"] is False
+assert targets["host:node2"]["package_data_invalidated"] is False
+assert targets["host:node2"]["package_checked_at"] == "2026-09-22T10:00:05Z"
 assert targets["101"]["last_update"]["status"] == "success"
 assert targets["200"]["last_update"]["status"] == "success"
 assert targets["201"]["last_update"]["status"] == "failed"
