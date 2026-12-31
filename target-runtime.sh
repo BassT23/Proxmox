@@ -1663,13 +1663,16 @@ PROXMOX_GUEST_LIFECYCLE_PROBE_ONE() {
       encoded="$script"
       output=$(RUN_SSH_COMMAND "$PROXMOX_LIFECYCLE_SSH_HOST" "$PROXMOX_LIFECYCLE_SSH_PORT" \
         "$PROXMOX_LIFECYCLE_SSH_USER" \
-        "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded" 2>&1) || rc=$?
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded" 2>&1; \
+        command_rc=$?; printf '\034'; exit "$command_rc") || rc=$?
     else
       declare -F UU_SHELL_QUOTE_POSIX >/dev/null 2>&1 || { PROXMOX_LIFECYCLE_PROBE_CLASS=unverified; return 44; }
       quoted=$(UU_SHELL_QUOTE_POSIX "$script") || { PROXMOX_LIFECYCLE_PROBE_CLASS=unverified; return 44; }
       output=$(RUN_SSH_COMMAND "$PROXMOX_LIFECYCLE_SSH_HOST" "$PROXMOX_LIFECYCLE_SSH_PORT" \
-        "$PROXMOX_LIFECYCLE_SSH_USER" "sh -c $quoted" 2>&1) || rc=$?
+        "$PROXMOX_LIFECYCLE_SSH_USER" "sh -c $quoted" 2>&1; \
+        command_rc=$?; printf '\034'; exit "$command_rc") || rc=$?
     fi
+    output="${output%$'\034'}"
   elif [[ "$transport" == qga ]]; then
     if ! timeout 5 qm agent "$target" ping >/dev/null 2>&1; then
       PROXMOX_LIFECYCLE_PROBE_CLASS=transport
@@ -1693,9 +1696,9 @@ PROXMOX_GUEST_LIFECYCLE_PROBE_ONE() {
   else
     return 44
   fi
-  # PowerShell ends its lines with CRLF. The carriage return is not part of the
-  # status marker and must not reach the marker checks or the boot marker.
-  output="${output//$'\r'/}"
+  # PowerShell ends its lines with CRLF. Normalize only that line-ending pair;
+  # a standalone CR inside a marker remains invalid and fails closed.
+  output="${output//$'\r\n'/$'\n'}"
   PROXMOX_LIFECYCLE_PROBE_OUTPUT="$output"
   PROXMOX_LIFECYCLE_PROBE_RC=44
   if grep -q '^UU_GUEST_UNSAFE|' <<< "$output"; then

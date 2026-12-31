@@ -4578,7 +4578,8 @@ reboot_probe_vm_ssh() {
   local -a ssh_command=(timeout "${UU_REBOOT_PROBE_TIMEOUT:-30}" ssh -q -o BatchMode=yes -o ConnectTimeout=5)
   [[ -z "${INTERNAL_SSH_IDENTITY_FILE:-}" ]] || ssh_command+=(-o IdentitiesOnly=yes -i "$INTERNAL_SSH_IDENTITY_FILE")
   ssh_command+=(-p "$guest_port" "$guest_user@$guest_host" "$command_text")
-  output=$("${ssh_command[@]}" 2>&1) || rc=$?
+  output=$("${ssh_command[@]}" 2>&1; command_rc=$?; printf '\034'; exit "$command_rc") || rc=$?
+  output="${output%$'\034'}"
   [[ "$rc" -eq 0 ]] || return "$rc"
   REBOOT_GUEST_PROBE_OUTPUT="$output"
 }
@@ -4653,15 +4654,20 @@ try:
     if value.get("exited") is not True or value.get("exitcode") != 0: raise ValueError()
     data=value.get("out-data", "")
     if not isinstance(data,str): raise ValueError()
-    try: print(base64.b64decode(data,validate=True).decode(),end="")
-    except Exception: print(data,end="")
+    try: data=base64.b64decode(data,validate=True).decode()
+    except Exception: pass
+    sys.stdout.write(data)
+    sys.stdout.write(chr(30))
 except Exception:
     raise SystemExit(1)
 ' <<< "$qga_json") || return 44
+      output="${output%$'\036'}"
     fi
   fi
-  # PowerShell ends its lines with CRLF; the carriage return is not part of the marker.
-  output="${output//$'\r'/}"
+  # PowerShell ends its lines with CRLF. Normalize only that line-ending pair;
+  # a standalone CR inside a marker remains invalid and fails closed.
+  output="${output//$'\r\n'/$'\n'}"
+  while [[ "$output" == *$'\n' ]]; do output="${output%$'\n'}"; done
   grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
   REBOOT_GUEST_PROBE_OUTPUT="$output"
   return 0
