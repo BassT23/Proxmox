@@ -3540,12 +3540,12 @@
       "path": "tests/test-powershell-syntax-safety.sh",
       "kind": "shell-test",
       "classification": "A",
-      "component": "Windows/Powershell safety",
-      "purpose": "Regression fixture for powershell syntax safety; exercises the windows/powershell safety behavior with local, isolated inputs.",
+      "component": "Windows/PowerShell safety",
+      "purpose": "Checks generated-worker safety and parses generated PowerShell with pwsh when available; CI enables mandatory parser mode.",
       "execution_group": "verify-shell",
       "dependencies": [
         "command:bash",
-        "note:PowerShell parser subcheck is skipped when pwsh is unavailable; worker-generation safety assertions still execute",
+        "note:pwsh is optional locally and mandatory in GitHub regression CI",
         "note:standard shell utilities used by the fixture"
       ],
       "requires_root": false,
@@ -3555,9 +3555,33 @@
       "ci_eligible": true,
       "timeout_seconds": 300,
       "known_limitations": [
-        "The PowerShell parser subcheck is optional when pwsh is unavailable; generated-worker assertions still run. This is not live-cluster validation."
+        "Local runs may skip the PowerShell parser when pwsh is absent; the GitHub regression workflow requires its real parser output. This is not Windows guest validation."
       ],
       "execution_order": 170
+    },
+    {
+      "path": "tests/test-powershell-syntax-required-gate.sh",
+      "kind": "shell-test",
+      "classification": "A",
+      "component": "Windows/PowerShell CI safety",
+      "purpose": "Verifies that CI-required PowerShell parser mode fails closed when the configured interpreter is missing.",
+      "execution_group": "verify-shell",
+      "dependencies": [
+        "command:bash",
+        "command:grep",
+        "command:mktemp",
+        "note:local generated-worker fixture only"
+      ],
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates and removes a test-owned temporary output file and directory.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 30,
+      "known_limitations": [
+        "Exercises only the missing-interpreter rejection path; the main CI fixture must run the real PowerShell parser."
+      ],
+      "execution_order": 225
     },
     {
       "path": "tests/test-product-version-identity.sh",
@@ -3782,6 +3806,27 @@
       "timeout_seconds": 300,
       "known_limitations": [],
       "execution_order": 18
+    },
+    {
+      "path": "tests/test-regression-summary.py",
+      "kind": "python-test",
+      "classification": "A",
+      "component": "GitHub regression reporting",
+      "purpose": "Validates job-summary success, runner failure, malformed or missing JSON reports, and mandatory PowerShell parser evidence.",
+      "execution_group": "verify-python",
+      "dependencies": [
+        "command:python3"
+      ],
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Uses test-owned temporary JSON reports and summary files; no repository output is created.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 30,
+      "known_limitations": [
+        "Uses synthetic runner JSON; the live workflow still validates the actual GitHub runner environment."
+      ],
+      "execution_order": 55
     },
     {
       "path": "tests/test-reboot-if-needed.sh",

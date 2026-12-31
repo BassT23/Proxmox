@@ -14,8 +14,15 @@ if grep -Fq 'qm guest exec' <<< "$worker"; then
   exit 1
 fi
 
-if command -v pwsh >/dev/null 2>&1; then
-  if ! printf '%s' "$worker" | pwsh -NoLogo -NoProfile -NonInteractive -Command '
+require_pwsh=${UU_REQUIRE_PWSH:-false}
+pwsh_bin=${UU_PWSH_BIN:-pwsh}
+if [[ "$require_pwsh" != true && "$require_pwsh" != false ]]; then
+  echo 'UU_REQUIRE_PWSH must be true or false' >&2
+  exit 2
+fi
+
+if command -v "$pwsh_bin" >/dev/null 2>&1; then
+  if ! printf '%s' "$worker" | "$pwsh_bin" -NoLogo -NoProfile -NonInteractive -Command '
     $text = [Console]::In.ReadToEnd()
     $tokens = $null
     $errors = $null
@@ -31,6 +38,9 @@ if command -v pwsh >/dev/null 2>&1; then
     exit 1
   fi
   echo 'PowerShell worker parser test: PASS'
+elif [[ "$require_pwsh" == true ]]; then
+  printf 'PowerShell is required for this test but was not found: %s\n' "$pwsh_bin" >&2
+  exit 1
 else
   echo 'PowerShell worker parser test: SKIP (pwsh unavailable; execution guard PASS)'
 fi

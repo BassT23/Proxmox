@@ -184,16 +184,23 @@ def validate_manifest_data(root: Path, payload: Any) -> list[str]:
         except (OSError, UnicodeError) as error:
             errors.append(f"verify.sh unreadable while comparing manifest groups: {error}")
         else:
-            runner_calls = re.findall(
+            direct_runner_calls = re.findall(
                 r"(?m)^\s*python3 scripts/test-runner\.py((?:\s+--group\s+[A-Za-z0-9_-]+)+)\s*$",
                 verify_text,
             )
-            runner_groups = [
-                group
-                for call in runner_calls
-                for group in re.findall(r"--group\s+([A-Za-z0-9_-]+)", call)
-            ]
-            if runner_groups != ["verify-python", "verify-shell"] or len(runner_calls) != 1:
+            runner_arrays = re.findall(r"(?m)^\s*runner_args=\(([^)]*)\)\s*$", verify_text)
+            array_invocations = re.findall(
+                r'(?m)^\s*python3 scripts/test-runner\.py "\$\{runner_args\[@\]\}"\s*$', verify_text
+            )
+            if len(direct_runner_calls) == 1 and not runner_arrays:
+                runner_groups = re.findall(r"--group\s+([A-Za-z0-9_-]+)", direct_runner_calls[0])
+                runner_selection_valid = runner_groups == ["verify-python", "verify-shell"]
+            elif not direct_runner_calls and len(runner_arrays) == 1 and len(array_invocations) == 1:
+                runner_groups = re.findall(r"--group\s+([A-Za-z0-9_-]+)", runner_arrays[0])
+                runner_selection_valid = runner_groups == ["verify-python", "verify-shell"]
+            else:
+                runner_selection_valid = False
+            if not runner_selection_valid:
                 errors.append("verify.sh must select exactly verify-python and verify-shell through test-runner.py")
             if "shell_tests=(" in verify_text or "tests/test-*.py" in verify_text:
                 errors.append("verify.sh contains a duplicate test-selection list instead of using the manifest runner")

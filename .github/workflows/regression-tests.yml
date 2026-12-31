@@ -1,0 +1,116 @@
+name: Regression Tests
+
+on:
+  push:
+    branches: [develop, beta, master]
+  pull_request:
+    branches: [develop, beta, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regression-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Manifest regression suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check runner identity and tool versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$(id -u)" -eq 0 ]]; then
+            echo 'Regression tests must not run as root.' >&2
+            exit 1
+          fi
+          for tool in bash python3 git jq node stty tee timeout grep mktemp pwsh; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              printf 'Required CI tool is unavailable: %s\n' "$tool" >&2
+              exit 1
+            fi
+          done
+          printf 'Runner: '; uname -a
+          bash --version | sed -n '1p'
+          python3 --version
+          git --version
+          jq --version
+          node --version
+          stty --version | sed -n '1p'
+          tee --version | sed -n '1p'
+          timeout --version | sed -n '1p'
+          grep --version | sed -n '1p'
+          mktemp --version | sed -n '1p'
+          pwsh --version
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          payload = json.loads(Path('tests/manifest.json').read_text(encoding='utf-8'))
+          groups = {'verify-python', 'verify-shell'}
+          selected = sum(entry['execution_group'] in groups for entry in payload['entries'])
+          print(f'Manifest-selected regression tests: {selected} (derived from tests/manifest.json)')
+          PY
+
+      - name: Run manifest-based verification
+        id: verify
+        shell: bash
+        env:
+          UU_REQUIRE_PWSH: 'true'
+          UU_VERIFY_JSON_REPORT: ${{ runner.temp }}/uu-regression-results.json
+        run: |
+          set +e
+          bash scripts/verify.sh > "$RUNNER_TEMP/uu-regression-verify.log" 2>&1
+          verify_rc=$?
+          if [[ -f "$RUNNER_TEMP/uu-regression-verify.log" ]]; then
+            cat "$RUNNER_TEMP/uu-regression-verify.log"
+            log_rc=$?
+          else
+            printf 'Required verify log was not created.\n' >&2
+            log_rc=1
+          fi
+          if (( verify_rc != 0 )); then
+            exit "$verify_rc"
+          fi
+          exit "$log_rc"
+
+      - name: Summarize regression results
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          python3 scripts/summarize-regression-results.py \
+            "$RUNNER_TEMP/uu-regression-results.json"
+          summary_rc=$?
+          if [[ ! -s "$RUNNER_TEMP/uu-regression-verify.log" ]]; then
+            printf 'Required verify log is missing or empty.\n' >&2
+            log_rc=1
+          else
+            log_rc=0
+          fi
+          if (( summary_rc != 0 )); then
+            exit "$summary_rc"
+          fi
+          exit "$log_rc"
+
+      - name: Upload verify log and structured report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: regression-test-results
+          path: |
+            ${{ runner.temp }}/uu-regression-verify.log
+            ${{ runner.temp }}/uu-regression-results.json
+          if-no-files-found: warn
+          retention-days: 7

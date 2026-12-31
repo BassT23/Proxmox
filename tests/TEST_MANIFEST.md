@@ -37,6 +37,30 @@ python3 scripts/test-runner.py --group verify-python --group verify-shell --json
 The manifest is the source of automatic test selection, not authorization for
 separately approved Test-Lab acceptance.
 
+## GitHub regression verification
+
+The `Regression Tests` workflow runs `bash scripts/verify.sh` on GitHub-hosted
+Ubuntu 24.04 for pushes and pull requests targeting `develop`, `beta`, and
+`master`, and for manual dispatch. It uses the manifest-selected groups only;
+there is no second CI filename list. The job is non-root, read-only, has a
+20-minute timeout, and does not parallelize or retry tests. ShellCheck remains
+in its existing independent workflow.
+
+The workflow requires `pwsh` and enables `UU_REQUIRE_PWSH=true`. The existing
+PowerShell safety fixture must execute its generated-worker parser check and
+emit a passing marker. Missing PowerShell or a skipped parser fails CI. Local
+runs may leave `pwsh` optional. CI writes the machine-readable runner report
+and complete log under the runner temporary directory, creates a fail-closed
+job summary, and uploads only those explicit files for seven days, including
+on failure when available.
+
+At this revision, 307 files are classified and the verification groups select
+56 Python and 226 shell tests (282 total). Four known `G` harnesses remain
+outside the automatic groups. The separately observed intermittent
+`test-job-interactive.py` PTY socket read failure remains unreproduced and has
+no established cause. CI covers simulated regression fixtures only, not the
+private live test lab or Windows guest acceptance.
+
 ## H.6C review
 
 The 102 entries previously marked unresolved (`H`) were reviewed individually.

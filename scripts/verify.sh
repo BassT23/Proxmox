@@ -22,4 +22,8 @@ for source in install.sh update.sh status-model.sh job-runner.sh check-updates.s
   bash -n "$source"
 done
 
-python3 scripts/test-runner.py --group verify-python --group verify-shell
+runner_args=(--group verify-python --group verify-shell)
+if [[ -n "${UU_VERIFY_JSON_REPORT:-}" ]]; then
+  runner_args+=(--json-report "$UU_VERIFY_JSON_REPORT")
+fi
+python3 scripts/test-runner.py "${runner_args[@]}"

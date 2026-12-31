@@ -68,21 +68,51 @@ current complete source suite remains the broader regression gate. Each
 automatically selected fixture uses its manifest-declared timeout (currently
 30–300 seconds); manually reviewed or live entries do not receive an automatic
 timeout because they are not selected by this runner. The PowerShell worker
-fixture always checks generated-worker safety, but its parser subtest runs only
-when `pwsh` is installed. Without `pwsh`, that subtest is explicitly skipped
-and must not be reported as a completed PowerShell parser regression.
+fixture always checks generated-worker safety. Local runs may omit `pwsh`, in
+which case the parser subtest reports an explicit skip; set
+`UU_REQUIRE_PWSH=true` to make its absence a failure. The GitHub regression
+workflow sets that mode and verifies actual parser-pass output, so a skipped
+PowerShell parser cannot count as a CI pass. This parser check is not a Windows
+guest or live Windows updater acceptance test.
 
-For a Linux CI runner, the declared direct test commands are Bash, Python 3,
-Git, jq, Node.js, `stty`, `tee`, and `timeout`; the separate repository
-validation checklist also requires ShellCheck 0.11.0. PTY fixtures need Linux
+For Linux source verification, the declared direct test commands are Bash,
+Python 3, Git, jq, Node.js, `stty`, `tee`, and `timeout`, plus fixture-declared
+utilities such as `grep` and `mktemp`; the separate repository validation
+checklist also requires ShellCheck 0.11.0. The GitHub regression workflow uses
+the GitHub-hosted `ubuntu-24.04` image and requires `pwsh` for its parser test.
+It prints the versions of its required tools and derives the selected test
+count from the validated manifest. PTY fixtures need Linux
 PTY support and readable `/proc` process state. Loopback fixtures need local
 loopback bind and connect permission, but no external network. The selected
 suite declares no root requirement and performs no real system mutation;
 package, SSH, Proxmox, and other system boundaries are represented by local
 fixtures. Standard utilities used by the shell tests are also required. The
-repository does not currently pin minimum Bash, Python, or Node.js versions;
-the verified worker for this run used Bash 5.2.37, Python 3.13.5, and Node.js
-20.19.2.
+repository does not currently pin minimum Bash, Python, or Node.js versions.
+
+## GitHub regression workflow
+
+`.github/workflows/regression-tests.yml` runs the same manifest-based
+`bash scripts/verify.sh` entrypoint on pushes and pull requests targeting
+`develop`, `beta`, or `master`, and on manual dispatch. It uses a GitHub-hosted
+Ubuntu 24.04 runner, a 20-minute job limit, no test parallelism or retries, and
+read-only repository contents permission. Checkout does not persist Git
+credentials. ShellCheck remains in its existing separate workflow; this job
+does not replace that lint check or run live/private test-lab scenarios.
+
+The workflow writes its JSON report and complete verify log only under the
+runner temporary directory. It uploads those two explicit files for seven
+days, including on failure when available. A report-summary step fails closed
+if the report is absent, invalid, incomplete, contains any non-PASS result, or
+lacks evidence that the PowerShell parser actually ran and passed. The runner's
+exit status remains authoritative; the summary does not convert a failed test
+run to success. No secrets or private runner access are used.
+
+The current inventory has 307 files, with 56 Python and 226 shell test files
+selected by the two verification groups (282 total). Four known harnesses
+remain classified `G` and outside automatic execution. The sporadic PTY socket
+read failure observed during review was not reproduced in the recorded
+repeated runs; its cause is unknown. These automated results do not replace
+private live-cluster acceptance.
 
 This entrypoint is an Ultimate Updater adaptation of the source-only testing
 proposal and implementation direction from X1/X1pheR in Issue #375 and PR

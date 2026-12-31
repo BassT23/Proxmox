@@ -109,6 +109,12 @@ def test_result_capture_failure_continuation_and_summary() -> None:
         assert summary["selected_tests"] == 3 and summary["executed_tests"] == 3
         assert summary["counts"] == {"PASS": 2, "FAIL": 1, "TIMEOUT": 0, "ERROR": 0, "SKIP": 0}
         assert runner.summary_exit_code(summary) == 1, "a failure followed by a pass became a false-green run"
+        with tempfile.TemporaryDirectory(prefix="uu-runner-failed-report-") as report_dir:
+            report_path = Path(report_dir) / "failed-results.json"
+            runner.write_json_report(report_path, root, summary)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            assert report["counts"]["FAIL"] == 1
+            assert [item["status"] for item in report["tests"]] == ["PASS", "FAIL", "PASS"]
 
 
 def test_skip_missing_dependency_missing_file_and_process_init_error() -> None:
@@ -227,6 +233,12 @@ def test_manifest_selection_validation_and_json_report() -> None:
             assert "outside the repository" in str(error)
         else:
             raise AssertionError("runner wrote a report into the repository")
+        try:
+            runner.write_json_report(Path(temporary) / "missing-parent" / "result.json", root, summary)
+        except runner.RunnerError as error:
+            assert "parent directory does not exist" in str(error)
+        else:
+            raise AssertionError("runner accepted a report path with a missing parent directory")
 
         invalid_cases = [
             ([entry("tests/missing.py")], "does not exist"),
