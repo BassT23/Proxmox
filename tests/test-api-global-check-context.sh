@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf -- "$WORK_DIR"' EXIT
+mkdir -p "$WORK_DIR/jobs"
 
 # Exercise the actual downstream global VM dispatch.  Proxmox and guest-check
 # commands are local mocks; no qm/pct/SSH/systemd action can reach a host.
@@ -22,6 +23,11 @@ awk '
   copy {print}
   /^# VM Check$/ {if (copy) exit}
 ' "$ROOT_DIR/check-updates.sh" >> "$WORK_DIR/vm-dispatch.sh"
+awk '
+  /^CHECK_RECONCILE_EXISTING_TASK\(\)/ {copy=1}
+  copy {print}
+  copy && /^}/ {exit}
+' "$ROOT_DIR/check-updates.sh" >> "$WORK_DIR/vm-dispatch.sh"
 
 cat > "$WORK_DIR/dispatch-harness.sh" <<'HARNESS'
 #!/bin/bash
@@ -29,6 +35,7 @@ set -euo pipefail
 
 source "$1/api-identity.sh"
 source "$1/vm-dispatch.sh"
+UU_JOB_STATE_DIR="$1/jobs"
 
 LOCAL_FILES="$1"
 ONLY=""
@@ -40,6 +47,8 @@ PAUSED_VM=false
 VM_START_DELAY=0
 STATUS_MODEL_NODE=test-node
 STATUS_MODEL_GUEST_NAME=""
+CHECK_RECOVERED_TASK_BOOT_MARKER=""
+CHECK_RECOVERED_TASK_ORIGINAL_STATE=unknown
 BL='' OR='' RD='' GN='' CL=''
 
 SANITIZE_NUMBER() { printf '%s' "$1"; }
@@ -47,6 +56,17 @@ QGA_CONFIG_ENABLED() { return 0; }
 guest_id_matches() { return 1; }
 STATUS_MODEL_RECORD() { :; }
 CHECK_VM() { dispatched+=("$1"); }
+preflight_targets=()
+remote_phases=()
+CHECK_PROXMOX_GUEST_PREFLIGHT() {
+  [[ "$1" == vm && "$2" =~ ^(108|111|112)$ ]] || return 90
+  preflight_targets+=("$2")
+  return 1 # A verified normal guest proceeds into the regular check path.
+}
+CHECK_REMOTE_TARGET_PHASE() {
+  [[ "$1" =~ ^[a-z_]+$ ]] || return 91
+  remote_phases+=("$1")
+}
 
 qm() {
   case "${1:-}" in
@@ -75,17 +95,25 @@ unset UU_API_EXPECTED_TARGET_ID UU_API_EXPECTED_TARGET_KIND \
 dispatched=()
 VM_CHECK_START
 [[ "${dispatched[*]}" == '108 111 112' ]]
+[[ "${preflight_targets[*]}" == '108 108 111 111 112 112' ]]
+[[ "${remote_phases[*]}" == *guest_state_query_start* ]]
+[[ "${remote_phases[*]}" == *task_reconcile_start* ]]
+[[ "${remote_phases[*]}" == *task_reconcile_end* ]]
 
 # The same downstream loop must remain fail-closed for a real API single
 # check when its expected identity is absent.
 UU_API_ACTION=check
 dispatched=()
+preflight_targets=()
+remote_phases=()
 set +e
 VM_CHECK_START
 single_rc=$?
 set -e
 [[ "$single_rc" -ne 0 ]]
 [[ -z "${dispatched[*]}" ]]
+[[ "${preflight_targets[*]}" == '108 108 111 111 112 112' ]]
+[[ -z "${remote_phases[*]}" ]]
 
 printf 'global API VM dispatch: PASS\n'
 HARNESS

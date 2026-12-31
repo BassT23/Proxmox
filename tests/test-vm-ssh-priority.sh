@@ -45,6 +45,10 @@ CHECK_VM() { printf 'check-vm:%s\n' "$1" > "$PWD/selector-result"; }
 STATUS_MODEL_RECORD() { :; }
 source "$PWD/internal-ssh.sh"
 source "$PWD/qga-functions.sh"
+CHECK_PROXMOX_GUEST_PREFLIGHT() {
+  [[ "$1" == vm && "$2" == 100 ]] || return 90
+  return 1
+}
 source "$PWD/vm-start.sh"
 CHECK_RECONCILE_EXISTING_TASK() { CHECK_RECOVERED_TASK_ORIGINAL_STATE=running; CHECK_RECOVERED_TASK_BOOT_MARKER=''; return 0; }
 VM_CHECK_START
@@ -66,6 +70,12 @@ awk '/^UU_CONNECTIVITY_PROBE_COMMAND\(\)/,/^}/; /^UU_CONNECTIVITY_CLASSIFY_FAILU
   "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
 awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
   "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
+cat >> "$WORK_DIR/preflight-functions.sh" <<'PREFLIGHT'
+CHECK_PROXMOX_GUEST_PREFLIGHT() {
+  [[ "$1" == vm && "$2" == 100 ]] || return 90
+  return 1
+}
+PREFLIGHT
 cat > "$WORK_DIR/ssh-harness.sh" <<'HARNESS'
 #!/bin/bash
 set -euo pipefail

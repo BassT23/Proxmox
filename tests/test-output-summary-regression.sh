@@ -12,7 +12,7 @@ if grep -Fq 'echo -e "Normal updates:' "$ROOT_DIR/check-updates.sh" ||
   echo 'raw unscoped update lines remain in check output' >&2
   exit 1
 fi
-grep -Fq 'TAG_OUTPUT=false STATUS_MODEL_NODE=' "$ROOT_DIR/check-updates.sh"
+grep -Eq 'remote_status_env=.*TAG_OUTPUT=false' "$ROOT_DIR/check-updates.sh"
 
 # The explicit diagnostic gate is part of the output contract: DEBUG=false is
 # clean, while DEBUG=true retains the technical remote details.

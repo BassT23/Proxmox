@@ -417,23 +417,25 @@
     {
       "path": "tests/test-api-26-security.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "API",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Api 26 security).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for api 26 security; exercises the api behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 128
     },
     {
       "path": "tests/test-api-27-preflight-lifecycle.sh",
@@ -441,86 +443,88 @@
       "classification": "B",
       "component": "API preflight and lifecycle",
       "purpose": "Exercises extracted production API/preflight functions with isolated local command fixtures.",
-      "execution_group": "manual-review",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "bash",
-        "python3",
-        "repository production helpers"
+        "command:bash",
+        "note:Proxmox, guest, and lifecycle internals are local mocks"
       ],
       "requires_root": false,
       "network_access": "none",
       "filesystem_effects": "Test-owned temporary files and mocked Proxmox/guest state.",
       "system_mutation": "mocked",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "The fixture stubs parts of task and lifecycle internals; it is not a full lifecycle integration test.",
-        "Previously run separately and passed; not included in the existing verify allowlist."
+        "Exercises production API/preflight and dispatcher functions, but stubs task/lifecycle internals; this is not full lifecycle integration or live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 218
     },
     {
       "path": "tests/test-api-global-check-context.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "API",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Api global check context).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for api global check context; exercises the api behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 129
     },
     {
       "path": "tests/test-api-single-lxc-readonly.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "API",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Api single lxc readonly).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for api single lxc readonly; exercises the api behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 130
     },
     {
       "path": "tests/test-api-target-identity.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "API",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Api target identity).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for api target identity; exercises the api behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 131
     },
     {
       "path": "tests/test-api-token-store.py",
@@ -544,23 +548,25 @@
     {
       "path": "tests/test-api-token-symlink.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "API",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Api token symlink).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for api token symlink; exercises the api behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 132
     },
     {
       "path": "tests/test-api-v1-metadata.py",
@@ -845,44 +851,46 @@
     {
       "path": "tests/test-branch-transition.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "branch selection",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Branch transition).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for branch transition; exercises the branch selection behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 133
     },
     {
       "path": "tests/test-central-external-filter.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "External targets",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Central external filter).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for central external filter; exercises the external targets behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 134
     },
     {
       "path": "tests/test-check-internet-scope.sh",
@@ -910,23 +918,25 @@
     {
       "path": "tests/test-check-node-scope.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "check flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Check node scope).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for check node scope; exercises the check flow behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 135
     },
     {
       "path": "tests/test-check-only-finalization.sh",
@@ -954,23 +964,24 @@
     {
       "path": "tests/test-check-output-stream.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "check flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Check output stream).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for check output stream; exercises the check flow behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 136
     },
     {
       "path": "tests/test-check-reconcile-guest-task.sh",
@@ -1067,23 +1078,25 @@
     {
       "path": "tests/test-cluster-check-output-transfer.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "cluster dispatch",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Cluster check output transfer).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for cluster check output transfer; exercises the cluster dispatch behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 137
     },
     {
       "path": "tests/test-cluster-empty-selection-job.sh",
@@ -1272,44 +1285,48 @@
     {
       "path": "tests/test-community-scripts-pty-job-control.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "job state/retention",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Community scripts pty job control).",
-      "execution_group": "unclassified",
+      "purpose": "job state/retention: community scripts pty job control; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Harness fails decoding its own PTY event with KeyError: pgid; assertions do not complete.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
     {
       "path": "tests/test-community-scripts-update.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "update flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Community scripts update).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for community scripts update; exercises the update flow behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:timeout",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 138
     },
     {
       "path": "tests/test-config-coverage.py",
@@ -1488,44 +1505,48 @@
     {
       "path": "tests/test-dpkg-repair.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "Debian package repair",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Dpkg repair).",
-      "execution_group": "unclassified",
+      "purpose": "Debian package repair: dpkg repair; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Extracted production function is missing GUEST_LIFECYCLE_MUTATION_GUARD; command-not-found prevents meaningful safety-path assertions.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
     {
       "path": "tests/test-exit-aggregation.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Global exit/result aggregation",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Exit aggregation).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for exit aggregation; exercises the global exit/result aggregation behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:timeout",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 139
     },
     {
       "path": "tests/test-external-apt-readonly.sh",
@@ -1553,44 +1574,48 @@
     {
       "path": "tests/test-external-backup-safety.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "External targets",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (External backup safety).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for external backup safety; exercises the external targets behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 140
     },
     {
       "path": "tests/test-external-global-preservation-checkpoints.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "External targets",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (External global preservation checkpoints).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for external global preservation checkpoints; exercises the external targets behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 141
     },
     {
       "path": "tests/test-external-helper.sh",
@@ -1641,44 +1666,47 @@
     {
       "path": "tests/test-external-lifecycle-trace.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "External targets",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (External lifecycle trace).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for external lifecycle trace; exercises the external targets behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 142
     },
     {
       "path": "tests/test-external-local-settings.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "External targets",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (External local settings).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for external local settings; exercises the external targets behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 143
     },
     {
       "path": "tests/test-external-release-pin.sh",
@@ -1748,23 +1776,24 @@
     {
       "path": "tests/test-filter-semantics.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Target filters",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Filter semantics).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for filter semantics; exercises the target filters behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 144
     },
     {
       "path": "tests/test-global-external-result-semantics.sh",
@@ -1792,65 +1821,71 @@
     {
       "path": "tests/test-global-external-update.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "Global update/remote result handling",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Global external update).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for global external update; exercises the global update/remote result handling behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 145
     },
     {
       "path": "tests/test-global-preserve-invocation.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Global update/remote result handling",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Global preserve invocation).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for global preserve invocation; exercises the global update/remote result handling behavior with local, isolated inputs.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:git",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": null,
+      "skip_reason": "Requires historical commit e02a34d for its before/after comparison; keep out of shallow/partial-history automatic CI until checkout-history behavior is guaranteed."
     },
     {
       "path": "tests/test-global-remote-node-selection.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Global update/remote result handling",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Global remote node selection).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for global remote node selection; exercises the global update/remote result handling behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 146
     },
     {
       "path": "tests/test-global-remote-vm-ssh-staging.sh",
@@ -1901,21 +1936,23 @@
     {
       "path": "tests/test-global-update-failure-result-preservation.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "Global update/remote result handling",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Global update failure result preservation).",
-      "execution_group": "unclassified",
+      "purpose": "Global update/remote result handling: global update failure result preservation; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Fixture does not supply a valid controller reservation and remote operation provenance; the real importer correctly retains the unresolved reservation, so current assertions cannot establish the intended case.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
@@ -2061,65 +2098,69 @@
     {
       "path": "tests/test-haos-qga-checks.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "QEMU Guest Agent",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Haos qga checks).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for haos qga checks; exercises the qemu guest agent behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 147
     },
     {
       "path": "tests/test-hardcore-test.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "test-run journal helper",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Hardcore test).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for hardcore test; exercises the test-run journal helper behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 148
     },
     {
       "path": "tests/test-headless-policy.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Headless CLI policy",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Headless policy).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for headless policy; exercises the headless cli policy behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 149
     },
     {
       "path": "tests/test-health-status-ui.py",
@@ -2213,23 +2254,24 @@
     {
       "path": "tests/test-informational-commands.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Informational CLI commands",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Informational commands).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for informational commands; exercises the informational cli commands behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 150
     },
     {
       "path": "tests/test-initial-inventory-guest-preflight.sh",
@@ -2280,23 +2322,25 @@
     {
       "path": "tests/test-initial-inventory.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "initial inventory",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Initial inventory).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for initial inventory; exercises the initial inventory behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:timeout",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 151
     },
     {
       "path": "tests/test-installer-archive-layout.sh",
@@ -2416,44 +2460,47 @@
     {
       "path": "tests/test-internal-ssh-remote-handoff.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "Remote SSH and status handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Internal ssh remote handoff).",
-      "execution_group": "unclassified",
+      "purpose": "Remote SSH and status handback: internal ssh remote handoff; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Fixture status has no active controller host reservation/operation context; fake SSH handback is consequently rejected before the intended result assertions.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
     {
       "path": "tests/test-internal-ssh.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Remote SSH and status handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Internal ssh).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for internal ssh; exercises the remote ssh and status handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 152
     },
     {
       "path": "tests/test-internet-retry.sh",
@@ -2481,65 +2528,70 @@
     {
       "path": "tests/test-inventory-completeness.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Cluster/target inventory",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Inventory completeness).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for inventory completeness; exercises the cluster/target inventory behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 153
     },
     {
       "path": "tests/test-job-cancel.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "job state/retention",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Job cancel).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for job cancel; exercises the job state/retention behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 154
     },
     {
       "path": "tests/test-job-concurrency.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "job state/retention",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Job concurrency).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for job concurrency; exercises the job state/retention behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 155
     },
     {
       "path": "tests/test-job-conflict-reconcile.sh",
@@ -2647,23 +2699,25 @@
     {
       "path": "tests/test-job-retention.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "job state/retention",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Job retention).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for job retention; exercises the job state/retention behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 156
     },
     {
       "path": "tests/test-job-runner-log-filter.sh",
@@ -2691,23 +2745,24 @@
     {
       "path": "tests/test-job-runner-trace-propagation.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "job state/retention",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Job runner trace propagation).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for job runner trace propagation; exercises the job state/retention behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 157
     },
     {
       "path": "tests/test-job-runtime-isolation.sh",
@@ -2735,44 +2790,46 @@
     {
       "path": "tests/test-job-state-race.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "job state/retention",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Job state race).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for job state race; exercises the job state/retention behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 158
     },
     {
       "path": "tests/test-job-target-selection-env.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "job state/retention",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Job target selection env).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for job target selection env; exercises the job state/retention behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 159
     },
     {
       "path": "tests/test-job-unit-cleanup.sh",
@@ -2800,44 +2857,47 @@
     {
       "path": "tests/test-language-consistency.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Documentation language consistency",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Language consistency).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for language consistency; exercises the documentation language consistency behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:git",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 160
     },
     {
       "path": "tests/test-legacy-migration.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Legacy config/status migration",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Legacy migration).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for legacy migration; exercises the legacy config/status migration behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 161
     },
     {
       "path": "tests/test-legacy-status-invalidation.sh",
@@ -2865,23 +2925,26 @@
     {
       "path": "tests/test-legacy-version-bootstrap.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Legacy config/status migration",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Legacy version bootstrap).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for legacy version bootstrap; exercises the legacy config/status migration behavior with local, isolated inputs.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:git",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": null,
+      "skip_reason": "Reads historical commit b70e219 with git show; retain as a useful full-history compatibility check, not an automatic test for shallow checkouts."
     },
     {
       "path": "tests/test-lifecycle-error-classification.sh",
@@ -2909,23 +2972,25 @@
     {
       "path": "tests/test-local-node-target-id.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "target selection",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Local node target id).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for local node target id; exercises the target selection behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 162
     },
     {
       "path": "tests/test-lxc-lifecycle.sh",
@@ -3018,23 +3083,24 @@
     {
       "path": "tests/test-mode-selection.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "CLI mode selection",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Mode selection).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for mode selection; exercises the cli mode selection behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 163
     },
     {
       "path": "tests/test-native-staged-source.sh",
@@ -3150,23 +3216,24 @@
     {
       "path": "tests/test-output-summary-regression.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "CLI output",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Output summary regression).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for output summary regression; exercises the cli output behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 164
     },
     {
       "path": "tests/test-output-ux.sh",
@@ -3194,44 +3261,48 @@
     {
       "path": "tests/test-package-count-structured.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "package status/mutation",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Package count structured).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for package count structured; exercises the package status/mutation behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 165
     },
     {
       "path": "tests/test-package-freshness.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "package status/mutation",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Package freshness).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for package freshness; exercises the package status/mutation behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 166
     },
     {
       "path": "tests/test-package-manager-error-diagnostics.sh",
@@ -3351,23 +3422,24 @@
     {
       "path": "tests/test-pfsense-ssh-package-count.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "package status/mutation",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Pfsense ssh package count).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for pfsense ssh package count; exercises the package status/mutation behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 167
     },
     {
       "path": "tests/test-post-migration-package-reconciliation.sh",
@@ -3395,23 +3467,25 @@
     {
       "path": "tests/test-post-update-capture-path.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "update flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Post update capture path).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for post update capture path; exercises the update flow behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 168
     },
     {
       "path": "tests/test-post-update-refresh.sh",
@@ -3439,44 +3513,48 @@
     {
       "path": "tests/test-post-update-welcome-vmid.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "update flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Post update welcome vmid).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for post update welcome vmid; exercises the update flow behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 169
     },
     {
       "path": "tests/test-powershell-syntax-safety.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Windows/Powershell safety",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Powershell syntax safety).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for powershell syntax safety; exercises the windows/powershell safety behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:PowerShell parser subcheck is skipped when pwsh is unavailable; worker-generation safety assertions still execute",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "The PowerShell parser subcheck is optional when pwsh is unavailable; generated-worker assertions still run. This is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 170
     },
     {
       "path": "tests/test-product-version-identity.sh",
@@ -3573,44 +3651,46 @@
     {
       "path": "tests/test-qga-config.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "QEMU Guest Agent",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Qga config).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for qga config; exercises the qemu guest agent behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 171
     },
     {
       "path": "tests/test-qga-guest-exec.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "guest lifecycle and identity",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Qga guest exec).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for qga guest exec; exercises the guest lifecycle and identity behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 172
     },
     {
       "path": "tests/test-qga-osinfo-timeout.sh",
@@ -3638,44 +3718,48 @@
     {
       "path": "tests/test-qga-readonly-retry.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "QEMU Guest Agent",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Qga readonly retry).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for qga readonly retry; exercises the qemu guest agent behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:timeout",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 173
     },
     {
       "path": "tests/test-qga-windows-checks.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "QEMU Guest Agent",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Qga windows checks).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for qga windows checks; exercises the qemu guest agent behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:timeout",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 174
     },
     {
       "path": "tests/test-reboot-action.py",
@@ -3699,44 +3783,46 @@
     {
       "path": "tests/test-reboot-if-needed.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Reboot lifecycle",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Reboot if needed).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for reboot if needed; exercises the reboot lifecycle behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 175
     },
     {
       "path": "tests/test-remote-attach-context.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote attach context).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote attach context; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 176
     },
     {
       "path": "tests/test-remote-check-context.sh",
@@ -3787,63 +3873,69 @@
     {
       "path": "tests/test-remote-check-trace.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote check trace).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote check trace; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 177
     },
     {
       "path": "tests/test-remote-dispatch-invalidation.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote dispatch invalidation).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote dispatch invalidation; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 178
     },
     {
       "path": "tests/test-remote-finalize-state-format.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote finalize state format).",
-      "execution_group": "unclassified",
+      "purpose": "remote workers and handback: remote finalize state format; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Extracted invalidation helper references unset host state under nounset before the state-format assertions.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
@@ -3896,44 +3988,47 @@
     {
       "path": "tests/test-remote-guest-status.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote guest status).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote guest status; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 179
     },
     {
       "path": "tests/test-remote-guest-update-dispatch.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote guest update dispatch).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote guest update dispatch; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 180
     },
     {
       "path": "tests/test-remote-handoff-self-update.sh",
@@ -3961,65 +4056,70 @@
     {
       "path": "tests/test-remote-legacy-profile.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote legacy profile).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote legacy profile; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 181
     },
     {
       "path": "tests/test-remote-lxc-single.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote lxc single).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote lxc single; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 182
     },
     {
       "path": "tests/test-remote-node-status-handback.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote node status handback).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote node status handback; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 183
     },
     {
       "path": "tests/test-remote-orphaned-refs.sh",
@@ -4070,23 +4170,26 @@
     {
       "path": "tests/test-remote-reconciliation-auto.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote reconciliation auto).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote reconciliation auto; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 184
     },
     {
       "path": "tests/test-remote-ref-durable-locks.sh",
@@ -4275,23 +4378,24 @@
     {
       "path": "tests/test-remote-update-selection-safety.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Remote update selection safety).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for remote update selection safety; exercises the remote workers and handback behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 185
     },
     {
       "path": "tests/test-remote-update-start-diagnostics.sh",
@@ -4342,65 +4446,70 @@
     {
       "path": "tests/test-rpm-count-structured.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "RPM/package counting",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Rpm count structured).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for rpm count structured; exercises the rpm/package counting behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 186
     },
     {
       "path": "tests/test-scheduled-check-context.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Scheduler behavior",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Scheduled check context).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for scheduled check context; exercises the scheduler behavior behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 187
     },
     {
       "path": "tests/test-scheduled-check-notification.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Scheduler behavior",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Scheduled check notification).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for scheduled check notification; exercises the scheduler behavior behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 188
     },
     {
       "path": "tests/test-scheduled-success-heartbeat.sh",
@@ -4466,86 +4575,93 @@
     {
       "path": "tests/test-scoped-status-preservation.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "status model",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Scoped status preservation).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for scoped status preservation; exercises the status model behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 189
     },
     {
       "path": "tests/test-security-only-mail-gate.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "mail output",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Security only mail gate).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for security only mail gate; exercises the mail output behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 190
     },
     {
       "path": "tests/test-security-status-ui.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "status model",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Security status ui).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for security status ui; exercises the status model behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 191
     },
     {
       "path": "tests/test-selfupdate.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Updater self-update",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Selfupdate).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for selfupdate; exercises the updater self-update behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 192
     },
     {
       "path": "tests/test-settings-runtime-parity.py",
@@ -4569,86 +4685,91 @@
     {
       "path": "tests/test-single-check-notification.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "notifications",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Single check notification).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for single check notification; exercises the notifications behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 193
     },
     {
       "path": "tests/test-single-check-selection-log.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "check flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Single check selection log).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for single check selection log; exercises the check flow behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 194
     },
     {
       "path": "tests/test-single-lxc-lifecycle.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "LXC lifecycle/update",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Single lxc lifecycle).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for single lxc lifecycle; exercises the lxc lifecycle/update behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 195
     },
     {
       "path": "tests/test-single-target-mail.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "mail output",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Single target mail).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for single target mail; exercises the mail output behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 196
     },
     {
       "path": "tests/test-single-target-remote-handoff.sh",
@@ -4765,65 +4886,69 @@
     {
       "path": "tests/test-ssh-transport-classification.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "SSH transport behavior",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Ssh transport classification).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for ssh transport classification; exercises the ssh transport behavior behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 197
     },
     {
       "path": "tests/test-standalone-global-check.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Standalone node actions",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Standalone global check).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for standalone global check; exercises the standalone node actions behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 198
     },
     {
       "path": "tests/test-standalone-node-actions.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Standalone node actions",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Standalone node actions).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for standalone node actions; exercises the standalone node actions behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 199
     },
     {
       "path": "tests/test-status-import-error-invalidation.sh",
@@ -4851,44 +4976,48 @@
     {
       "path": "tests/test-status-mail-content.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "status model",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Status mail content).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for status mail content; exercises the status model behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 200
     },
     {
       "path": "tests/test-status-model-freshness.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "status model",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Status model freshness).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for status model freshness; exercises the status model behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 201
     },
     {
       "path": "tests/test-status-model-lifecycle-error-recovery.sh",
@@ -4916,86 +5045,95 @@
     {
       "path": "tests/test-status-model-partial-merge.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "status model",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Status model partial merge).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for status model partial merge; exercises the status model behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 202
     },
     {
       "path": "tests/test-status-model-zero-target.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "status model",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Status model zero target).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for status model zero target; exercises the status model behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 203
     },
     {
       "path": "tests/test-status-security-split.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "status model",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Status security split).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for status security split; exercises the status model behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:jq",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 204
     },
     {
       "path": "tests/test-status-skip-reason.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "status model",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Status skip reason).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for status skip reason; exercises the status model behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 205
     },
     {
       "path": "tests/test-status-summary-api.py",
@@ -5042,21 +5180,23 @@
     {
       "path": "tests/test-stopped-guest-update-baseline.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "guest lifecycle and identity",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Stopped guest update baseline).",
-      "execution_group": "unclassified",
+      "purpose": "guest lifecycle and identity: stopped guest update baseline; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Extracted update path omits UPDATE_GUEST_TEMPLATE_PREFLIGHT and lifecycle-context helpers; fixture reaches command-not-found and unbound state instead of its intended baseline assertions.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
@@ -5271,21 +5411,23 @@
     {
       "path": "tests/test-update-all-remote-path.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "remote workers and handback",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Update all remote path).",
-      "execution_group": "unclassified",
+      "purpose": "remote workers and handback: update all remote path; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Fake remote state/reference lacks currently required identity and worker provenance; production reconciliation returns remote_unavailable and the test cannot establish its expected handback.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
@@ -5495,86 +5637,95 @@
     {
       "path": "tests/test-update-pending-baseline.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "update flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Update pending baseline).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for update pending baseline; exercises the update flow behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 206
     },
     {
       "path": "tests/test-update-repair-noop-baseline.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "update flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Update repair noop baseline).",
-      "execution_group": "unclassified",
+      "purpose": "update flow: update repair noop baseline; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Extracted DPKG_REPAIR_PREPARE lacks the production lifecycle mutation guard; command-not-found means the safety path is not represented.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
     {
       "path": "tests/test-update-step-runtime.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "update flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Update step runtime).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for update step runtime; exercises the update flow behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 207
     },
     {
       "path": "tests/test-update-summary-guest-sections.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "guest lifecycle and identity",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Update summary guest sections).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for update summary guest sections; exercises the guest lifecycle and identity behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 208
     },
     {
       "path": "tests/test-update-summary-pending-before.sh",
@@ -5602,23 +5753,26 @@
     {
       "path": "tests/test-update-summary-run-scope.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "update flow",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Update summary run scope).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for update summary run scope; exercises the update flow behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 209
     },
     {
       "path": "tests/test-vm-baseline-after-apt-update.sh",
@@ -5715,21 +5869,23 @@
     {
       "path": "tests/test-vm-post-update-partial.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "VM lifecycle/update",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Vm post update partial).",
-      "execution_group": "unclassified",
+      "purpose": "VM lifecycle/update: vm post update partial; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Extracted UPDATE_CHECK has no CHECK_OUTPUT_FILE initialization and its fake SSH executable is not reliably available at invocation; assertions do not reach the status-preservation result.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
@@ -5759,86 +5915,92 @@
     {
       "path": "tests/test-vm-ssh-count-command.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "VM lifecycle/update",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Vm ssh count command).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for vm ssh count command; exercises the vm lifecycle/update behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 210
     },
     {
       "path": "tests/test-vm-ssh-priority.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "VM lifecycle/update",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Vm ssh priority).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for vm ssh priority; exercises the vm lifecycle/update behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 211
     },
     {
       "path": "tests/test-vm-ssh-update-priority.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "G",
       "component": "VM lifecycle/update",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Vm ssh update priority).",
-      "execution_group": "unclassified",
+      "purpose": "VM lifecycle/update: vm ssh update priority; harness failure independently reproduced.",
+      "execution_group": "manual-review",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "note:local fixture commands only"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
+      "system_mutation": "mocked",
       "ci_eligible": false,
       "timeout_seconds": null,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "Extracted update functions omit UPDATE_GUEST_TEMPLATE_PREFLIGHT and GUEST_APT_MUTATION_COMPLETION_UNVERIFIED; the harness fails before its SSH-priority assertions.",
+        "Not automatically executed; do not weaken assertions to make it pass."
       ],
       "execution_order": null
     },
     {
       "path": "tests/test-vm-status-output.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "VM lifecycle/update",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Vm status output).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for vm status output; exercises the vm lifecycle/update behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:timeout",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 212
     },
     {
       "path": "tests/test-web-api-management.py",
@@ -6380,23 +6542,25 @@
     {
       "path": "tests/test-welcome-compact-output.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Update summary/welcome output",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Welcome compact output).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for welcome compact output; exercises the update summary/welcome output behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 213
     },
     {
       "path": "tests/test-welcome-none-pending.sh",
@@ -6447,86 +6611,95 @@
     {
       "path": "tests/test-windows-icon-fallback.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Windows updates",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Windows icon fallback).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for windows icon fallback; exercises the windows updates behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 214
     },
     {
       "path": "tests/test-windows-long-running-job.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "B",
       "component": "job state/retention",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Windows long running job).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for windows long running job; exercises the job state/retention behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:timeout",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "mocked",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "External Proxmox, SSH, systemd, package-manager, and guest boundaries are mocked when present; this is not live-cluster validation."
       ],
-      "execution_order": null
+      "execution_order": 215
     },
     {
       "path": "tests/test-windows-powershell-encoding.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Windows updates",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Windows powershell encoding).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for windows powershell encoding; exercises the windows updates behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Reads repository sources and writes no persistent files.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 216
     },
     {
       "path": "tests/test-windows-update-history.sh",
       "kind": "shell-test",
-      "classification": "H",
+      "classification": "A",
       "component": "Windows updates",
-      "purpose": "Unclassified fixture; review source and intended product behavior before execution (Windows update history).",
-      "execution_group": "unclassified",
+      "purpose": "Regression fixture for windows update history; exercises the windows updates behavior with local, isolated inputs.",
+      "execution_group": "verify-shell",
       "dependencies": [
-        "Not yet established"
+        "command:bash",
+        "command:python3",
+        "command:node",
+        "note:standard shell utilities used by the fixture"
       ],
-      "requires_root": null,
-      "network_access": "unknown",
-      "filesystem_effects": "Not established; inspect source before execution.",
-      "system_mutation": "unknown",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "requires_root": false,
+      "network_access": "none",
+      "filesystem_effects": "Creates test-owned temporary files/directories and cleans the fixture path on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 300,
       "known_limitations": [
-        "Not in the current verify allowlist; not authorized for automatic execution until individually reviewed."
+        "This is a source/fixture regression assertion, not a live-infrastructure test."
       ],
-      "execution_order": null
+      "execution_order": 217
     },
     {
       "path": "tests/test-windows-update-policy.sh",

@@ -36,3 +36,21 @@ python3 scripts/test-runner.py --group verify-python --group verify-shell --json
 
 The manifest is the source of automatic test selection, not authorization for
 separately approved Test-Lab acceptance.
+
+## H.6C review
+
+The 102 entries previously marked unresolved (`H`) were reviewed individually.
+Ninety safe regression fixtures were added to `verify-shell` after passing
+individually; 75 are classified `A` and 15 `B`. The
+other 12 reviewed entries are not auto-selected: ten have independently
+reproduced harness failures (`G`), and two useful checks require full Git
+history for historical-source comparisons and remain in `manual-review`.
+Their specific limitations are recorded in each manifest entry. No test file
+was deleted, and these classifications do not claim live-cluster coverage.
+
+The resulting manifest contains 305 files: 249 `A`, 39 `B`, 10 `G`, 3 `E`,
+2 `C`, 1 `D`, and 1 `F`; there are no remaining `H` entries. The automatic
+groups contain 55 Python tests and 219 shell fixtures. The 90 newly reviewed
+fixtures plus the separately revalidated API 2.7 preflight fixture use local
+inputs and command shims; they do not authorize or perform live test-cluster
+operations.

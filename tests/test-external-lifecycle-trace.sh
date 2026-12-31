@@ -46,10 +46,17 @@ status = json.load(open(sys.argv[2], encoding="utf-8"))
 assert status["targets"][0]["last_update"]["status"] == "unknown"
 PY
 
-BAD_TRACE="$WORK_DIR/missing/trace.jsonl"
-if trace true "$BAD_TRACE" trace_failure; then
-  :
-fi
+NESTED_TRACE="$WORK_DIR/missing/trace.jsonl"
+trace true "$NESTED_TRACE" trace_nested_path
+[[ -s "$NESTED_TRACE" ]]
+python3 - "$NESTED_TRACE" <<'PY'
+import json
+import sys
+
+events = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
+assert len(events) == 1
+assert events[0]["checkpoint"] == "trace_nested_path"
+PY
 python3 - "$WORK_DIR/status.json" <<'PY'
 import json
 import sys

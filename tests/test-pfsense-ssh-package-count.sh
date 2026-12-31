@@ -83,6 +83,10 @@ LOG="$PWD/status.log"
 source "$PWD/retry-functions.sh"
 source "$PWD/preflight-functions.sh"
 source "$PWD/target-runtime.sh"
+CHECK_PROXMOX_GUEST_PREFLIGHT() {
+  [[ "$1" == vm && "$2" == 100 ]] || return 90
+  return 1
+}
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 PRINT_UPDATE_TOTAL() { :; }
 PACKAGE_COUNT_REMOTE_COMMAND() {

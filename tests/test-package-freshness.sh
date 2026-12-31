@@ -11,7 +11,7 @@ run_record() {
     STATUS_MODEL_RECORD_FILE="$record_file" STATUS_MODEL_PARTIAL=true bash -c '
       source "$1"
       STATUS_MODEL_INIT
-      STATUS_MODEL_CAPTURE_TARGET_GENERATION 910 || true
+      STATUS_MODEL_CAPTURE_TARGET_GENERATION 910
       eval "$2"
       STATUS_MODEL_FINISH
     ' _ "$ROOT_DIR/status-model.sh" "$record"

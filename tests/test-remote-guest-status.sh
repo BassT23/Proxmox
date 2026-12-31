@@ -28,7 +28,7 @@ grep -Fq 'pct-config.error' "$ROOT_DIR/check-updates.sh"
 grep -Fq 'target.get("error")' "$SOURCE"
 # The source assertion intentionally matches shell parameter syntax literally.
 # shellcheck disable=SC2016
-grep -Fq 'STATUS_MODEL_IMPORT_FILE "${local_file}.filtered" 2>/dev/null' "$SOURCE"
+grep -Fq 'STATUS_MODEL_IMPORT_FILE "${local_file}.filtered" remote-target-check "$target"' "$SOURCE"
 
 # Internal SSH feedback and the edit/add distinction must remain explicit.
 grep -Fq 'Connection successful.' "$WEB"

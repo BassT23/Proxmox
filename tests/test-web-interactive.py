@@ -313,6 +313,7 @@ def test_authenticated_sse_stream_uses_existing_attachment():
             connection.request("GET", f"/api/jobs/{unit}/stream?attachment_id=invalid")
             unauthenticated = connection.getresponse()
             assert unauthenticated.status == 401, unauthenticated.status
+            unauthenticated.read()
             connection.close()
 
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
@@ -332,7 +333,9 @@ def test_authenticated_sse_stream_uses_existing_attachment():
                 "Content-Type": "application/json", "Cookie": cookie, "Origin": origin,
                 "X-CSRF-Token": "csrf-token",
             })
-            assert connection.getresponse().status == 200
+            resize_response = connection.getresponse()
+            assert resize_response.status == 200
+            resize_response.read()
             connection.close()
 
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
@@ -342,7 +345,9 @@ def test_authenticated_sse_stream_uses_existing_attachment():
                 "Content-Type": "application/json", "Cookie": cookie, "Origin": origin,
                 "X-CSRF-Token": "csrf-token",
             })
-            assert connection.getresponse().status == 400
+            invalid_resize_response = connection.getresponse()
+            assert invalid_resize_response.status == 400
+            invalid_resize_response.read()
             connection.close()
 
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
@@ -351,14 +356,18 @@ def test_authenticated_sse_stream_uses_existing_attachment():
             }), headers={
                 "Content-Type": "application/json", "Cookie": cookie, "Origin": origin, "X-CSRF-Token": "csrf-token",
             })
-            assert connection.getresponse().status == 409
+            input_response = connection.getresponse()
+            assert input_response.status == 409
+            input_response.read()
             connection.close()
 
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
             connection.request("GET", f"/api/jobs/{unit}/stream?attachment_id={attachment_id}", headers={
                 "Cookie": cookie, "Origin": "https://not-the-ui.example",
             })
-            assert connection.getresponse().status == 403
+            origin_response = connection.getresponse()
+            assert origin_response.status == 403
+            origin_response.read()
             connection.close()
 
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)

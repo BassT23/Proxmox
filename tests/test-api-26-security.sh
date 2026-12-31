@@ -5,10 +5,12 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "$WORK_DIR"' EXIT
 mkdir -p "$WORK_DIR/bin" "$WORK_DIR/jobs" "$WORK_DIR/local/scripts.d/986"
+cp "$ROOT_DIR/product-metadata.sh" "$WORK_DIR/local/product-metadata.sh"
 cat > "$WORK_DIR/local/status.json" <<'JSON'
 {"schema_version":1,"targets":[{"id":"986","type":"vm","node":"test-node",
 "package_data_invalidated":true,"package_mutation_in_progress":true,
 "package_mutation_generation":1,
+"package_data_invalidated_at":"2026-10-17T12:00:00Z",
 "package_mutation_operation_id":"uu-op-fixture-20261017T120000-1"}]}
 JSON
 
@@ -28,7 +30,7 @@ awk '/Starting update jobs requires root/ { print "  :"; next } { print }' \
 chmod 750 "$WORK_DIR/job-runner.sh"
 SYSTEMD_ARGS_FILE="$WORK_DIR/api.args" UU_JOB_STATE_DIR="$WORK_DIR/jobs" \
   UU_API_ACTION=update UU_NONINTERACTIVE=true UU_API_REBOOT_ALLOWED=false \
-  UU_PACKAGE_MUTATION_OPERATION_ID=uu-op-fixture-20261017T120000 \
+  UU_PACKAGE_MUTATION_OPERATION_ID=uu-op-fixture-20261017T120000-1 \
   UU_API_EXPECTED_TARGET_ID=986 UU_API_EXPECTED_TARGET_KIND=vm \
   UU_API_EXPECTED_TARGET_NODE=test-node UU_API_EXPECTED_TARGET_LOCAL=true \
   PATH="$WORK_DIR/bin:$PATH" bash "$WORK_DIR/job-runner.sh" start \
@@ -36,7 +38,7 @@ SYSTEMD_ARGS_FILE="$WORK_DIR/api.args" UU_JOB_STATE_DIR="$WORK_DIR/jobs" \
 grep -Fqx -- '--setenv=UU_API_ACTION=update' "$WORK_DIR/api.args"
 grep -Fqx -- '--setenv=UU_NONINTERACTIVE=true' "$WORK_DIR/api.args"
 grep -Fqx -- '--setenv=UU_API_REBOOT_ALLOWED=false' "$WORK_DIR/api.args"
-grep -Fqx -- '--setenv=UU_PACKAGE_MUTATION_OPERATION_ID=uu-op-fixture-20261017T120000' "$WORK_DIR/api.args"
+grep -Fqx -- '--setenv=UU_PACKAGE_MUTATION_OPERATION_ID=uu-op-fixture-20261017T120000-1' "$WORK_DIR/api.args"
 grep -Fqx -- '--setenv=UU_API_EXPECTED_TARGET_ID=986' "$WORK_DIR/api.args"
 grep -Fqx -- '--setenv=UU_API_EXPECTED_TARGET_KIND=vm' "$WORK_DIR/api.args"
 grep -Fqx -- '--setenv=UU_API_EXPECTED_TARGET_NODE=test-node' "$WORK_DIR/api.args"
@@ -139,7 +141,10 @@ USER_SCRIPTS="$LOCAL_FILES/scripts.d"
 EXTRA_GLOBAL=true
 EXTRA_IN_HEADLESS=true
 UU_API_ACTION=update
+UU_API_EXPECTED_TARGET_NODE=test-node
 ERROR() { return 0; }
+cluster_target_local_node() { printf 'test-node\n'; }
+cluster_target_node_is_local() { return 1; }
 RUN_PCT_COMMAND() { printf '%s\n' "${PROBE_RESULT:-safe}"; return "${PROBE_RC:-0}"; }
 RUN_QEMU_COMMAND() { printf '%s\n' "${PROBE_RESULT:-safe}"; return "${PROBE_RC:-0}"; }
 RUN_LOCAL_COMMAND() { printf '%s\n' "${PROBE_RESULT:-safe}"; return "${PROBE_RC:-0}"; }

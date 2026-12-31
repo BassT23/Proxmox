@@ -152,6 +152,10 @@ CHECK_RECONCILE_EXISTING_TASK() {
   CHECK_RECOVERED_TASK_BOOT_MARKER=""
   return 0
 }
+CHECK_PROXMOX_GUEST_PREFLIGHT() {
+  [[ "$1" == lxc && "$2" == 100 ]] || return 90
+  return 1
+}
 PROXMOX_GUEST_WAIT_READY() { "$1" "$2" "$3"; }
 CHECK_GUEST_LIFECYCLE_PROBE() { printf "UU_GUEST_READY|systemd|boot-a\\n"; }
 

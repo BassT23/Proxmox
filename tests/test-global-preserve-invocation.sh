@@ -8,6 +8,9 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 make_fixture() {
   local dir="$1" runner="$2"
   mkdir -p "$dir/jobs/remote" "$dir/files"
+  mkdir -p "$dir/bin"
+  printf '#!/usr/bin/env bash\ncat >/dev/null\n' > "$dir/bin/mail"
+  chmod 750 "$dir/bin/mail"
   cp "$runner" "$dir/files/job-runner.sh"
   cp "$ROOT_DIR/status-model.sh" "$dir/files/status-model.sh"
   cat >"$dir/files/update.conf" <<'EOF'
@@ -15,7 +18,7 @@ EMAIL_ONLY_ERROR="true"
 EOF
   cat >"$dir/status.json" <<'JSON'
 {"schema_version":1,"generated_at":"2026-09-25T10:00:00Z","targets":[
-  {"id":"ext01","type":"external","check_status":"ok","reachable":true,
+  {"id":"ext01","type":"external","transport":"ssh","check_status":"ok","reachable":true,
    "updates":{"available":1},"last_update":{"status":"unknown","timestamp":null}}
 ]}
 JSON
@@ -79,7 +82,7 @@ EOF
 }
 
 run_case() {
-  local name="$1" runner="$2" expected="$3"
+  local name="$1" runner="$2" expected="$3" expected_rc="$4"
   local dir="$WORK_DIR/$name"
   make_fixture "$dir" "$runner"
   set +e
@@ -92,12 +95,15 @@ run_case() {
   CHECK_BEFORE="$dir/before-check.json" \
   UU_EXTERNAL_LIFECYCLE_TRACE=true \
   UU_EXTERNAL_LIFECYCLE_TRACE_FILE="$dir/trace.jsonl" \
+  PATH="$dir/bin:$PATH" \
     bash "$dir/files/job-runner.sh" run-global \
       ultimate-updater-update-all-systems-test "$dir/update.sh" >"$dir/output" 2>&1
   local rc=$?
   set -e
-  if [[ $rc -ne 0 ]]; then
+  if [[ $rc -ne $expected_rc ]]; then
     cat "$dir/output" >&2
+    cat "$dir/status.json" >&2
+    printf 'case %s returned %s; expected %s\n' "$name" "$rc" "$expected_rc" >&2
     return 1
   fi
   EXPECTED="$expected" STATUS="$dir/status.json" TRACE="$dir/trace.jsonl" \
@@ -129,7 +135,7 @@ PY
 # sourced into the runner shell.
 BASE_RUNNER="$WORK_DIR/base-job-runner.sh"
 git -C "$ROOT_DIR" show e02a34d:job-runner.sh >"$BASE_RUNNER"
-run_case pre-fix "$BASE_RUNNER" unknown
-run_case fixed "$ROOT_DIR/job-runner.sh" success
+run_case pre-fix "$BASE_RUNNER" unknown 0
+run_case fixed "$ROOT_DIR/job-runner.sh" success 0
 
 echo 'Global preserve invocation regression: PASS'

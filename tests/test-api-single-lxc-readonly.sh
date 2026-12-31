@@ -33,6 +33,10 @@ CHECK_CONTAINER() { CALLS+=$'checked\n'; return 0; }
 CHECK_CONTAINER_FAILURE() { CALLS+="failure $*"$'\n'; return 1; }
 STATUS_MODEL_RECORD() { CALLS+="record $*"$'\n'; }
 cluster_target_guest_name() { printf 'fixture-lxc\n'; }
+CHECK_PROXMOX_GUEST_PREFLIGHT() {
+  [[ "$1" == lxc && "$2" == 930 ]] || return 90
+  return 1
+}
 
 LOCAL_FILES=$(dirname -- "$1")
 TEMP_STATE_DIR="$LOCAL_FILES/temp"

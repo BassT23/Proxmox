@@ -79,8 +79,35 @@ json.dump({"targets": [{
     "package_mutation_operation_id": "uu-op-old-20261017T110000"
 }]}, open(sys.argv[1], "w", encoding="utf-8"))
 PY
-STATUS_MODEL_RECORD_FILE="$WORK_DIR/old.records" STATUS_MODEL_PARTIAL=true \
-  STATUS_MODEL_IMPORT_FILE "$WORK_DIR/old-remote.json" 2>/dev/null || true
+old_import_rc=0
+if STATUS_MODEL_RECORD_FILE="$WORK_DIR/old.records" \
+  STATUS_MODEL_GENERATION_FILE="$WORK_DIR/old.generations" \
+  STATUS_MODEL_PARTIAL=true bash -c '
+    source "$1/status-model.sh"
+    STATUS_MODEL_INIT
+    STATUS_MODEL_IMPORT_FILE "$2"
+    STATUS_MODEL_FINISH
+  ' _ "$ROOT_DIR" "$WORK_DIR/old-remote.json" 2>"$WORK_DIR/old-import.err"; then
+  echo 'stale remote operation unexpectedly reconciled' >&2
+  exit 1
+else
+  old_import_rc=$?
+fi
+[[ "$old_import_rc" -eq 3 ]] || {
+  printf 'stale remote import returned unexpected status %s\n' "$old_import_rc" >&2
+  cat "$WORK_DIR/old-import.err" >&2
+  exit 1
+}
+grep -Fq 'PACKAGE_STATUS_REJECTED target=200' "$WORK_DIR/old-import.err"
+python3 - "$STATUS_MODEL_FILE" <<'PY'
+import json
+import sys
+
+item = next(x for x in json.load(open(sys.argv[1], encoding="utf-8"))["targets"] if x["id"] == "200")
+assert item["package_data_invalidated"] is True, item
+assert item["package_mutation_in_progress"] is True, item
+assert item["package_mutation_operation_id"] == "uu-op-fixture-vm-20261017T120000", item
+PY
 
 # Rebuild a clean controller reservation for the operation-order assertions.
 python3 - "$STATUS_MODEL_FILE" <<'PY'

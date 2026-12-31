@@ -43,11 +43,18 @@ done
 
 errors="$WORK_DIR/errors"
 : > "$errors"
+pids=()
 for _ in $(seq 1 12); do
   UU_JOB_STATE_DIR="$JOBS" UU_MAX_COMPLETED_JOBS=50 \
     bash "$ROOT_DIR/job-runner.sh" list >/dev/null 2>>"$errors" &
+  pids+=("$!")
 done
-wait
+for pid in "${pids[@]}"; do
+  if ! wait "$pid"; then
+    echo "concurrent job listing failed (pid $pid)" >&2
+    exit 1
+  fi
+done
 if grep -Fq 'awk: cannot open' "$errors"; then
   echo 'retention race emitted an awk missing-file error' >&2
   exit 1

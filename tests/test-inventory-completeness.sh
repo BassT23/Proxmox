@@ -50,6 +50,15 @@ CHECK_RECONCILE_EXISTING_TASK() {
 CHECK_RECORD_LIFECYCLE_FAILURE() { record "lifecycle-failure:$*"; return 1; }
 CHECK_CONTAINER() { record "lxc-check:$1 name=$STATUS_MODEL_GUEST_NAME"; }
 CHECK_VM_LIFECYCLE() { record "vm-check:$1 name=$STATUS_MODEL_GUEST_NAME"; }
+CHECK_PROXMOX_GUEST_PREFLIGHT() {
+  case "$1:$2" in
+    lxc:105|lxc:106|lxc:107|lxc:108|vm:125|vm:126|vm:127|vm:128|vm:129|vm:130)
+      record "preflight:$1:$2"
+      return 1
+      ;;
+    *) return 90 ;;
+  esac
+}
 SANITIZE_NUMBER() { printf '%s' "$1"; }
 guest_id_matches() { [[ "${1:-}" == "${2:-}" ]]; }
 TARGET_SELECTION_ALLOWS() { return 0; }

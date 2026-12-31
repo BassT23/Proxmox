@@ -142,7 +142,7 @@ grep -Fq 'guest update complete' <<< "$QEMU_EXEC_STDOUT"
 [[ "$durable_call_count" == 4 ]]
 [[ $(grep -Fc 'systemd-run' "$durable_calls") == 1 ]]
 grep -Fq 'RUN_QEMU_DURABLE "$VM" --timeout 120' "$ROOT_DIR/update.sh"
-grep -Fq 'RUN_QEMU_COMMAND "$VM" --timeout 120 -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get update -y"' "$ROOT_DIR/update.sh"
+grep -Fq 'RUN_QEMU_COMMAND "$VM" --timeout "$APT_INDEX_REFRESH_TIMEOUT" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=$APT_DPKG_LOCK_TIMEOUT update -y"' "$ROOT_DIR/update.sh"
 grep -Fq 'DEBIAN_FRONTEND=noninteractive apt-get $DPKG_OPTIONS_STRING $vm_apt_upgrade -y' "$ROOT_DIR/update.sh"
 
 echo 'QGA durable guest-job recovery test: PASS'

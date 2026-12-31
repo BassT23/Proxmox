@@ -17,6 +17,14 @@ awk '/^UU_CONNECTIVITY_PROBE_COMMAND\(\)/,/^}/; /^UU_CONNECTIVITY_CLASSIFY_FAILU
   "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
 awk '/^UU_RETRY_READONLY_PROBE\(\)/,/^}/' \
   "$ROOT_DIR/target-runtime.sh" >> "$WORK_DIR/retry-functions.sh"
+cat >> "$WORK_DIR/preflight-functions.sh" <<'PREFLIGHT'
+CHECK_PROXMOX_GUEST_PREFLIGHT() {
+  case "$1:$2" in
+    lxc:200|lxc:230|lxc:211) return 1 ;;
+    *) return 90 ;;
+  esac
+}
+PREFLIGHT
 cat > "$WORK_DIR/harness.sh" <<'HARNESS'
 #!/bin/bash
 set -euo pipefail

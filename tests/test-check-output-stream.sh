@@ -8,7 +8,8 @@ CHECK_SCRIPT="$ROOT_DIR/check-updates.sh"
 # APT checks refresh package lists before consuming structured metadata and do
 # not parse localized package-manager simulation output.
 grep -Fq 'REFRESH_APT_PACKAGE_LISTS' "$CHECK_SCRIPT"
-grep -Fq 'apt-get update -y' "$CHECK_SCRIPT"
+grep -Fq 'env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y' \
+  "$ROOT_DIR/target-runtime.sh"
 if grep -Fq 'apt-get -s' "$CHECK_SCRIPT"; then
   exit 1
 fi

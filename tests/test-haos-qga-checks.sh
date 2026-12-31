@@ -50,6 +50,7 @@ qm() {
 }
 STATUS_MODEL_RECORD() { printf '%s\n' "$*" > "$LOG"; }
 CHECK_VM_QEMU_HAOS() { echo 'HAOS handler must not run for invalid JSON' >&2; return 1; }
+CHECK_REMOTE_TARGET_PHASE() { [[ "$1" =~ ^[a-z_]+$ ]]; }
 source "$PWD/qga-function.sh"
 CHECK_VM_QEMU
 grep -Fq 'UNSUPPORTED_GUEST_OS' "$LOG"
@@ -137,6 +138,7 @@ QEMU_GUEST_EXEC() {
 }
 
 source "$PWD/haos-functions.sh"
+CHECK_REMOTE_TARGET_PHASE() { [[ "$1" =~ ^[a-z_]+$ ]]; }
 QEMU_GUEST_EXEC_READONLY() { QEMU_GUEST_EXEC "$@"; }
 
 

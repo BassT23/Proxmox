@@ -33,6 +33,11 @@ PATH="$WORK_DIR:$PATH" bash -c '
   cluster_target_guest_name() { printf "fixture\n"; }
   PROXMOX_GUEST_WAIT_READY() { "$1" "$2" "$3"; }
   PROXMOX_TASK_GUARD_RECONCILE() { return 0; }
+  CHECK_PROXMOX_GUEST_PREFLIGHT() {
+    [[ "$1" == lxc && "$2" == 930 ]] || return 90
+    return 1
+  }
+  CHECK_REMOTE_TARGET_PHASE() { [[ -n "${1:-}" ]]; }
   WAIT_FOR_BOOTUP_LXC() { return 0; }
   source "$1/single.sh"
   CHECK_GUEST_LIFECYCLE_PROBE() { printf "UU_GUEST_READY|systemd|boot-a\\n"; }

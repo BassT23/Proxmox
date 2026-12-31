@@ -93,9 +93,16 @@ awk '/^CHECK_CONTAINER_FAILURE\(\) \{/{copy=1} copy{print} copy && /^}/{exit}' \
 CHECK_FAILURE=0 CONTAINER=912 OS=debian recorded_status='' \
   bash -c '
     STATUS_MODEL_RECORD() { recorded_status="$9"; }
+    STATUS_MODEL_DIAGNOSTIC() { recorded_diagnostic=$1; }
     source "$1"
-    CHECK_CONTAINER_FAILURE "timeout fixture" || true
-    [[ "$CHECK_FAILURE" -eq 1 && "$recorded_status" == error ]]
+    if CHECK_CONTAINER_FAILURE "timeout fixture"; then
+      echo "check failure helper returned success" >&2
+      exit 1
+    else
+      failure_rc=$?
+    fi
+    [[ "$CHECK_FAILURE" -eq 1 && "$recorded_status" == error && "$failure_rc" -eq 1 ]]
+    [[ "$recorded_diagnostic" == PACKAGE_CHECK_FAILURE\ target=lxc:912\ code=CHECK_COMMAND_FAILED* ]]
   ' _ "$WORK_DIR/check-container-failure.sh"
 
 awk '/^ARGUMENTS \(\) \{/{copy=1} copy{print} copy && /^}/{exit}' \

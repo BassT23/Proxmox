@@ -68,7 +68,7 @@ assert target["skip_reason"]["code"] == "PAUSED_READ_ONLY"
 PY
 
 run_record "$STATUS_FILE" "$WORK_DIR/success.records" \
-  'STATUS_MODEL_RECORD 910 lxc pct true Debian apt 0 false ok "" "" node1 lxc-910 0 0 "" now'
+  'STATUS_MODEL_CAPTURE_TARGET_GENERATION 910 && STATUS_MODEL_RECORD 910 lxc pct true Debian apt 0 false ok "" "" node1 lxc-910 0 0 "" now'
 python3 - "$STATUS_FILE" <<'PY'
 import json
 import sys
@@ -126,6 +126,10 @@ import sys
 
 json.dump({"targets": [{
     "id": "910", "type": "lxc", "transport": "pct", "reachable": False,
+    "node": "node1", "owner_generation": 0,
+    "package_mutation_generation": 0,
+    "package_mutation_in_progress": False,
+    "package_data_invalidated": False,
     "check_status": "not_checked", "error": None,
     "skip_reason": {"code": "STOPPED_READ_ONLY", "message": "stopped"},
     "last_update": {"status": "success", "timestamp": "2026-10-17T12:00:00Z", "exit_code": 0},

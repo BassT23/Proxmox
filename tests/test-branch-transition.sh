@@ -12,6 +12,8 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 # before deciding whether the downloaded installer is required.
 awk '/^SAME_INSTALLED_TARGET_IDENTITY\(\)/{capture=1} capture {if (/^PRINT_BRANCH_PROMPT \(\)/) exit; print}' \
   "$ROOT_DIR/update.sh" > "$WORK_DIR/update-gate.sh"
+awk '/^UPDATER_SELF_UPDATE_DISABLED\(\) \{/{copy=1} copy{print} copy && /^}/{exit}' \
+  "$ROOT_DIR/update.sh" >> "$WORK_DIR/update-gate.sh"
 # shellcheck disable=SC1091
 source "$WORK_DIR/update-gate.sh"
 # UPDATE() now fails closed before any self-update metadata fetch when the
