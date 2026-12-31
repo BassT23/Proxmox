@@ -54,3 +54,26 @@ groups contain 55 Python tests and 219 shell fixtures. The 90 newly reviewed
 fixtures plus the separately revalidated API 2.7 preflight fixture use local
 inputs and command shims; they do not authorize or perform live test-cluster
 operations.
+
+## UU-H.6D harness repairs
+
+Six formerly broken harnesses were repaired and individually verified, then
+added to `verify-shell`: global update failure-result preservation, stopped
+guest update lifecycle, partial VM post-update refresh, DPKG repair, update
+repair/no-op baseline, and Community Scripts PTY job control. These fixtures
+now include their required production helpers and valid operation/lifecycle
+contexts; safety guards remain active. Four other former `G` harnesses remain
+in `manual-review` because their remote handoff or transport fixtures still
+cannot establish the required production provenance safely.
+
+The Community Scripts PTY fixture now waits up to thirty seconds for both
+helper and child-process state checkpoints before starting its bounded
+job-control observation window. It passed ten consecutive isolated runs after
+that change. The interactive PTY bridge test also passed ten consecutive runs;
+the previously observed socket read failure was not reproduced, so no cause is
+claimed and no exception is suppressed.
+
+The manifest now contains 305 entries: 253 `A`, 41 `B`, 4 `G`, 3 `E`, 2 `C`,
+1 `D`, and 1 `F`. The automatic groups contain 55 Python tests and 225 shell
+fixtures (280 total). This is an inventory of selected test files, not a
+statement of source-code coverage or live-cluster validation.

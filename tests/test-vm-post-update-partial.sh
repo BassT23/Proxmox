@@ -51,9 +51,10 @@ export STATUS_MODEL_SCRIPT="$WORK_DIR/local/status-model.sh"
 export STATUS_MODEL_FILE="$WORK_DIR/local/status.json"
 export STATUS_MODEL_RECORD_FILE="$WORK_DIR/local/status.records"
 export SSH_COMMAND_LOG="$WORK_DIR/ssh-command"
+export CHECK_OUTPUT_FILE="$WORK_DIR/check-output"
 export WELCOME_SCREEN=true CHOST=false CCONTAINER=false CVM=true VM=100
 export HOSTNAME=test-node SSH_PORT=22 WILL_STOP=false
-: > "$WORK_DIR/local/check-output"
+: > "$CHECK_OUTPUT_FILE"
 
 # shellcheck disable=SC1091
 source "$WORK_DIR/update-check.sh"

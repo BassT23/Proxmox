@@ -41,10 +41,12 @@ set -euo pipefail
 command="${@: -1}"
 if [[ "$command" == *".state"* ]]; then
   if [[ "${REMOTE_STATE_MODE:-completed}" == running ]]; then
-    printf 'schema_version=1\nunit=ultimate-updater-update-node-node2-failure\ntarget=node-node2\nstate=running\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=\nexit_code=\ntype=update\nsource=remote\ninteractive=false\n\n__UU_SYSTEMD_STATUS__\nquery=failed\n'
+    printf 'schema_version=1\nunit=ultimate-updater-update-node-node2-running\ntarget=node-node2\nstate=running\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=\nexit_code=\ntype=update\nsource=remote\ninteractive=false\noperation_id=uu-op-20260922T100000000000000-1-2\nowner_node=node2\nworker_invocation_id=0123456789abcdef0123456789abcdef\ncontroller_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nremote_installed_commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nworker_commit=cccccccccccccccccccccccccccccccccccccccc\n\n__UU_SYSTEMD_STATUS__\nquery=failed\n'
   else
-    printf 'schema_version=1\nunit=ultimate-updater-update-node-node2-failure\ntarget=node-node2\nstate=completed\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=2026-09-22T10:00:09Z\nexit_code=0\ntype=update\nsource=remote\ninteractive=false\n\n__UU_SYSTEMD_STATUS__\nquery=not-needed\n'
+    printf 'schema_version=1\nunit=ultimate-updater-update-node-node2-failure\ntarget=node-node2\nstate=completed\nstarted_at=2026-09-22T10:00:00Z\nfinished_at=2026-09-22T10:00:09Z\nexit_code=0\ntype=update\nsource=remote\ninteractive=false\noperation_id=uu-op-20260922T100000000000000-1-1\nowner_node=node2\nworker_invocation_id=0123456789abcdef0123456789abcdef\ncontroller_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nremote_installed_commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nworker_commit=cccccccccccccccccccccccccccccccccccccccc\n\n__UU_SYSTEMD_STATUS__\nquery=not-needed\n'
   fi
+elif [[ "$command" == *"python3 -c"* ]]; then
+  printf 'present\n'
 elif [[ "$command" == *"status.json" ]]; then
   cat "$REMOTE_STATUS"
 elif [[ "$command" == *"post-update-status.rc" ]]; then
@@ -92,7 +94,8 @@ run_failure() {
     UU_STATUS_MODEL_FILE="$WORK_DIR/local/status.json" \
     UU_STATUS_MODEL_SCRIPT="$WORK_DIR/local/status-model.sh" \
     UU_CHECK_CLI="$WORK_DIR/local/ultimate-updater" \
-  UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf" \
+    UU_COROSYNC_CONFIG_FILE="$WORK_DIR/corosync.conf" \
+    UU_CLUSTER_RESOURCES_JSON='[{"type":"qemu","vmid":200,"node":"node2","name":"vm-200"},{"type":"lxc","vmid":201,"node":"node2","name":"ct-201"}]' \
     UU_REMOTE_JOB_STATE_DIR="$jobs/remote" PATH="$WORK_DIR/bin:$PATH" \
     "$WORK_DIR/local/job-runner.sh" run-global "$unit" "$WORK_DIR/update-fails.sh"
   local rc=$?
@@ -112,7 +115,8 @@ write_global_state "$WORK_DIR/jobs" ultimate-updater-update-all-failure
 UU_JOB_STATE_DIR="$WORK_DIR/jobs" UU_LOCAL_FILES="$WORK_DIR/local" \
   "$WORK_DIR/local/job-runner.sh" record-remote \
   ultimate-updater-update-node-node2-failure node-node2 node2 remote-node 22 \
-  /tmp/ultimate-updater-update-node-9-8-7
+  /tmp/ultimate-updater-update-node-9-8-7 \
+  uu-op-20260922T100000000000000-1-1 host
 run_failure "$WORK_DIR/jobs" ultimate-updater-update-all-failure
 
 python3 - "$WORK_DIR/local/status.json" <<'PY'
@@ -120,7 +124,7 @@ import json
 import sys
 payload = json.load(open(sys.argv[1], encoding="utf-8"))
 targets = {item["id"]: item for item in payload["targets"]}
-assert {"host:node1", "101", "host:node2", "200", "201", "external-linux"} <= set(targets)
+assert {"host:node1", "101", "host:node2", "200", "201", "external-linux"} <= set(targets), set(targets)
 assert targets["host:node2"]["last_update"]["status"] == "success"
 assert targets["200"]["last_update"]["status"] == "success"
 assert targets["201"]["last_update"] == {"status": "failed", "timestamp": "2026-09-22T10:00:07Z", "exit_code": 42, "run_id": "ultimate-updater-update-all-failure"}
@@ -141,7 +145,8 @@ mkdir -p "$WORK_DIR/jobs-running/remote"
 UU_JOB_STATE_DIR="$WORK_DIR/jobs-running" UU_LOCAL_FILES="$WORK_DIR/local" \
   "$WORK_DIR/local/job-runner.sh" record-remote \
   ultimate-updater-update-node-node2-running node-node2 node2 remote-node 22 \
-  /tmp/ultimate-updater-update-node-9-8-7
+  /tmp/ultimate-updater-update-node-9-8-7 \
+  uu-op-20260922T100000000000000-1-2 host
 write_global_state "$WORK_DIR/jobs-running" ultimate-updater-update-all-running
 REMOTE_STATE_MODE=running run_failure "$WORK_DIR/jobs-running" ultimate-updater-update-all-running
 python3 - "$WORK_DIR/local/status.json" <<'PY'

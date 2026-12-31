@@ -65,9 +65,24 @@ guest-control, package-manager, deployment, or network commands itself. The
 selected fixtures use local mocks and loopback-only test servers where needed;
 live-cluster and end-to-end lab tests remain outside this entrypoint. The
 current complete source suite remains the broader regression gate. Each
-automatically selected fixture currently has a 300-second timeout; manually
-reviewed or live entries do not receive an automatic timeout because they are
-not selected by this runner.
+automatically selected fixture uses its manifest-declared timeout (currently
+30–300 seconds); manually reviewed or live entries do not receive an automatic
+timeout because they are not selected by this runner. The PowerShell worker
+fixture always checks generated-worker safety, but its parser subtest runs only
+when `pwsh` is installed. Without `pwsh`, that subtest is explicitly skipped
+and must not be reported as a completed PowerShell parser regression.
+
+For a Linux CI runner, the declared direct test commands are Bash, Python 3,
+Git, jq, Node.js, `stty`, `tee`, and `timeout`; the separate repository
+validation checklist also requires ShellCheck 0.11.0. PTY fixtures need Linux
+PTY support and readable `/proc` process state. Loopback fixtures need local
+loopback bind and connect permission, but no external network. The selected
+suite declares no root requirement and performs no real system mutation;
+package, SSH, Proxmox, and other system boundaries are represented by local
+fixtures. Standard utilities used by the shell tests are also required. The
+repository does not currently pin minimum Bash, Python, or Node.js versions;
+the verified worker for this run used Bash 5.2.37, Python 3.13.5, and Node.js
+20.19.2.
 
 This entrypoint is an Ultimate Updater adaptation of the source-only testing
 proposal and implementation direction from X1/X1pheR in Issue #375 and PR

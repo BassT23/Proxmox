@@ -74,7 +74,11 @@ def run(mode):
     child_state = "running"
     shell_waited = False
     stty_stopped = False
-    deadline = time.monotonic() + 3
+    # Startup is synchronized on both helper and stty process-state files. A
+    # separate, bounded window prevents a loaded CI host from being mistaken
+    # for the job-control hang that this fixture is meant to detect.
+    deadline = time.monotonic() + 30
+    startup_pending = True
     while time.monotonic() < deadline:
         try:
             os.read(master, 4096)
@@ -91,6 +95,9 @@ def run(mode):
                 stty_stopped = stty_stopped or state == "T"
             except FileNotFoundError:
                 pass
+        if startup_pending and log.exists() and stty_log.exists():
+            startup_pending = False
+            deadline = time.monotonic() + 3
         if not shell_waited:
             try:
                 waited, status = os.waitpid(pid, os.WNOHANG)
@@ -137,6 +144,13 @@ old_stty_text = old_stty.read_text(encoding="utf-8") if old_stty.exists() else "
 assert "pgid=" in old and "tpgid=" in old, old
 old_values = dict(line.split("=", 1) for line in old.splitlines() if "=" in line)
 stty_values = dict(line.split("=", 1) for line in old_stty_text.splitlines() if "=" in line)
+assert "pgid" in old_values and "tpgid" in old_values, (
+    f"PTY helper did not reach its state checkpoint: state={old_state}; log={old!r}"
+)
+assert "pgid" in stty_values, (
+    f"stty process state was not recorded: state={old_state}; helper_log={old!r}; "
+    f"stty_log={old_stty_text!r}"
+)
 assert old_values["pgid"] != old_values["tpgid"], old
 assert old_state.startswith("watchdog="), (old_state, old)
 assert stty_values["pgid"] != old_values["tpgid"], (old_stty_text, old)

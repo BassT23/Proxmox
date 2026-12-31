@@ -18,6 +18,10 @@ awk '/^DPKG_REPAIR_PREPARE\(\) \{/{capture=1} capture{print} capture && /^}\s*$/
   "$ROOT_DIR/update.sh" > "$WORK_DIR/repair.sh"
 awk '/^CAPTURE_REMOTE_UPDATE_PENDING_BEFORE\(\) \{/{capture=1} capture{print} capture && /^}\s*$/{exit}' \
   "$ROOT_DIR/ultimate-updater" > "$WORK_DIR/remote-capture.sh"
+awk '/^GUEST_LIFECYCLE_PROBE\(\) \{/{capture=1} /^RECORD_UPDATE_RESULT\(\) \{/{if(capture) exit} capture' \
+  "$ROOT_DIR/update.sh" > "$WORK_DIR/lifecycle-functions.sh"
+awk '/^GUEST_LIFECYCLE_TARGET_OPERATION_ID\(\) \{/{capture=1} capture{print} capture && /^}\s*$/{exit}' \
+  "$ROOT_DIR/update.sh" > "$WORK_DIR/lifecycle-operation.sh"
 
 cat > "$WORK_DIR/status-model-input.json" <<'JSON'
 {"schema_version":1,"targets":[]}
@@ -40,6 +44,9 @@ run_worker_result() {
       source "$3"
       source "$4"
       source "$5"
+      source "$6"
+      source "$7"
+      source "$8"
       UPDATE_FAILURE=false
       UPDATE_WARNING=false
       SAFETY_FAILURE=false
@@ -47,6 +54,26 @@ run_worker_result() {
       DPKG_REPAIR_TIMEOUT=120
       DPKG_REPAIR_CHECKED=()
       DPKG_REPAIR_ERROR=""
+      UPDATE_TARGET_APT_MUTATION_UNVERIFIED=()
+      UU_REMOTE_NODE_HANDOFF=true
+      UU_PACKAGE_MUTATION_OPERATION_ID=uu-op-test-20261018-00000000
+      STATUS_MODEL_NODE=node2
+      UU_PROXMOX_TASK_GUARD_DIR="$STATUS_MODEL_FILE.task-guards"
+      CONTAINER=928
+      CCONTAINER=true
+      timeout() { shift; "$@"; }
+      pct() {
+        case "$1:$2" in
+          config:928) printf "ostype: debian\\n" ;;
+          status:928) printf "status: running\\n" ;;
+          *) return 2 ;;
+        esac
+      }
+      PROXMOX_GUEST_LIFECYCLE_PROBE() {
+        [[ "$1" == lxc && "$2" == 928 ]] || return 2
+        printf "UU_GUEST_READY|linux-non-systemd|fixture-boot\\n"
+      }
+      GUEST_LIFECYCLE_BEGIN lxc 928 running false || exit $?
       STATUS_MODEL_INVALIDATE_PACKAGE_DATA 928 lxc node2 uu-op-test-20261018-00000000
       mock_audit_calls=0
       mock_repair_calls=0
@@ -75,9 +102,11 @@ run_worker_result() {
       UPDATE_FINAL_RC 0
       final_rc=$?
       set -e
-      [[ "$final_rc" == "$6" ]]
+      [[ "$final_rc" == "$9" ]]
       STATUS_MODEL_COMPLETE_PACKAGE_MUTATION 928 lxc node2 uu-op-test-20261018-00000000
-    ' _ "$ROOT_DIR/status-model.sh" "$WORK_DIR/capture.sh" "$WORK_DIR/result.sh" "$WORK_DIR/repair.sh" "$WORK_DIR/final-rc.sh" "$expected_final_rc"
+    ' _ "$ROOT_DIR/status-model.sh" "$WORK_DIR/capture.sh" "$WORK_DIR/result.sh" \
+    "$WORK_DIR/repair.sh" "$WORK_DIR/final-rc.sh" "$ROOT_DIR/target-runtime.sh" \
+    "$WORK_DIR/lifecycle-functions.sh" "$WORK_DIR/lifecycle-operation.sh" "$expected_final_rc"
   result=$?
   set -e
   python3 - "$WORK_DIR/status.json" "$expected_status" "$expected_exit" <<'PY'
@@ -152,7 +181,7 @@ failed_repair_runner() {
   esac
 }
 set +e
-DPKG_REPAIR_PREPARE lxc:928 "LXC 928" failed_repair_runner
+DPKG_REPAIR_PREPARE host:test "Test host" failed_repair_runner
 repair_rc=$?
 set -e
 if [[ "$repair_rc" -eq 0 ]]; then

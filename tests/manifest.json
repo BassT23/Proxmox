@@ -1285,25 +1285,28 @@
     {
       "path": "tests/test-community-scripts-pty-job-control.sh",
       "kind": "shell-test",
-      "classification": "G",
-      "component": "job state/retention",
-      "purpose": "job state/retention: community scripts pty job control; harness failure independently reproduced.",
-      "execution_group": "manual-review",
+      "classification": "B",
+      "component": "community update PTY/job control",
+      "purpose": "Exercises the real local PTY, shell process-group, and SIGTTOU behavior for the Community Scripts update command shape.",
+      "execution_group": "verify-shell",
       "dependencies": [
         "command:bash",
-        "note:local fixture commands only"
+        "command:python3",
+        "command:stty",
+        "command:tee",
+        "note:Linux PTY and /proc support"
       ],
       "requires_root": false,
       "network_access": "none",
-      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
-      "system_mutation": "mocked",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "filesystem_effects": "Creates a test-owned temporary PTY helper and state logs; removes the temporary directory on exit.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 60,
       "known_limitations": [
-        "Harness fails decoding its own PTY event with KeyError: pgid; assertions do not complete.",
-        "Not automatically executed; do not weaken assertions to make it pass."
+        "Requires Linux PTY support, stty, and readable process state under /proc.",
+        "The old process-group behavior is deliberately observed until a bounded watchdog cleanup; this is a local synthetic process test, not a live updater job."
       ],
-      "execution_order": null
+      "execution_order": 224
     },
     {
       "path": "tests/test-community-scripts-update.sh",
@@ -1505,25 +1508,25 @@
     {
       "path": "tests/test-dpkg-repair.sh",
       "kind": "shell-test",
-      "classification": "G",
+      "classification": "A",
       "component": "Debian package repair",
-      "purpose": "Debian package repair: dpkg repair; harness failure independently reproduced.",
-      "execution_group": "manual-review",
+      "purpose": "Exercises production DPKG repair preparation, lifecycle mutation guard, transport wrappers, no-op behavior, and failed-repair handling with local command shims.",
+      "execution_group": "verify-shell",
       "dependencies": [
         "command:bash",
-        "note:local fixture commands only"
+        "command:python3",
+        "note:repository production helpers and standard shell utilities"
       ],
       "requires_root": false,
       "network_access": "none",
-      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
-      "system_mutation": "mocked",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "filesystem_effects": "Creates test-owned temporary helper files and logs; all package and transport command boundaries are local shims.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 90,
       "known_limitations": [
-        "Extracted production function is missing GUEST_LIFECYCLE_MUTATION_GUARD; command-not-found prevents meaningful safety-path assertions.",
-        "Not automatically executed; do not weaken assertions to make it pass."
+        "Guest command execution is represented by local shims; the fixture verifies production guard and repair control flow, not dpkg itself."
       ],
-      "execution_order": null
+      "execution_order": 222
     },
     {
       "path": "tests/test-exit-aggregation.sh",
@@ -1936,25 +1939,25 @@
     {
       "path": "tests/test-global-update-failure-result-preservation.sh",
       "kind": "shell-test",
-      "classification": "G",
+      "classification": "B",
       "component": "Global update/remote result handling",
-      "purpose": "Global update/remote result handling: global update failure result preservation; harness failure independently reproduced.",
-      "execution_group": "manual-review",
+      "purpose": "Exercises the production global UPDATE_HOST/remote result-preservation path with operation-bound worker state and a local controller/remote fixture.",
+      "execution_group": "verify-shell",
       "dependencies": [
         "command:bash",
-        "note:local fixture commands only"
+        "command:python3",
+        "note:repository helpers and standard shell utilities"
       ],
       "requires_root": false,
       "network_access": "none",
-      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
-      "system_mutation": "mocked",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "filesystem_effects": "Creates isolated temporary status, job, and worker-state fixtures; cleanup is scoped to the test-owned temporary directory.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 180,
       "known_limitations": [
-        "Fixture does not supply a valid controller reservation and remote operation provenance; the real importer correctly retains the unresolved reservation, so current assertions cannot establish the intended case.",
-        "Not automatically executed; do not weaken assertions to make it pass."
+        "Validates dispatcher and persisted result handling using synthetic worker and status data; it does not run a real remote worker or systemd unit."
       ],
-      "execution_order": null
+      "execution_order": 219
     },
     {
       "path": "tests/test-global-update-partial-results.sh",
@@ -5180,25 +5183,25 @@
     {
       "path": "tests/test-stopped-guest-update-baseline.sh",
       "kind": "shell-test",
-      "classification": "G",
+      "classification": "A",
       "component": "guest lifecycle and identity",
-      "purpose": "guest lifecycle and identity: stopped guest update baseline; harness failure independently reproduced.",
-      "execution_group": "manual-review",
+      "purpose": "Exercises production template preflight and lifecycle/update baseline helpers for stopped local LXC and VM fixtures, including state restoration and mutation-gate checks.",
+      "execution_group": "verify-shell",
       "dependencies": [
         "command:bash",
-        "note:local fixture commands only"
+        "command:python3",
+        "note:repository helpers and standard shell utilities"
       ],
       "requires_root": false,
       "network_access": "none",
-      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
-      "system_mutation": "mocked",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "filesystem_effects": "Creates isolated temporary status, task-guard, and guest-config fixtures; pct/qm and package boundaries are local shims.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 90,
       "known_limitations": [
-        "Extracted update path omits UPDATE_GUEST_TEMPLATE_PREFLIGHT and lifecycle-context helpers; fixture reaches command-not-found and unbound state instead of its intended baseline assertions.",
-        "Not automatically executed; do not weaken assertions to make it pass."
+        "Exercises production helper functions through an isolated fixture boundary rather than a live Proxmox guest."
       ],
-      "execution_order": null
+      "execution_order": 220
     },
     {
       "path": "tests/test-tag-filter-version-fetch.sh",
@@ -5661,25 +5664,25 @@
     {
       "path": "tests/test-update-repair-noop-baseline.sh",
       "kind": "shell-test",
-      "classification": "G",
+      "classification": "A",
       "component": "update flow",
-      "purpose": "update flow: update repair noop baseline; harness failure independently reproduced.",
-      "execution_group": "manual-review",
+      "purpose": "Exercises production remote pending-before capture, DPKG repair, lifecycle mutation guard, final update result, and status invalidation/completion semantics.",
+      "execution_group": "verify-shell",
       "dependencies": [
         "command:bash",
-        "note:local fixture commands only"
+        "command:python3",
+        "note:repository helpers and standard shell utilities"
       ],
       "requires_root": false,
       "network_access": "none",
-      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
-      "system_mutation": "mocked",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "filesystem_effects": "Creates isolated temporary status and helper files; package runner and transport boundaries are local fixtures.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 90,
       "known_limitations": [
-        "Extracted DPKG_REPAIR_PREPARE lacks the production lifecycle mutation guard; command-not-found means the safety path is not represented.",
-        "Not automatically executed; do not weaken assertions to make it pass."
+        "Uses synthetic remote status records and local package-runner fixtures; it does not install or repair packages in a guest."
       ],
-      "execution_order": null
+      "execution_order": 223
     },
     {
       "path": "tests/test-update-step-runtime.sh",
@@ -5869,25 +5872,25 @@
     {
       "path": "tests/test-vm-post-update-partial.sh",
       "kind": "shell-test",
-      "classification": "G",
+      "classification": "A",
       "component": "VM lifecycle/update",
-      "purpose": "VM lifecycle/update: vm post update partial; harness failure independently reproduced.",
-      "execution_group": "manual-review",
+      "purpose": "Exercises the production VM check/post-update partial status refresh path and verifies update-result preservation when refresh is incomplete.",
+      "execution_group": "verify-shell",
       "dependencies": [
         "command:bash",
-        "note:local fixture commands only"
+        "command:python3",
+        "note:repository helpers and standard shell utilities"
       ],
       "requires_root": false,
       "network_access": "none",
-      "filesystem_effects": "Writes only test-owned temporary fixtures; no production path is intentionally modified.",
-      "system_mutation": "mocked",
-      "ci_eligible": false,
-      "timeout_seconds": null,
+      "filesystem_effects": "Creates isolated temporary status and check-output files; SSH and guest command boundaries use a local shim.",
+      "system_mutation": "none",
+      "ci_eligible": true,
+      "timeout_seconds": 90,
       "known_limitations": [
-        "Extracted UPDATE_CHECK has no CHECK_OUTPUT_FILE initialization and its fake SSH executable is not reliably available at invocation; assertions do not reach the status-preservation result.",
-        "Not automatically executed; do not weaken assertions to make it pass."
+        "Validates post-update status handling with a local SSH fixture; it does not verify connectivity to a real VM."
       ],
-      "execution_order": null
+      "execution_order": 221
     },
     {
       "path": "tests/test-vm-shared-os-detection.sh",

@@ -12,16 +12,24 @@ awk '
   /^# Tag filter/ { capture=0 }
   capture
 ' "$ROOT_DIR/update.sh" > "$WORK_DIR/dpkg-repair.sh"
+awk '/^GUEST_LIFECYCLE_TARGET_OPERATION_ID\(\) \{/{capture=1} capture{print} capture && /^}\s*$/{exit}' \
+  "$ROOT_DIR/update.sh" > "$WORK_DIR/lifecycle-operation.sh"
+awk '/^GUEST_LIFECYCLE_PROBE\(\) \{/{capture=1} /^GUEST_LIFECYCLE_MAY_RESTORE_STOPPED\(\) \{/{if(capture) exit} capture' \
+  "$ROOT_DIR/update.sh" > "$WORK_DIR/lifecycle-functions.sh"
 
 cat > "$WORK_DIR/harness.sh" <<'HARNESS'
 #!/usr/bin/env bash
 set -euo pipefail
 source "$1"
+source "$2"
+source "$3"
+source "$4"
+OUTPUT_DIR="$5"
 
 MOCK_STATE=clean
 MOCK_AUDIT_FAILURE=false
 MOCK_REPAIR_FAILURE=false
-MOCK_LOG="$2/mock.log"
+MOCK_LOG="$OUTPUT_DIR/mock.log"
 declare -A DPKG_REPAIR_CHECKED=()
 
 timeout() { printf 'timeout %s\n' "$*" >> "$MOCK_LOG"; }
@@ -52,7 +60,7 @@ mock_runner() {
 }
 
 APT_AUTO_REPAIR_DPKG=false
-DPKG_REPAIR_PREPARE lxc:disabled 'LXC disabled' mock_runner
+DPKG_REPAIR_PREPARE host:disabled 'Host disabled' mock_runner
 [[ ! -s "$MOCK_LOG" ]]
 
 # Transport wrappers are exercised with command shims only; no dpkg, pct, SSH,
@@ -67,37 +75,70 @@ DPKG_REPAIR_RUN_QGA audit 986
 DPKG_REPAIR_RUN_QGA repair 986
 grep -Fq 'dpkg --audit' "$MOCK_LOG"
 grep -Fq 'pct 115 bash -c dpkg --audit' "$MOCK_LOG"
-grep -Fq 'ssh 127.0.0.1 22 root bash -c dpkg --audit' "$MOCK_LOG"
+grep -Fq 'ssh 127.0.0.1 22 root dpkg --audit' "$MOCK_LOG"
 grep -Fq 'qga 986 --timeout 120 -- bash -c dpkg --audit' "$MOCK_LOG"
 : > "$MOCK_LOG"
 
 APT_AUTO_REPAIR_DPKG=true
+declare -a PACKAGE_MUTATION_TARGETS=('115|lxc|test-node')
+declare -A PACKAGE_MUTATION_OPERATIONS=(['115|lxc|test-node']='uu-op-dpkg-fixture-20261231')
+STATUS_MODEL_NODE=test-node
+CONTAINER=115
+CCONTAINER=true
+timeout() { shift; "$@"; }
+pct() {
+  case "$1:$2" in
+    config:115) printf 'ostype: debian\n' ;;
+    status:115) printf 'status: running\n' ;;
+    *) return 2 ;;
+  esac
+}
+PROXMOX_GUEST_LIFECYCLE_PROBE() {
+  [[ "$1" == lxc && "$2" == 115 ]] || return 2
+  printf 'UU_GUEST_READY|linux-non-systemd|dpkg-fixture-boot\n'
+}
+UPDATE_FAILURE=false
+SAFETY_FAILURE=false
+GUARD_RESULT_RECORDED=false
+RECORD_UPDATE_RESULT() {
+  [[ "$1" == 115 && "$2" == failed && "$7" == LIFECYCLE_STATE_UNVERIFIED ]] || return 1
+  GUARD_RESULT_RECORDED=true
+}
+ERROR() { return 0; }
+set +e
+DPKG_REPAIR_PREPARE lxc:115 'LXC without lifecycle context' mock_runner > "$OUTPUT_DIR/guard-blocked.out" 2>&1
+guard_rc=$?
+set -e
+[[ "$guard_rc" -eq 41 && "$GUARD_RESULT_RECORDED" == true ]]
+[[ ! -s "$MOCK_LOG" ]]
+grep -Fq 'operation_context_missing' "$OUTPUT_DIR/guard-blocked.out"
+GUEST_LIFECYCLE_BEGIN lxc 115 running false
 DPKG_REPAIR_CHECKED=()
 : > "$MOCK_LOG"
 MOCK_STATE=clean
-DPKG_REPAIR_PREPARE lxc:clean 'LXC clean' mock_runner
+DPKG_REPAIR_PREPARE lxc:115 'LXC clean' mock_runner
 [[ "$(wc -l < "$MOCK_LOG")" -eq 1 ]]
 grep -Fxq audit "$MOCK_LOG"
 
 DPKG_REPAIR_CHECKED=()
 : > "$MOCK_LOG"
 MOCK_STATE=broken
-DPKG_REPAIR_PREPARE lxc:broken 'LXC broken' mock_runner > "$2/broken.out"
+DPKG_REPAIR_PREPARE lxc:115 'LXC broken' mock_runner > "$OUTPUT_DIR/broken.out"
 [[ "$(grep -c '^repair$' "$MOCK_LOG")" -eq 1 ]]
 [[ "$(grep -c '^audit$' "$MOCK_LOG")" -eq 2 ]]
-grep -Fq 'DPKG_REPAIR_BEGIN: LXC broken' "$2/broken.out"
-grep -Fq 'DPKG_REPAIR_COMPLETE: LXC broken' "$2/broken.out"
+grep -Fq 'DPKG_REPAIR_BEGIN: LXC broken' "$OUTPUT_DIR/broken.out"
+grep -Fq 'DPKG_REPAIR_COMPLETE: LXC broken' "$OUTPUT_DIR/broken.out"
 
 # A second call for the same target cannot repair twice.
 before=$(wc -l < "$MOCK_LOG")
-DPKG_REPAIR_PREPARE lxc:broken 'LXC broken' mock_runner
+DPKG_REPAIR_PREPARE lxc:115 'LXC broken' mock_runner
 [[ "$(wc -l < "$MOCK_LOG")" -eq "$before" ]]
 
 DPKG_REPAIR_CHECKED=()
 : > "$MOCK_LOG"
 MOCK_STATE=broken
 MOCK_REPAIR_FAILURE=true
-if DPKG_REPAIR_PREPARE lxc:failed 'LXC failed' mock_runner > "$2/failed.out" 2>&1; then
+if DPKG_REPAIR_PREPARE lxc:115 'LXC failed' mock_runner > "$OUTPUT_DIR/failed.out" 2>&1; then
   echo 'failed repair unexpectedly succeeded' >&2
   exit 1
 fi
@@ -110,15 +151,17 @@ DPKG_REPAIR_PERFORMED=()
 MOCK_STATE=broken
 MOCK_REPAIR_FAILURE=false
 MOCK_AUDIT_FAILURE=true
-DPKG_REPAIR_PREPARE lxc:unavailable 'LXC unavailable' mock_runner > "$2/unavailable.out"
+DPKG_REPAIR_PREPARE lxc:115 'LXC unavailable' mock_runner > "$OUTPUT_DIR/unavailable.out"
 [[ "$(grep -c '^repair$' "$MOCK_LOG")" -eq 0 ]]
-grep -Fq DPKG_REPAIR_CHECK_UNAVAILABLE "$2/unavailable.out"
+grep -Fq DPKG_REPAIR_CHECK_UNAVAILABLE "$OUTPUT_DIR/unavailable.out"
 
 echo 'dpkg repair core fixtures: PASS'
 HARNESS
 chmod 750 "$WORK_DIR/harness.sh"
 mkdir -p "$WORK_DIR/output"
-bash "$WORK_DIR/harness.sh" "$WORK_DIR/dpkg-repair.sh" "$WORK_DIR/output"
+bash "$WORK_DIR/harness.sh" "$WORK_DIR/dpkg-repair.sh" \
+  "$ROOT_DIR/target-runtime.sh" "$WORK_DIR/lifecycle-operation.sh" \
+  "$WORK_DIR/lifecycle-functions.sh" "$WORK_DIR/output"
 
 # Static coverage ensures all supported APT transports are gated after their
 # existing protection path, while the external updater remains untouched.
