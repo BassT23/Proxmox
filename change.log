@@ -4,6 +4,10 @@ Changelog:
 **Unreleased**
 
 Fixed:
+- Windows guests checked through the QEMU Guest Agent or SSH are no longer
+  reported as `unverified` because of the CRLF line endings of PowerShell. The
+  carriage return is removed before the readiness and boot markers are read,
+  for package checks and for guest reboots.
 - Remote worker provenance is now reported by the executing worker and
   persisted with its job state or controller-side remote reference. Controller,
   installed remote, and staged worker commits are recorded separately for

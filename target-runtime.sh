@@ -1693,6 +1693,9 @@ PROXMOX_GUEST_LIFECYCLE_PROBE_ONE() {
   else
     return 44
   fi
+  # PowerShell ends its lines with CRLF. The carriage return is not part of the
+  # status marker and must not reach the marker checks or the boot marker.
+  output="${output//$'\r'/}"
   PROXMOX_LIFECYCLE_PROBE_OUTPUT="$output"
   PROXMOX_LIFECYCLE_PROBE_RC=44
   if grep -q '^UU_GUEST_UNSAFE|' <<< "$output"; then

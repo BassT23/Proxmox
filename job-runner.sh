@@ -4660,6 +4660,8 @@ except Exception:
 ' <<< "$qga_json") || return 44
     fi
   fi
+  # PowerShell ends its lines with CRLF; the carriage return is not part of the marker.
+  output="${output//$'\r'/}"
   grep -Eq '^UU_GUEST_READY\|(systemd|linux-non-systemd|freebsd|windows)\|[^[:space:]]+$' <<< "$output" || return 44
   REBOOT_GUEST_PROBE_OUTPUT="$output"
   return 0

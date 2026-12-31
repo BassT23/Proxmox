@@ -52,6 +52,27 @@ if grep -Fq 'sh -c' "$WORK_DIR/qga-args"; then
   echo 'Windows check lifecycle probe used the Linux shell path' >&2
   exit 1
 fi
+
+# PowerShell output uses CRLF line endings. The probe must still be accepted,
+# and the carriage return must not become part of the boot marker.
+QEMU_GUEST_EXEC_READONLY() {
+  # shellcheck disable=SC2034
+  QEMU_EXEC_TRANSPORT_RC=0
+  # shellcheck disable=SC2034
+  QEMU_EXEC_EXITCODE=0
+  QEMU_EXEC_STDOUT=$'UU_GUEST_READY|windows|fixture-boot-marker\r\n'
+  # shellcheck disable=SC2034
+  QEMU_EXEC_STDERR=''
+  # shellcheck disable=SC2034
+  QEMU_EXEC_OUTPUT="$QEMU_EXEC_STDOUT"
+}
+CHECK_SKIP_TASK_GUARD_RECONCILE=true CHECK_GUEST_LIFECYCLE_PROBE vm 950 > "$WORK_DIR/probe-output-crlf"
+grep -Fxq 'UU_GUEST_READY|windows|fixture-boot-marker' "$WORK_DIR/probe-output-crlf"
+if grep -q $'\r' "$WORK_DIR/probe-output-crlf"; then
+  echo 'Windows lifecycle probe kept the carriage return in its output' >&2
+  exit 1
+fi
+
 [[ $(grep -c '^VM_IS_WINDOWS()' "$ROOT_DIR/target-runtime.sh") -eq 1 ]]
 if grep -q '^VM_IS_WINDOWS()' "$ROOT_DIR/update.sh"; then
   echo 'VM_IS_WINDOWS remains duplicated in update.sh' >&2
